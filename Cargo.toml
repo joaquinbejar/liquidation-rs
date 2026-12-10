@@ -1,0 +1,21 @@
+[package]
+name = "liquidation-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+authors = ["Joaquin Bejar <jb@taunais.com>"]
+description = "Deterministic, sans-I/O liquidation, insurance fund, and auto-deleveraging (ADL) engine for exchanges and trading systems"
+repository = "https://github.com/joaquinbejar/liquidation-rs"
+readme = "README.md"
+keywords = ["finance", "liquidation", "adl", "trading", "exchange"]
+categories = ["finance"]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+float_arithmetic = "deny"
