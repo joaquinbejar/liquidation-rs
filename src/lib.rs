@@ -119,6 +119,7 @@ pub enum LiquidationIntent {
 /// provided `cash >= 0` and `equity >= 0`. Once in [`AccountHealth::Bankrupt`], the account
 /// remains [`AccountHealth::Bankrupt`] until `cash >= 0`, `equity >= 0`, and
 /// `collateral >= maintenance_margin`.
+#[inline]
 #[must_use]
 pub const fn assess_health(
     snapshot: &AccountSnapshot,
@@ -141,6 +142,7 @@ pub const fn assess_health(
 ///
 /// Non-positive inputs are clamped to zero so the returned amounts are always non-negative
 /// and satisfy `drawn + remaining_shortfall == shortfall.max(0)`.
+#[inline]
 #[must_use]
 pub const fn compute_insurance_draw(shortfall: i128, available_fund: i128) -> InsuranceDraw {
     let shortfall = if shortfall > 0 { shortfall } else { 0 };

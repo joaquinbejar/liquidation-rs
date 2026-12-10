@@ -10,6 +10,15 @@ This initial release establishes the core domain types and pure deterministic li
 - **Closeout & Deficit Policies**: Core definitions for `MarginMode`, `CloseoutTarget`, `CloseoutOrdering`, `DeficitResolution`, and `LiquidationIntent`.
 - **Insurance Fund Draw (`compute_insurance_draw`)**: Exact integer calculation of covered draws and remaining shortfall.
 
+## Benchmarks
+
+See [`BENCHMARKS.md`](BENCHMARKS.md) for latency percentiles (`p50`/`p99`/`p99.9`), sustained throughput (`ops/sec`), Criterion microbenchmarks, and scaling notes.
+
+```sh
+make throughput   # Percentile latency and throughput suite
+make bench        # Criterion microbenchmarks
+```
+
 ## License
 
 Licensed under the MIT License. See [LICENSE](LICENSE) for details.
