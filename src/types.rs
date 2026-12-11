@@ -510,6 +510,14 @@ pub enum LiquidationIntent {
         /// Remaining shortfall quanta routed to CCP/uncovered policy.
         ccp_residual: i128,
     },
+    /// CCP-absorbed socialized-loss rounding residual emitted when every winner's floored
+    /// haircut is `0` under `SocializedResidualPolicy::CcpAbsorbs`.
+    CcpSocializedResidual {
+        /// Deterministic per-plan intent id.
+        intent_id: u64,
+        /// Rounding residual absorbed by the CCP in quote quanta (`> 0`).
+        amount: i128,
+    },
 }
 
 /// Typed errors returned by `liquidation-rs`.
