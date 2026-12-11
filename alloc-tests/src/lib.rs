@@ -729,6 +729,160 @@ mod tests {
                 }
             },
         );
+
+        let check_load_075 = |capacity: usize, label: &str| {
+            let mut load_fund = InsuranceFund::with_capacity(1_000_000_000, capacity).unwrap();
+            let mut live_ids: Vec<u64> = (1..=(capacity as u64)).collect();
+            let mut next_id = (capacity as u64) + 1;
+            let mut slot = 0_usize;
+
+            assert_zero_allocs(label, || {
+                // 1. Fill all the way to declared load-0.75 capacity.
+                for &id in &live_ids {
+                    let _ = load_fund.set_earmark(id, 10, id).unwrap();
+                }
+                // 2. Query and update existing earmarks at full load 0.75.
+                for &id in &live_ids {
+                    let _ = load_fund.earmark_of(id);
+                    let _ = load_fund.free_balance_for(id);
+                    let _ = load_fund.set_earmark(id, 12, id + 1_000_000).unwrap();
+                }
+                // 3. Release a quarter of the table and refill back to declared load 0.75.
+                let quarter = capacity / 4;
+                for live in live_ids.iter_mut().take(quarter) {
+                    let released = load_fund.release_earmark(*live, *live + 2_000_000);
+                    assert!(released.is_some());
+                    let new_id = next_id;
+                    next_id += 1;
+                    *live = new_id;
+                    let _ = load_fund.set_earmark(new_id, 12, new_id + 2_000_000).unwrap();
+                }
+                // 4. Rolling apply_draw + set_earmark churn at constant load 0.75.
+                let steps = capacity * 4;
+                for step in 0..steps {
+                    let old_id = live_ids[slot];
+                    let (draw, _) = load_fund.apply_draw(old_id, 5, (step as u64) + 3_000_000);
+                    assert_eq!(draw.drawn, 5);
+                    let new_id = next_id;
+                    next_id += 1;
+                    live_ids[slot] = new_id;
+                    let _ = load_fund
+                        .set_earmark(new_id, 12, (step as u64) + 4_000_000)
+                        .unwrap();
+                    slot += 1;
+                    if slot == capacity {
+                        slot = 0;
+                    }
+                }
+            });
+            assert_eq!(load_fund.earmark_of(live_ids[0]), 12);
+        };
+
+        check_load_075(
+            6_144,
+            "InsuranceFund::with_capacity load 0.75 fill/update/release/rolling (6,144 / 8,192)",
+        );
+        check_load_075(
+            49_152,
+            "InsuranceFund::with_capacity load 0.75 fill/update/release/rolling (49,152 / 65,536)",
+        );
+
+        // Overflow tree warm arena reuse at load 0.75: pre-warm colliding keys into the
+        // AVL overflow arena, release them onto the free list, then insert/update/draw/release
+        // up to declared capacity with zero heap allocations.
+        const M1: u64 = 0xbf58_476d_1ce4_e5b9;
+        const M2: u64 = 0x94d0_49bb_1331_11eb;
+        const C0: u64 = 0x9e37_79b9_7f4a_7c15;
+        const fn mod_inv_odd(a: u64) -> u64 {
+            let mut x = a;
+            let mut i = 0;
+            while i < 6 {
+                x = x.wrapping_mul(2_u64.wrapping_sub(a.wrapping_mul(x)));
+                i += 1;
+            }
+            x
+        }
+        const fn inv_xr(mut y: u64, shift: u32) -> u64 {
+            let mut s = shift;
+            while s < 64 {
+                y ^= y >> s;
+                s <<= 1;
+            }
+            y
+        }
+        const fn inv_sm(z: u64) -> u64 {
+            let x = inv_xr(z, 31).wrapping_mul(mod_inv_odd(M2));
+            let x = inv_xr(x, 27).wrapping_mul(mod_inv_odd(M1));
+            inv_xr(x, 30).wrapping_sub(C0)
+        }
+        let invert_hash_zero_seed = |target: u64| -> u64 {
+            let h1 = inv_sm(target) ^ 0x517c_c1b7_2722_0a95;
+            inv_sm(h1)
+        };
+
+        const OVERFLOW_CLUSTER: usize = 256;
+        const CAP_075: usize = 6_144;
+        let colliding_ids: Vec<u64> = (1..=OVERFLOW_CLUSTER)
+            .map(|i| invert_hash_zero_seed((i as u64) << 24))
+            .collect();
+        let mut overflow_fund = InsuranceFund::with_capacity(1_000_000_000, CAP_075).unwrap();
+        // Warm AVL overflow arena outside the allocation guard, then release back to free list.
+        for (i, &id) in colliding_ids.iter().enumerate() {
+            let _ = overflow_fund.set_earmark(id, 10, (i as u64) + 1).unwrap();
+        }
+        for (i, &id) in colliding_ids.iter().enumerate() {
+            let released = overflow_fund.release_earmark(id, (i as u64) + 1_000);
+            assert!(released.is_some());
+        }
+        let mut benign_live: Vec<u64> = (1..=((CAP_075 - OVERFLOW_CLUSTER) as u64)).collect();
+        for &id in &benign_live {
+            let _ = overflow_fund.set_earmark(id, 10, id + 10_000).unwrap();
+        }
+        let mut next_benign_id = (CAP_075 as u64) + 1;
+
+        assert_zero_allocs(
+            "InsuranceFund load 0.75 + warm AVL overflow free-list reuse (6,144 / 8,192)",
+            || {
+                for (i, &id) in colliding_ids.iter().enumerate() {
+                    let _ = overflow_fund
+                        .set_earmark(id, 15, (i as u64) + 20_000)
+                        .unwrap();
+                }
+                for (i, &id) in colliding_ids.iter().enumerate() {
+                    let _ = overflow_fund.earmark_of(id);
+                    let _ = overflow_fund
+                        .set_earmark(id, 20, (i as u64) + 30_000)
+                        .unwrap();
+                }
+                for step in 0..1_024_usize {
+                    let c_id = colliding_ids[step & (OVERFLOW_CLUSTER - 1)];
+                    if step & 1 == 0 {
+                        let (draw, _) =
+                            overflow_fund.apply_draw(c_id, 5, (step as u64) + 40_000);
+                        assert_eq!(draw.drawn, 5);
+                    } else {
+                        let released =
+                            overflow_fund.release_earmark(c_id, (step as u64) + 40_000);
+                        assert!(released.is_some());
+                    }
+                    let _ = overflow_fund
+                        .set_earmark(c_id, 20, (step as u64) + 50_000)
+                        .unwrap();
+
+                    let b_idx = step % benign_live.len();
+                    let old_b = benign_live[b_idx];
+                    let (b_draw, _) =
+                        overflow_fund.apply_draw(old_b, 5, (step as u64) + 60_000);
+                    assert_eq!(b_draw.drawn, 5);
+                    let new_b = next_benign_id;
+                    next_benign_id += 1;
+                    benign_live[b_idx] = new_b;
+                    let _ = overflow_fund
+                        .set_earmark(new_b, 10, (step as u64) + 70_000)
+                        .unwrap();
+                }
+            },
+        );
     }
 
     fn check_pure_helpers_and_option_bisection() {

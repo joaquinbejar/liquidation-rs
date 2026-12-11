@@ -14,6 +14,7 @@ use liquidation_rs::analytics::{
     BookDepthModel, CascadeConfig, SimulatedAccount, simulate_cascade,
 };
 
+use liquidation_rs::traits::SingleLegStepCertificate;
 use liquidation_rs::{
     AccountHealth, AccountSnapshot, AdlInstrumentInput, AdlPolicy, Adr0014Ranking,
     BookLiquidityView, CloseTimeInForce, CloseoutConfig, CloseoutOrdering, CloseoutOutcome,
@@ -27,6 +28,16 @@ use liquidation_rs::{
     plan_batch_with_scratch, plan_closeout_with_scratch, plan_collateral_waterfall,
     waterfall::level_proceeds,
 };
+
+struct SliceBook<'a> {
+    levels: &'a [LiquidityLevel],
+}
+
+impl BookLiquidityView for SliceBook<'_> {
+    fn opposite_levels(&self, _instrument_id: u64, is_sell_close: bool) -> &[LiquidityLevel] {
+        if is_sell_close { self.levels } else { &[] }
+    }
+}
 
 const WARMUP_DURATION: Duration = Duration::from_millis(50);
 const FAST_BATCH: usize = 4_096;
@@ -909,67 +920,368 @@ fn main() {
         },
     ));
 
-    // InsuranceFund earmark update & rolling draw+insert at realistic E = 4,096.
-    const EARMARK_COUNT: usize = 4_096;
-    const LARGE_BALANCE: i128 = 1_000_000_000_000_000_000_000;
-    let mut earmark_fund = InsuranceFund::with_capacity(LARGE_BALANCE, EARMARK_COUNT).unwrap();
-    for acct in 1..=(EARMARK_COUNT as u64) {
-        earmark_fund.set_earmark(acct, 100, acct).unwrap();
-    }
-    assert_eq!(earmark_fund.earmark_of(1), 100);
-    assert_eq!(
-        earmark_fund.free_balance_for(1),
-        LARGE_BALANCE - ((EARMARK_COUNT as i128) - 1) * 100
-    );
-    let mut earmark_step = 0_u64;
-    rows.push(measure(
-        "insurance_fund_set_earmark_4096",
+    // Positive-slope AffineBand SteppedBookSweep with fractional contracts (issue #80 / R5-P3 & R5-P4).
+    let affine_r5_p3_model = PerPositionLinearModel::new(
+        [],
+        LinearInstrumentRates {
+            im_rate_num: 2,
+            mm_rate_num: 1,
+            rate_den: 100,
+        },
+    )
+    .unwrap();
+    let mut affine_r5_p3_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: 2_000_000,
+        mark_price_ticks: 10_000,
+        index_price_ticks: 10_000,
+        tick_size: 1,
+        contract_num: 3,
+        contract_den: 200,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 1,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (r5p3_im, r5p3_mm) = affine_r5_p3_model
+        .position_margin(&affine_r5_p3_pos)
+        .unwrap();
+    affine_r5_p3_pos.initial_margin = r5p3_im;
+    affine_r5_p3_pos.maintenance_margin = r5p3_mm;
+    assert_eq!(r5p3_mm, 3_000_000);
+    let affine_r5_p3_snap = AccountSnapshot::new(200, 2_999_600, 2_999_600, r5p3_im, r5p3_mm);
+    let affine_r5_p3_levels = [
+        LiquidityLevel {
+            price_ticks: 9_953,
+            qty_lots: 200_000,
+        },
+        LiquidityLevel {
+            price_ticks: 9_952,
+            qty_lots: 200_000,
+        },
+        LiquidityLevel {
+            price_ticks: 9_951,
+            qty_lots: 200_000,
+        },
+    ];
+    let affine_r5_p3_book = SliceBook {
+        levels: &affine_r5_p3_levels,
+    };
+    let affine_r5_p3_cfg = CloseoutConfig {
+        policy: CloseoutPolicy::SteppedBookSweep {
+            ordering: CloseoutOrdering::LargestMaintenance,
+            target: CloseoutTarget::Maintenance,
+        },
+        reference_mode: ReferencePriceMode::Index,
+        max_slippage_num: 5,
+        max_slippage_den: 100,
+        max_levels: 32,
+        taker_fee_num: 27,
+        taker_fee_den: 10_000,
+        max_search_evals: 32,
+        allow_non_monotone_fallback: true,
+        tif: CloseTimeInForce::Ioc,
+    };
+    let r5p3_ctx = PredicateContext {
+        snapshot: &affine_r5_p3_snap,
+        positions: core::slice::from_ref(&affine_r5_p3_pos),
+        target: CloseoutTarget::Maintenance,
+        taker_fee_num: 27,
+        taker_fee_den: 10_000,
+        query: MonotonicityQuery::SingleLegCloseAtIndex {
+            instrument_id: 10,
+            position_index: 0,
+            price_ticks: 9_953,
+            level_lots: 200_000,
+        },
+    };
+    assert!(matches!(
+        affine_r5_p3_model.single_leg_step_certificate(&r5p3_ctx, 0, 9_953, 9_953, 200_000),
+        SingleLegStepCertificate::AffineBand {
+            margin_slope_num,
+            cash_slope_num,
+            ..
+        } if margin_slope_num > 0 && cash_slope_num < 0
+    ));
+    let mut affine_scratch = LiquidationScratch::with_capacity(8, 64, 8);
+    let r5p3_plan = plan_closeout_with_scratch(
         1,
-        FAST_BATCH,
-        FAST_SAMPLES,
+        7,
+        1,
+        0,
+        &affine_r5_p3_snap,
+        None,
+        core::slice::from_ref(&affine_r5_p3_pos),
+        &[],
+        &affine_r5_p3_cfg,
+        &affine_r5_p3_model,
+        &affine_r5_p3_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(r5p3_plan.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(r5p3_plan.intents_count, 1);
+    assert_eq!(r5p3_plan.projected_cash, 89);
+    assert_eq!(r5p3_plan.projected_collateral, 2_998_467);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 1_022,
+            limit_ticks: 9_953,
+            ..
+        }
+    ));
+    let affine_r5_p3_positions = [affine_r5_p3_pos];
+    rows.push(measure(
+        "stepped_book_sweep_affine_band_2m_fractional",
+        1,
+        64,
+        2_000,
         || {
+            let _ = black_box(
+                plan_closeout_with_scratch(
+                    1,
+                    7,
+                    1,
+                    0,
+                    black_box(&affine_r5_p3_snap),
+                    None,
+                    black_box(&affine_r5_p3_positions),
+                    &[],
+                    black_box(&affine_r5_p3_cfg),
+                    &affine_r5_p3_model,
+                    &affine_r5_p3_book,
+                    &mut affine_scratch,
+                )
+                .unwrap(),
+            );
+        },
+    ));
+
+    let mut affine_r5_p4_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: 4_690,
+        mark_price_ticks: 331,
+        index_price_ticks: 331,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 1_000,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 5,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (r5p4_im, r5p4_mm) = affine_r5_p3_model
+        .position_margin(&affine_r5_p4_pos)
+        .unwrap();
+    affine_r5_p4_pos.initial_margin = r5p4_im;
+    affine_r5_p4_pos.maintenance_margin = r5p4_mm;
+    assert_eq!(r5p4_mm, 16);
+    let affine_r5_p4_snap = AccountSnapshot::new(15, 15, 15, r5p4_im, r5p4_mm);
+    let affine_r5_p4_levels = [
+        LiquidityLevel {
+            price_ticks: 329,
+            qty_lots: 1_772,
+        },
+        LiquidityLevel {
+            price_ticks: 327,
+            qty_lots: 285,
+        },
+        LiquidityLevel {
+            price_ticks: 327,
+            qty_lots: 1_092,
+        },
+    ];
+    let affine_r5_p4_book = SliceBook {
+        levels: &affine_r5_p4_levels,
+    };
+    let affine_r5_p4_cfg = CloseoutConfig {
+        taker_fee_num: 19,
+        taker_fee_den: 10_000,
+        max_search_evals: 2_048,
+        ..affine_r5_p3_cfg
+    };
+    let r5p4_ctx = PredicateContext {
+        snapshot: &affine_r5_p4_snap,
+        positions: core::slice::from_ref(&affine_r5_p4_pos),
+        target: CloseoutTarget::Maintenance,
+        taker_fee_num: 19,
+        taker_fee_den: 10_000,
+        query: MonotonicityQuery::SingleLegCloseAtIndex {
+            instrument_id: 10,
+            position_index: 0,
+            price_ticks: 329,
+            level_lots: 1_772,
+        },
+    };
+    assert!(matches!(
+        affine_r5_p3_model.single_leg_step_certificate(&r5p4_ctx, 0, 329, 329, 1_772),
+        SingleLegStepCertificate::AffineBand {
+            margin_slope_num,
+            cash_slope_num,
+            ..
+        } if margin_slope_num > 0 && cash_slope_num > 0
+    ));
+    let r5p4_plan = plan_closeout_with_scratch(
+        3,
+        7,
+        1,
+        0,
+        &affine_r5_p4_snap,
+        None,
+        core::slice::from_ref(&affine_r5_p4_pos),
+        &[],
+        &affine_r5_p4_cfg,
+        &affine_r5_p3_model,
+        &affine_r5_p4_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(r5p4_plan.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(r5p4_plan.intents_count, 1);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 1_367,
+            limit_ticks: 329,
+            ..
+        }
+    ));
+    let affine_r5_p4_positions = [affine_r5_p4_pos];
+    rows.push(measure(
+        "stepped_book_sweep_affine_band_pos_slope_jitter_scan",
+        1,
+        8,
+        1_000,
+        || {
+            let _ = black_box(
+                plan_closeout_with_scratch(
+                    3,
+                    7,
+                    1,
+                    0,
+                    black_box(&affine_r5_p4_snap),
+                    None,
+                    black_box(&affine_r5_p4_positions),
+                    &[],
+                    black_box(&affine_r5_p4_cfg),
+                    &affine_r5_p3_model,
+                    &affine_r5_p4_book,
+                    &mut affine_scratch,
+                )
+                .unwrap(),
+            );
+        },
+    ));
+
+    // InsuranceFund earmark update & rolling draw+insert across load 0.50 and load 0.75
+    // (8,192 / 65,536 / 1,048,576 primary slots under Robin Hood + AVL overflow tree #78).
+    const LARGE_BALANCE: i128 = 1_000_000_000_000_000_000_000;
+    let measure_insurance_load_case = |rows: &mut Vec<BenchStats>,
+                                       earmark_count: usize,
+                                       set_name: &'static str,
+                                       rolling_name: &'static str,
+                                       batch: usize,
+                                       samples: usize| {
+        let mut earmark_fund = InsuranceFund::with_capacity(LARGE_BALANCE, earmark_count).unwrap();
+        for acct in 1..=(earmark_count as u64) {
+            earmark_fund.set_earmark(acct, 100, acct).unwrap();
+        }
+        assert_eq!(earmark_fund.earmark_of(1), 100);
+        assert_eq!(
+            earmark_fund.free_balance_for(1),
+            LARGE_BALANCE - ((earmark_count as i128) - 1) * 100
+        );
+        let mut earmark_step = 0_u64;
+        let mut earmark_slot = 0_usize;
+        rows.push(measure(set_name, 1, batch, samples, || {
             earmark_step = earmark_step.wrapping_add(1);
-            let acct = (earmark_step & 4_095) + 1;
+            earmark_slot += 1;
+            if earmark_slot == earmark_count {
+                earmark_slot = 0;
+            }
+            let acct = (earmark_slot as u64) + 1;
             let amt = 100 + ((earmark_step >> 12) & 1) as i128;
             let _ = black_box(
                 earmark_fund
                     .set_earmark(black_box(acct), black_box(amt), earmark_step)
                     .unwrap(),
             );
-        },
-    ));
+        }));
+        drop(earmark_fund);
 
-    let mut draw_fund = InsuranceFund::with_capacity(LARGE_BALANCE, EARMARK_COUNT).unwrap();
-    let mut live_ids: Vec<u64> = (1..=(EARMARK_COUNT as u64)).collect();
-    for &id in &live_ids {
-        draw_fund.set_earmark(id, 100, id).unwrap();
-    }
-    let mut next_acct_id = (EARMARK_COUNT as u64) + 1;
-    let (pre_draw, pre_intent) = draw_fund.apply_draw(live_ids[0], 1, 1);
-    assert_eq!(pre_draw.drawn, 1);
-    assert_eq!(pre_draw.remaining_shortfall, 0);
-    assert!(pre_intent.is_some());
-    draw_fund.set_earmark(next_acct_id, 100, 1).unwrap();
-    live_ids[0] = next_acct_id;
-    let mut draw_step = 0_usize;
-    rows.push(measure(
-        "insurance_fund_apply_draw_rolling_4096",
-        1,
-        FAST_BATCH,
-        FAST_SAMPLES,
-        || {
+        let mut draw_fund = InsuranceFund::with_capacity(LARGE_BALANCE, earmark_count).unwrap();
+        let mut live_ids: Vec<u64> = (1..=(earmark_count as u64)).collect();
+        for &id in &live_ids {
+            draw_fund.set_earmark(id, 100, id).unwrap();
+        }
+        let mut next_acct_id = (earmark_count as u64) + 1;
+        let (pre_draw, pre_intent) = draw_fund.apply_draw(live_ids[0], 1, 1);
+        assert_eq!(pre_draw.drawn, 1);
+        assert_eq!(pre_draw.remaining_shortfall, 0);
+        assert!(pre_intent.is_some());
+        draw_fund.set_earmark(next_acct_id, 100, 1).unwrap();
+        live_ids[0] = next_acct_id;
+        let mut draw_step = 0_u64;
+        let mut draw_slot = 0_usize;
+        rows.push(measure(rolling_name, 1, batch, samples, || {
             draw_step = draw_step.wrapping_add(1);
-            let slot = draw_step & 4_095;
-            let old_id = live_ids[slot];
-            let (draw, draw_intent) = draw_fund.apply_draw(black_box(old_id), 1, draw_step as u64);
+            draw_slot += 1;
+            if draw_slot == earmark_count {
+                draw_slot = 0;
+            }
+            let old_id = live_ids[draw_slot];
+            let (draw, draw_intent) = draw_fund.apply_draw(black_box(old_id), 1, draw_step);
             next_acct_id = next_acct_id.wrapping_add(1);
-            live_ids[slot] = next_acct_id;
-            let set_intent = draw_fund
-                .set_earmark(next_acct_id, 100, draw_step as u64)
-                .unwrap();
+            live_ids[draw_slot] = next_acct_id;
+            let set_intent = draw_fund.set_earmark(next_acct_id, 100, draw_step).unwrap();
             let _ = black_box((draw, draw_intent, set_intent));
-        },
-    ));
+        }));
+    };
+
+    for (earmark_count, set_name, rolling_name, batch, samples) in [
+        (
+            4_096_usize,
+            "insurance_fund_set_earmark_4096",
+            "insurance_fund_apply_draw_rolling_4096",
+            FAST_BATCH,
+            FAST_SAMPLES,
+        ),
+        (
+            6_144_usize,
+            "insurance_fund_set_earmark_6144_load_075",
+            "insurance_fund_apply_draw_rolling_6144_load_075",
+            FAST_BATCH,
+            FAST_SAMPLES,
+        ),
+        (
+            49_152_usize,
+            "insurance_fund_set_earmark_49152_load_075",
+            "insurance_fund_apply_draw_rolling_49152_load_075",
+            1_024,
+            1_000,
+        ),
+        (
+            786_432_usize,
+            "insurance_fund_set_earmark_786432_load_075",
+            "insurance_fund_apply_draw_rolling_786432_load_075",
+            256,
+            1_000,
+        ),
+    ] {
+        measure_insurance_load_case(
+            &mut rows,
+            earmark_count,
+            set_name,
+            rolling_name,
+            batch,
+            samples,
+        );
+    }
 
     // Stage-2 credited collateral near break-even across 10 same-price thin levels (issue #45 / N-3).
     const CDEN: i128 = 1_000_000_000_000;
