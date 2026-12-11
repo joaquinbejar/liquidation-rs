@@ -1,14 +1,16 @@
-//! Regression and scaling tests for Round 8 Issue #79 / N5-1:
-//! - `simulate_cascade` precomputes the index of the first non-zero-quantity level
-//!   (`bid_first_nonzero`, `ask_first_nonzero`) before the round loop and resets
-//!   `bid_cursor` / `ask_cursor` to those indices (instead of `0`) when
+//! Regression and scaling tests for Issue #79 (N5-1 & R6-P3):
+//! - `simulate_cascade` filters out all zero-quantity levels (`qty_lots == 0`) when
+//!   constructing `bid_book` and `ask_book`, while preserving the unfiltered
+//!   `last()` price for the unfilled-depth fallback reference price.
+//! - Leading, interior, and trailing zero-quantity levels (`qty_lots == 0`) never
+//!   fill, trade, or replenish, so dropping them keeps every round `O(1)` in the
+//!   number of zero-quantity levels `Z` instead of `O(Z)` per round when
 //!   `replenishment_rate > 0.0`.
-//! - Leading zero-quantity levels (`qty_lots == 0`) can never replenish and are skipped
-//!   in `O(1)` per round instead of being walked `O(Z)` per round.
 //! - Verifies bit-exact parity against the naive eager oracle across `Z = 0`, `1_000`,
-//!   `20_000` leading zero-quantity levels, interleaved and trailing zero-quantity levels,
-//!   and empty / all-zero books across `rho = 0.0, 0.25, 1.0` on both bid and ask sides.
-//! - Verifies `O(1)` per-round scaling independent of leading zero-level count `Z`.
+//!   `10_000`, `20_000`, `100_000` leading and interior zero-quantity levels, interleaved
+//!   and trailing zero-quantity levels, and empty / all-zero books across
+//!   `rho = 0.0, 0.25, 0.5, 1.0` on both bid and ask sides.
+//! - Verifies `O(1)` per-round scaling independent of zero-level count `Z`.
 
 #![cfg(feature = "analytics")]
 #![allow(clippy::float_arithmetic)]
@@ -896,6 +898,305 @@ fn leading_zero_levels_scaling_is_o1_independent_of_z() {
         assert!(
             ratio_20k_vs_0 < 5.0,
             "ask Z=20k / Z=0 ratio={ratio_20k_vs_0:.2}x at rho={rho} suggests O(Z * R) scaling"
+        );
+    }
+}
+
+/// Builds the `k2_cascade_interior_zero_levels` scenario (`R` rounds, 1 long liquidation/round):
+/// `bids: [81 x 1], [interior_zeros zero levels], [59 x 1e9]`.
+/// Each round liquidates `position_qty = 2.0`, exhausting the `[81 x 1]` front level and
+/// crossing the `interior_zeros` gap into `[59 x 1e9]`.
+fn build_long_chain_with_interior_zeros(
+    interior_zeros: usize,
+    rounds: usize,
+    replenishment_rate: f64,
+) -> (Vec<SimulatedAccount>, BookDepthModel, CascadeConfig) {
+    let initial_mark = 100.0_f64;
+    let shocked_mark = 85.0_f64;
+    let position_qty = 2.0_f64;
+    // Exact power-of-two step delta (`1 / 512`) keeps `current_mark` exact over 20k rounds.
+    let gamma = 1.0_f64 / 1024.0_f64;
+    let step_delta = gamma * position_qty;
+
+    let mut accounts = Vec::with_capacity(rounds);
+    for step in 0..rounds {
+        let p_step = shocked_mark - (step as f64) * step_delta;
+        // `equity - mm = initial_cash - 200 + 1.90 * M`.
+        // At `M = p_step`: `-0.0015` (breached); at `M = p_step + step_delta`: `+0.00221` (healthy).
+        accounts.push(SimulatedAccount {
+            account_id: (step + 1) as u64,
+            initial_cash: 200.0 - 1.90 * p_step - 0.0015,
+            position_qty,
+            entry_price: initial_mark,
+            initial_margin_rate: 0.10,
+            maintenance_margin_rate: 0.05,
+        });
+    }
+
+    let mut bid_levels = Vec::with_capacity(interior_zeros + 2);
+    bid_levels.push(LiquidityLevel {
+        price_ticks: 81,
+        qty_lots: 1,
+    });
+    for _ in 0..interior_zeros {
+        bid_levels.push(LiquidityLevel {
+            price_ticks: 70,
+            qty_lots: 0,
+        });
+    }
+    bid_levels.push(LiquidityLevel {
+        price_ticks: 59,
+        qty_lots: 1_000_000_000,
+    });
+
+    let book = BookDepthModel {
+        bid_levels,
+        ask_levels: vec![LiquidityLevel {
+            price_ticks: 101,
+            qty_lots: 1_000,
+        }],
+        tick_scale: 1.0,
+        lot_scale: 1.0,
+        replenishment_rate,
+    };
+
+    let config = CascadeConfig {
+        initial_mark_price: initial_mark,
+        initial_shock_pct: -0.15,
+        permanent_impact_gamma: gamma,
+        max_unfilled_slippage_pct: 0.25,
+        closeout_fee_rate: 0.0005,
+        initial_insurance_fund: 1.0e9,
+        max_rounds: usize::MAX,
+    };
+
+    (accounts, book, config)
+}
+
+/// Mirrored ask-side `k2_cascade_interior_zero_levels` scenario (`R` rounds, 1 short liquidation/round):
+/// `asks: [119 x 1], [interior_zeros zero levels], [141 x 1e9]`.
+fn build_short_chain_with_interior_zeros(
+    interior_zeros: usize,
+    rounds: usize,
+    replenishment_rate: f64,
+) -> (Vec<SimulatedAccount>, BookDepthModel, CascadeConfig) {
+    let initial_mark = 100.0_f64;
+    let shocked_mark = 115.0_f64;
+    let position_qty = -2.0_f64;
+    let gamma = 1.0_f64 / 1024.0_f64;
+    let step_delta = gamma * (-position_qty);
+
+    let mut accounts = Vec::with_capacity(rounds);
+    for step in 0..rounds {
+        let p_step = shocked_mark + (step as f64) * step_delta;
+        // `equity - mm = initial_cash + 200 - 2.10 * M`.
+        // At `M = p_step`: `-0.0015` (breached); at `M = p_step - step_delta`: `+0.00260` (healthy).
+        accounts.push(SimulatedAccount {
+            account_id: (step + 1) as u64,
+            initial_cash: 2.10 * p_step - 200.0 - 0.0015,
+            position_qty,
+            entry_price: initial_mark,
+            initial_margin_rate: 0.10,
+            maintenance_margin_rate: 0.05,
+        });
+    }
+
+    let mut ask_levels = Vec::with_capacity(interior_zeros + 2);
+    ask_levels.push(LiquidityLevel {
+        price_ticks: 119,
+        qty_lots: 1,
+    });
+    for _ in 0..interior_zeros {
+        ask_levels.push(LiquidityLevel {
+            price_ticks: 130,
+            qty_lots: 0,
+        });
+    }
+    ask_levels.push(LiquidityLevel {
+        price_ticks: 141,
+        qty_lots: 1_000_000_000,
+    });
+
+    let book = BookDepthModel {
+        bid_levels: vec![LiquidityLevel {
+            price_ticks: 99,
+            qty_lots: 1_000,
+        }],
+        ask_levels,
+        tick_scale: 1.0,
+        lot_scale: 1.0,
+        replenishment_rate,
+    };
+
+    let config = CascadeConfig {
+        initial_mark_price: initial_mark,
+        initial_shock_pct: 0.15,
+        permanent_impact_gamma: gamma,
+        max_unfilled_slippage_pct: 0.25,
+        closeout_fee_rate: 0.0005,
+        initial_insurance_fund: 1.0e9,
+        max_rounds: usize::MAX,
+    };
+
+    (accounts, book, config)
+}
+
+#[test]
+fn interior_zero_levels_bit_exact_vs_naive_oracle_long_and_short() {
+    let rounds = 100_usize;
+    for rho in [0.0_f64, 0.25_f64, 0.5_f64, 1.0_f64] {
+        let mut baseline_long: Option<CascadeReport> = None;
+        let mut baseline_short: Option<CascadeReport> = None;
+
+        for z in [0_usize, 1_000_usize, 10_000_usize, 100_000_usize] {
+            let (accounts_l, book_l, cfg_l) = build_long_chain_with_interior_zeros(z, rounds, rho);
+            let actual_l = simulate_cascade(&accounts_l, &book_l, &cfg_l).unwrap();
+            let expected_l = naive_simulate_cascade(&accounts_l, &book_l, &cfg_l).unwrap();
+
+            assert_eq!(actual_l.accounts_liquidated, rounds);
+            assert_eq!(actual_l.rounds_to_converge, rounds + 1);
+            assert_reports_bit_identical(
+                &actual_l,
+                &expected_l,
+                &format!("interior_long z={z} rho={rho}"),
+            );
+            if let Some(ref base) = baseline_long {
+                assert_reports_bit_identical(
+                    &actual_l,
+                    base,
+                    &format!("interior_long z={z} vs z=0 rho={rho}"),
+                );
+            } else {
+                baseline_long = Some(actual_l);
+            }
+
+            let (accounts_s, book_s, cfg_s) = build_short_chain_with_interior_zeros(z, rounds, rho);
+            let actual_s = simulate_cascade(&accounts_s, &book_s, &cfg_s).unwrap();
+            let expected_s = naive_simulate_cascade(&accounts_s, &book_s, &cfg_s).unwrap();
+
+            assert_eq!(actual_s.accounts_liquidated, rounds);
+            assert_eq!(actual_s.rounds_to_converge, rounds + 1);
+            assert_reports_bit_identical(
+                &actual_s,
+                &expected_s,
+                &format!("interior_short z={z} rho={rho}"),
+            );
+            if let Some(ref base) = baseline_short {
+                assert_reports_bit_identical(
+                    &actual_s,
+                    base,
+                    &format!("interior_short z={z} vs z=0 rho={rho}"),
+                );
+            } else {
+                baseline_short = Some(actual_s);
+            }
+        }
+    }
+}
+
+#[test]
+fn interior_zero_levels_scaling_is_o1_independent_of_z() {
+    let rounds = 20_000_usize;
+    let z_values = [0_usize, 1_000_usize, 10_000_usize, 100_000_usize];
+
+    for rho in [0.0_f64, 0.25_f64, 0.5_f64, 1.0_f64] {
+        let (acc_0, book_0, cfg_0) = build_long_chain_with_interior_zeros(0, rounds, rho);
+        let warm =
+            simulate_cascade(black_box(&acc_0), black_box(&book_0), black_box(&cfg_0)).unwrap();
+        assert_eq!(warm.accounts_liquidated, rounds);
+        assert_eq!(warm.rounds_to_converge, rounds + 1);
+
+        let mut ns_by_z = Vec::with_capacity(z_values.len());
+        let mut dt_by_z = Vec::with_capacity(z_values.len());
+
+        for &z in &z_values {
+            let (acc, book, cfg) = build_long_chain_with_interior_zeros(z, rounds, rho);
+            let t = Instant::now();
+            let rep = simulate_cascade(black_box(&acc), black_box(&book), black_box(&cfg)).unwrap();
+            let dt = t.elapsed();
+
+            assert_reports_bit_identical(
+                &rep,
+                &warm,
+                &format!("interior_long_scaling Z={z} vs Z=0 rho={rho}"),
+            );
+            let ns_per_round = (dt.as_secs_f64() * 1.0e9) / (rounds as f64);
+            ns_by_z.push(ns_per_round);
+            dt_by_z.push(dt);
+        }
+
+        let ratio_100k_vs_0 = ns_by_z[3] / ns_by_z[0].max(1.0);
+        eprintln!(
+            "r6_p3_interior_long_scaling rho={rho}: Z=0 ({:.2} ms, {:.1} ns/round), Z=1k ({:.2} ms, {:.1} ns/round), Z=10k ({:.2} ms, {:.1} ns/round), Z=100k ({:.2} ms, {:.1} ns/round), ratio_100k_vs_0={ratio_100k_vs_0:.2}x",
+            dt_by_z[0].as_secs_f64() * 1_000.0,
+            ns_by_z[0],
+            dt_by_z[1].as_secs_f64() * 1_000.0,
+            ns_by_z[1],
+            dt_by_z[2].as_secs_f64() * 1_000.0,
+            ns_by_z[2],
+            dt_by_z[3].as_secs_f64() * 1_000.0,
+            ns_by_z[3],
+        );
+
+        assert!(
+            dt_by_z[3].as_secs_f64() < 1.0,
+            "interior long Z=100k, R=20k at rho={rho} took too long: {:?}",
+            dt_by_z[3]
+        );
+        assert!(
+            ratio_100k_vs_0 < 5.0,
+            "interior long Z=100k / Z=0 ratio={ratio_100k_vs_0:.2}x at rho={rho} suggests O(Z * R) scaling"
+        );
+    }
+
+    // Mirrored ask-side scaling across Z = 0, 1_000, 10_000, 100_000 and rho = 0.0, 0.25, 0.5, 1.0.
+    for rho in [0.0_f64, 0.25_f64, 0.5_f64, 1.0_f64] {
+        let (acc_0, book_0, cfg_0) = build_short_chain_with_interior_zeros(0, rounds, rho);
+        let warm =
+            simulate_cascade(black_box(&acc_0), black_box(&book_0), black_box(&cfg_0)).unwrap();
+        assert_eq!(warm.accounts_liquidated, rounds);
+        assert_eq!(warm.rounds_to_converge, rounds + 1);
+
+        let mut ns_by_z = Vec::with_capacity(z_values.len());
+        let mut dt_by_z = Vec::with_capacity(z_values.len());
+
+        for &z in &z_values {
+            let (acc, book, cfg) = build_short_chain_with_interior_zeros(z, rounds, rho);
+            let t = Instant::now();
+            let rep = simulate_cascade(black_box(&acc), black_box(&book), black_box(&cfg)).unwrap();
+            let dt = t.elapsed();
+
+            assert_reports_bit_identical(
+                &rep,
+                &warm,
+                &format!("interior_short_scaling Z={z} vs Z=0 rho={rho}"),
+            );
+            let ns_per_round = (dt.as_secs_f64() * 1.0e9) / (rounds as f64);
+            ns_by_z.push(ns_per_round);
+            dt_by_z.push(dt);
+        }
+
+        let ratio_100k_vs_0 = ns_by_z[3] / ns_by_z[0].max(1.0);
+        eprintln!(
+            "r6_p3_interior_short_scaling rho={rho}: Z=0 ({:.2} ms, {:.1} ns/round), Z=1k ({:.2} ms, {:.1} ns/round), Z=10k ({:.2} ms, {:.1} ns/round), Z=100k ({:.2} ms, {:.1} ns/round), ratio_100k_vs_0={ratio_100k_vs_0:.2}x",
+            dt_by_z[0].as_secs_f64() * 1_000.0,
+            ns_by_z[0],
+            dt_by_z[1].as_secs_f64() * 1_000.0,
+            ns_by_z[1],
+            dt_by_z[2].as_secs_f64() * 1_000.0,
+            ns_by_z[2],
+            dt_by_z[3].as_secs_f64() * 1_000.0,
+            ns_by_z[3],
+        );
+
+        assert!(
+            dt_by_z[3].as_secs_f64() < 1.0,
+            "interior short Z=100k, R=20k at rho={rho} took too long: {:?}",
+            dt_by_z[3]
+        );
+        assert!(
+            ratio_100k_vs_0 < 5.0,
+            "interior short Z=100k / Z=0 ratio={ratio_100k_vs_0:.2}x at rho={rho} suggests O(Z * R) scaling"
         );
     }
 }
