@@ -26,6 +26,9 @@ pub(crate) struct BookDepthCursor {
     pub(crate) side: CloseSide,
     pub(crate) next_level_idx: usize,
     pub(crate) used_lots_at_level: u64,
+    pub(crate) level_start: usize,
+    pub(crate) level_len: usize,
+    pub(crate) last_limit: Option<(u128, usize)>,
 }
 
 /// Precomputed per-position metadata and slice indices into [`LiquidationScratch::pro_rata_levels_buf`]
@@ -33,6 +36,7 @@ pub(crate) struct BookDepthCursor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CachedProRataLeg {
     pub(crate) pos_index: usize,
+    pub(crate) cursor_idx: usize,
     pub(crate) is_sell: bool,
     pub(crate) abs_qty: u64,
     pub(crate) level_start: usize,
@@ -140,5 +144,17 @@ impl LiquidationScratch {
         self.pro_rata_levels_buf.clear();
         self.pro_rata_contexts_buf.clear();
         self.depth_cursors_buf.clear();
+    }
+
+    /// Returns the number of book depth levels currently cached in the `ProRataPortfolio` scratch buffer.
+    #[must_use]
+    pub fn pro_rata_levels_len(&self) -> usize {
+        self.pro_rata_levels_buf.len()
+    }
+
+    /// Returns the allocated element capacity of the `ProRataPortfolio` level scratch buffer.
+    #[must_use]
+    pub fn pro_rata_levels_capacity(&self) -> usize {
+        self.pro_rata_levels_buf.capacity()
     }
 }

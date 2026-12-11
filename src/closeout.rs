@@ -686,7 +686,7 @@ fn is_target_met(
     }
 }
 
-fn slippage_limit_ticks(
+fn validate_slippage_inputs(
     pos: &PositionSnapshot,
     config: &CloseoutConfig,
 ) -> Result<u128, LiquidationError> {
@@ -704,6 +704,20 @@ fn slippage_limit_ticks(
             "reference price must be positive for closeout",
         ));
     }
+    if pos.quantity_lots < 0 {
+        config
+            .max_slippage_den
+            .checked_add(config.max_slippage_num)
+            .ok_or(LiquidationError::ArithmeticOverflow)?;
+    }
+    Ok(ref_p)
+}
+
+fn slippage_limit_ticks(
+    pos: &PositionSnapshot,
+    config: &CloseoutConfig,
+) -> Result<u128, LiquidationError> {
+    let ref_p = validate_slippage_inputs(pos, config)?;
     let den = U256::from_u128(config.max_slippage_den);
     if pos.quantity_lots > 0 {
         // Sell close: ceil_to_tick(ref_p * (1 - max_slippage))
@@ -711,10 +725,7 @@ fn slippage_limit_ticks(
         ceil_to_tick(num, den, pos.tick_size)
     } else {
         // Buy close: floor_to_tick(ref_p * (1 + max_slippage))
-        let factor = config
-            .max_slippage_den
-            .checked_add(config.max_slippage_num)
-            .ok_or(LiquidationError::ArithmeticOverflow)?;
+        let factor = config.max_slippage_den + config.max_slippage_num;
         let num = U256::mul_u128(ref_p, factor);
         floor_to_tick(num, den, pos.tick_size)
     }
@@ -799,6 +810,9 @@ fn init_depth_cursors(scratch: &mut LiquidationScratch) {
                 side: CloseSide::from_is_sell(pos.quantity_lots > 0),
                 next_level_idx: 0,
                 used_lots_at_level: 0,
+                level_start: 0,
+                level_len: 0,
+                last_limit: None,
             });
         }
     }
@@ -2758,29 +2772,59 @@ where
         scratch.saved_qty_buf.push(pos.quantity_lots);
     }
 
-    // Validate all open positions and cache slippage limits + visible book levels once in
-    // reusable scratch Vecs (no 64-position stack limit; zero allocations when warm).
+    // Validate all open positions before snapshotting book depth once per unique
+    // `(instrument_id, side)` in reusable scratch Vecs (zero allocations when warm).
     init_depth_cursors(scratch);
-    scratch.pro_rata_legs_buf.clear();
+    for pos in &scratch.positions_buf {
+        if pos.quantity_lots != 0 {
+            let _ = validate_slippage_inputs(pos, config)?;
+        }
+    }
+
     scratch.pro_rata_levels_buf.clear();
+    if config.max_levels > 0 {
+        for cursor in &mut scratch.depth_cursors_buf {
+            let is_sell = matches!(cursor.side, CloseSide::Sell);
+            let levels = book.opposite_levels(cursor.instrument_id, is_sell);
+            let level_start = scratch.pro_rata_levels_buf.len();
+            scratch
+                .pro_rata_levels_buf
+                .extend(levels.iter().take(config.max_levels).copied());
+            cursor.level_start = level_start;
+            cursor.level_len = scratch.pro_rata_levels_buf.len() - level_start;
+        }
+    }
+
+    scratch.pro_rata_legs_buf.clear();
     for (idx, pos) in scratch.positions_buf.iter().enumerate() {
         if pos.quantity_lots == 0 {
             continue;
         }
         let is_sell = pos.quantity_lots > 0;
         let limit_ticks = slippage_limit_ticks(pos, config)?;
-        let levels = book.opposite_levels(pos.instrument_id, is_sell);
-        let level_start = scratch.pro_rata_levels_buf.len();
-        scratch.pro_rata_levels_buf.extend(
-            levels
+        let Some(cursor_idx) =
+            depth_cursor_index(&scratch.depth_cursors_buf, pos.instrument_id, is_sell)
+        else {
+            continue;
+        };
+        let cursor = &mut scratch.depth_cursors_buf[cursor_idx];
+        let level_start = cursor.level_start;
+        let level_len = if let Some((cached_limit, cached_len)) = cursor.last_limit
+            && cached_limit == limit_ticks
+        {
+            cached_len
+        } else {
+            let computed_len = scratch.pro_rata_levels_buf
+                [level_start..level_start + cursor.level_len]
                 .iter()
-                .take(config.max_levels)
                 .take_while(|lvl| level_within_limit(is_sell, lvl.price_ticks, limit_ticks))
-                .copied(),
-        );
-        let level_len = scratch.pro_rata_levels_buf.len() - level_start;
+                .count();
+            cursor.last_limit = Some((limit_ticks, computed_len));
+            computed_len
+        };
         scratch.pro_rata_legs_buf.push(CachedProRataLeg {
             pos_index: idx,
+            cursor_idx,
             is_sell,
             abs_qty: pos.quantity_lots.unsigned_abs(),
             level_start,
@@ -2951,11 +2995,7 @@ where
         if target_close == 0 {
             continue;
         }
-        let Some(cursor_idx) =
-            depth_cursor_index(&scratch.depth_cursors_buf, pos.instrument_id, leg.is_sell)
-        else {
-            continue;
-        };
+        let cursor_idx = leg.cursor_idx;
         let mut rem = target_close;
         let mut closed_total = 0_u64;
 
@@ -3065,11 +3105,7 @@ where
             continue;
         }
         let leg = scratch.pro_rata_legs_buf[cand.sort_key as usize];
-        let Some(cursor_idx) =
-            depth_cursor_index(&scratch.depth_cursors_buf, pos.instrument_id, leg.is_sell)
-        else {
-            continue;
-        };
+        let cursor_idx = leg.cursor_idx;
         let mut rem = target_close;
 
         while rem > 0 {
