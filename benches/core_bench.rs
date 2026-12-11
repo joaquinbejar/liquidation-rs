@@ -1159,7 +1159,7 @@ fn bench_gapped_closeout_insurance_and_waterfall(c: &mut Criterion) {
             qty_lots,
             limit_ticks: 992_681,
             ..
-        } if qty_lots >= 2_632_600
+        } if (2_632_600..=3_554_010).contains(&qty_lots)
     ));
     c.bench_function("stepped_book_sweep_affine_band_c4_1m_budget32", |b| {
         b.iter(|| {
@@ -1368,11 +1368,7 @@ fn bench_gapped_closeout_insurance_and_waterfall(c: &mut Criterion) {
     .unwrap();
     assert_eq!(c8_plan.outcome, CloseoutOutcome::TargetMet);
     assert_eq!(c8_plan.intents_count, 1);
-    assert!(
-        c8_plan.evals_used <= 3_000,
-        "C8 evals={}",
-        c8_plan.evals_used
-    );
+    assert!(c8_plan.evals_used <= 16, "C8 evals={}", c8_plan.evals_used);
     assert!(matches!(
         affine_scratch.intents_buf[0],
         LiquidationIntent::SubmitCloseOrder {
@@ -1398,6 +1394,162 @@ fn bench_gapped_closeout_insurance_and_waterfall(c: &mut Criterion) {
                         black_box(&c8_cfg),
                         &c8_model,
                         &c8_book,
+                        &mut affine_scratch,
+                    )
+                    .unwrap(),
+                )
+            });
+        },
+    );
+
+    // 1e. Favourable-price AffineBand SteppedBookSweep (issue #96 R8-2 / C11, mark 1e9, 1/1M, budget 1e6).
+    let mut c11_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: 20_000_000,
+        mark_price_ticks: 1_000_000_000,
+        index_price_ticks: 1_000_000_000,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 1_000_000,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (c11_im, c11_mm) = c8_model.position_margin(&c11_pos).unwrap();
+    c11_pos.initial_margin = c11_im;
+    c11_pos.maintenance_margin = c11_mm;
+    let c11_snap = AccountSnapshot::new(1_000_000_000_000, c11_mm - 3, c11_mm - 3, c11_im, c11_mm);
+    let c11_levels = [LiquidityLevel {
+        price_ticks: 1_000_000_001,
+        qty_lots: 20_000_000,
+    }];
+    let c11_book = SliceBook {
+        levels: &c11_levels,
+    };
+    let c11_positions = [c11_pos];
+    let c11_plan = plan_closeout_with_scratch(
+        8,
+        7,
+        1,
+        0,
+        &c11_snap,
+        None,
+        &c11_positions,
+        &[],
+        &c8_cfg,
+        &c8_model,
+        &c11_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(c11_plan.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(c11_plan.intents_count, 1);
+    assert!(
+        c11_plan.evals_used <= 16,
+        "C11 evals={}",
+        c11_plan.evals_used
+    );
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 4_000_000,
+            limit_ticks: 1_000_000_001,
+            ..
+        }
+    ));
+    c.bench_function(
+        "stepped_book_sweep_affine_band_c11_favorable_1e9_1m_budget1e6",
+        |b| {
+            b.iter(|| {
+                black_box(
+                    plan_closeout_with_scratch(
+                        8,
+                        7,
+                        1,
+                        0,
+                        black_box(&c11_snap),
+                        None,
+                        black_box(&c11_positions),
+                        &[],
+                        black_box(&c8_cfg),
+                        &c8_model,
+                        &c11_book,
+                        &mut affine_scratch,
+                    )
+                    .unwrap(),
+                )
+            });
+        },
+    );
+
+    // 1f. Fractional-mark N8-1 hoisted per-lot scan (e_mod_cd != 0, mm_drop_per_lot >= 1).
+    let mut n8_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: 100_000,
+        mark_price_ticks: 10_000_001,
+        index_price_ticks: 10_000_001,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 10_000,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (n8_im, n8_mm) = c8_model.position_margin(&n8_pos).unwrap();
+    n8_pos.initial_margin = n8_im;
+    n8_pos.maintenance_margin = n8_mm;
+    let n8_snap = AccountSnapshot::new(1_000_000_000_000, n8_mm - 2, n8_mm - 2, n8_im, n8_mm);
+    let n8_levels = [LiquidityLevel {
+        price_ticks: 10_000_002,
+        qty_lots: 100_000,
+    }];
+    let n8_book = SliceBook { levels: &n8_levels };
+    let n8_positions = [n8_pos];
+    let n8_plan = plan_closeout_with_scratch(
+        9,
+        7,
+        1,
+        0,
+        &n8_snap,
+        None,
+        &n8_positions,
+        &[],
+        &c8_cfg,
+        &c8_model,
+        &n8_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(n8_plan.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(n8_plan.intents_count, 1);
+    assert!(
+        n8_plan.evals_used >= 1_000,
+        "n8 evals={}",
+        n8_plan.evals_used
+    );
+    c.bench_function(
+        "stepped_book_sweep_affine_band_n8_1_fractional_mark_scan",
+        |b| {
+            b.iter(|| {
+                black_box(
+                    plan_closeout_with_scratch(
+                        9,
+                        7,
+                        1,
+                        0,
+                        black_box(&n8_snap),
+                        None,
+                        black_box(&n8_positions),
+                        &[],
+                        black_box(&c8_cfg),
+                        &c8_model,
+                        &n8_book,
                         &mut affine_scratch,
                     )
                     .unwrap(),

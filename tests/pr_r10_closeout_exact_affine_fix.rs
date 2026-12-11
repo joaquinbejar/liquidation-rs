@@ -368,10 +368,10 @@ fn issue_76_c7_never_curing_levels_take_zero_evals_across_all_budgets() {
             assert_eq!(closed, 5_265_200);
             assert!(plan.evals_used <= 256, "evals={}", plan.evals_used);
         } else {
-            // Sound breakpoint walk never bisects non-monotone levels; at budget 32/64 (< ~146 drops)
-            // it falls back to the verified full-level cure (10_000_000) without stalling.
+            // Probe-first (k0 / k_cert) guarantees a near-minimal verified cure within <= 1.35x
+            // of the exact 5_265_200 reference even at small budgets (never whole-level 10_000_000).
             assert!(
-                (5_265_200..=l_10m).contains(&closed),
+                (5_265_200..=((5_265_200 * 135) / 100)).contains(&closed) && closed < l_10m,
                 "budget={budget} closed={closed}"
             );
         }
@@ -811,7 +811,7 @@ fn issue_76_c4_small_slope_large_window_jumps_and_cures_within_budget() {
     assert_eq!(plan_b64.outcome, CloseoutOutcome::TargetMet);
     let closed_b64 = total_closed_lots(&scratch);
     assert!(
-        (2_632_600..=10_000_000).contains(&closed_b64),
+        (2_632_600..=((2_632_600 * 135) / 100)).contains(&closed_b64),
         "c4 b64 closed={closed_b64}"
     );
 
