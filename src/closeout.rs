@@ -2486,6 +2486,323 @@ fn affine_band_cannot_cure(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
+fn analytic_cure_estimate_k(
+    cur_target_margin: i128,
+    proj_collateral: i128,
+    proj_cash: i128,
+    lo: u64,
+    upper: u64,
+    margin_slope_num: i128,
+    margin_slope_den: u128,
+    cash_slope_num: i128,
+    cash_slope_den: u128,
+) -> u64 {
+    let mut k_est = lo;
+    let margin_gap = cur_target_margin.saturating_sub(proj_collateral).max(0);
+    if margin_gap > 0 && margin_slope_num > 0 {
+        let km = ceil_mul_div_u64_opt(
+            margin_gap as u128,
+            margin_slope_den,
+            margin_slope_num as u128,
+            upper,
+        )
+        .unwrap_or(upper);
+        k_est = k_est.max(km);
+    }
+    let cash_gap = proj_cash.saturating_neg().max(0);
+    if cash_gap > 0 && cash_slope_num > 0 {
+        let kc = ceil_mul_div_u64_opt(
+            cash_gap as u128,
+            cash_slope_den,
+            cash_slope_num as u128,
+            upper,
+        )
+        .unwrap_or(upper);
+        k_est = k_est.max(kc);
+    }
+    k_est.clamp(lo, upper)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn advance_or_prune_affine_k<M: MarginModel + ?Sized>(
+    ev: &SingleLevelEval,
+    k: u64,
+    bound_hi: u64,
+    proj_cash: i128,
+    adverse_or_flat_slip: bool,
+    target: CloseoutTarget,
+    pos: &PositionSnapshot,
+    model: &M,
+) -> Option<u64> {
+    if k >= bound_hi {
+        return None;
+    }
+    if adverse_or_flat_slip {
+        if pos.estimated_cash_release_per_lot <= 0 && proj_cash.saturating_add(ev.cash_delta) < 0 {
+            return None;
+        }
+        if !ev.margin_ok {
+            let cur_pos_tm = match target {
+                CloseoutTarget::Maintenance => ev.new_pos_mm,
+                CloseoutTarget::Initial => ev.new_pos_im,
+                CloseoutTarget::Flat => 0,
+            };
+            if cur_pos_tm <= 0 {
+                return None;
+            }
+            if let Some(k_next) = model.next_margin_drop_k(pos, target, k, bound_hi) {
+                return Some(k_next);
+            }
+            // Distinguish "implemented and no drop in (k..=bound_hi]" from "hook not implemented".
+            let pos_q = pos.quantity_lots.unsigned_abs();
+            if bound_hi >= pos_q || model.next_margin_drop_k(pos, target, k, pos_q).is_some() {
+                return None;
+            }
+        }
+    }
+    Some(k + 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bisect_verified_affine_cure<M: MarginModel + ?Sized>(
+    mut left: u64,
+    mut bk: u64,
+    pos_idx: usize,
+    price_ticks: u128,
+    proj_cash: i128,
+    proj_collateral: i128,
+    marks_known: bool,
+    target: CloseoutTarget,
+    additive: bool,
+    base_other_im: i128,
+    base_other_mm: i128,
+    adverse_or_flat_slip: bool,
+    pos: &PositionSnapshot,
+    config: &CloseoutConfig,
+    model: &M,
+    scratch: &mut LiquidationScratch,
+    evals_used: &mut u32,
+) -> Result<u64, LiquidationError> {
+    while left < bk {
+        let rem = config.max_search_evals.saturating_sub(*evals_used);
+        if rem == 0 {
+            break;
+        }
+        if bk - left <= u64::from(rem) {
+            let mut scan_k = left;
+            while scan_k < bk {
+                let Some(ev) = eval_single_level_k_counted(
+                    pos_idx,
+                    scan_k,
+                    price_ticks,
+                    proj_cash,
+                    proj_collateral,
+                    marks_known,
+                    target,
+                    additive,
+                    base_other_im,
+                    base_other_mm,
+                    config,
+                    model,
+                    scratch,
+                    evals_used,
+                )?
+                else {
+                    return Ok(bk);
+                };
+                if ev.cures {
+                    return Ok(scan_k);
+                }
+                let Some(next_k) = advance_or_prune_affine_k(
+                    &ev,
+                    scan_k,
+                    bk - 1,
+                    proj_cash,
+                    adverse_or_flat_slip,
+                    target,
+                    pos,
+                    model,
+                ) else {
+                    return Ok(bk);
+                };
+                scan_k = next_k;
+            }
+            return Ok(bk);
+        }
+        let raw_mid = left + (bk - left) / 2;
+        let mid = if adverse_or_flat_slip && raw_mid < bk - 1 {
+            model
+                .next_margin_drop_k(pos, target, raw_mid, bk - 1)
+                .unwrap_or(raw_mid)
+        } else {
+            raw_mid
+        };
+        let Some(ev) = eval_single_level_k_counted(
+            pos_idx,
+            mid,
+            price_ticks,
+            proj_cash,
+            proj_collateral,
+            marks_known,
+            target,
+            additive,
+            base_other_im,
+            base_other_mm,
+            config,
+            model,
+            scratch,
+            evals_used,
+        )?
+        else {
+            break;
+        };
+        if ev.cures {
+            bk = mid;
+        } else if let Some(next_k) = advance_or_prune_affine_k(
+            &ev,
+            mid,
+            bk - 1,
+            proj_cash,
+            adverse_or_flat_slip,
+            target,
+            pos,
+            model,
+        ) {
+            left = next_k;
+        } else {
+            return Ok(bk);
+        }
+    }
+    Ok(bk)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_affine_probes<M: MarginModel + ?Sized>(
+    scan_left: &mut u64,
+    upper: u64,
+    close_cap: u64,
+    k0: u64,
+    k_cert: Option<u64>,
+    best_verified_k: &mut Option<u64>,
+    pos_idx: usize,
+    price_ticks: u128,
+    proj_cash: i128,
+    proj_collateral: i128,
+    marks_known: bool,
+    target: CloseoutTarget,
+    additive: bool,
+    base_other_im: i128,
+    base_other_mm: i128,
+    adverse_or_flat_slip: bool,
+    pos: &PositionSnapshot,
+    config: &CloseoutConfig,
+    model: &M,
+    scratch: &mut LiquidationScratch,
+    evals_used: &mut u32,
+) -> Result<Option<u64>, LiquidationError> {
+    if k0 >= *scan_left
+        && k0 <= upper
+        && k0 < close_cap
+        && *evals_used < config.max_search_evals
+        && let Some(ev0) = eval_single_level_k_counted(
+            pos_idx,
+            k0,
+            price_ticks,
+            proj_cash,
+            proj_collateral,
+            marks_known,
+            target,
+            additive,
+            base_other_im,
+            base_other_mm,
+            config,
+            model,
+            scratch,
+            evals_used,
+        )?
+    {
+        if ev0.cures {
+            if k0 == *scan_left {
+                return Ok(Some(k0));
+            }
+            *best_verified_k = Some(best_verified_k.map_or(k0, |b| b.min(k0)));
+        } else if let Some(next_k0) = advance_or_prune_affine_k(
+            &ev0,
+            k0,
+            upper,
+            proj_cash,
+            adverse_or_flat_slip,
+            target,
+            pos,
+            model,
+        ) {
+            if k0 == *scan_left {
+                *scan_left = next_k0;
+            } else if adverse_or_flat_slip
+                && !ev0.margin_ok
+                && next_k0 < close_cap
+                && *evals_used < config.max_search_evals
+                && let Some(ev0d) = eval_single_level_k_counted(
+                    pos_idx,
+                    next_k0,
+                    price_ticks,
+                    proj_cash,
+                    proj_collateral,
+                    marks_known,
+                    target,
+                    additive,
+                    base_other_im,
+                    base_other_mm,
+                    config,
+                    model,
+                    scratch,
+                    evals_used,
+                )?
+                && ev0d.cures
+            {
+                *best_verified_k = Some(best_verified_k.map_or(next_k0, |b| b.min(next_k0)));
+            }
+        } else if k0 == *scan_left {
+            return Ok(Some(u64::MAX));
+        }
+    }
+
+    if best_verified_k.is_none_or(|b| b == close_cap)
+        && let Some(kc) = k_cert
+        && kc >= *scan_left
+        && kc <= upper
+        && kc < close_cap
+        && *evals_used < config.max_search_evals
+        && let Some(evc) = eval_single_level_k_counted(
+            pos_idx,
+            kc,
+            price_ticks,
+            proj_cash,
+            proj_collateral,
+            marks_known,
+            target,
+            additive,
+            base_other_im,
+            base_other_mm,
+            config,
+            model,
+            scratch,
+            evals_used,
+        )?
+        && evc.cures
+    {
+        if kc == *scan_left {
+            return Ok(Some(kc));
+        }
+        *best_verified_k = Some(best_verified_k.map_or(kc, |b| b.min(kc)));
+    }
+
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn solve_affine_band_level<M: MarginModel + ?Sized>(
     pos_idx: usize,
     price_ticks: u128,
@@ -2524,46 +2841,121 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
         CloseoutTarget::Maintenance => running_mm,
         CloseoutTarget::Flat => 0,
     };
-    let Some((lo, upper, k_cert)) = affine_band_window(
-        cur_target_margin,
-        proj_collateral,
-        proj_cash,
-        close_cap,
-        margin_slope_num,
-        margin_slope_den,
-        margin_slack_quanta,
-        cash_slope_num,
-        cash_slope_den,
-        cash_slack_quanta,
-    ) else {
+    let base_other_req = match target {
+        CloseoutTarget::Initial => base_other_im,
+        CloseoutTarget::Maintenance => base_other_mm,
+        CloseoutTarget::Flat => 0,
+    };
+    let window_opt = {
+        let cur_snap = AccountSnapshot {
+            cash: proj_cash,
+            equity: proj_collateral,
+            collateral: proj_collateral,
+            initial_margin: running_im,
+            maintenance_margin: running_mm,
+            marks_known,
+        };
+        let ctx = PredicateContext {
+            snapshot: &cur_snap,
+            positions: &scratch.positions_buf,
+            target,
+            taker_fee_num: config.taker_fee_num,
+            taker_fee_den: config.taker_fee_den,
+            query: MonotonicityQuery::SingleLegCloseAtIndex {
+                instrument_id: scratch.positions_buf[pos_idx].instrument_id,
+                position_index: pos_idx,
+                price_ticks,
+                level_lots: close_cap,
+            },
+        };
+        match model.exact_single_leg_cure_bounds(
+            &ctx,
+            pos_idx,
+            price_ticks,
+            close_cap,
+            base_other_req,
+        ) {
+            Some(exact_opt) => exact_opt,
+            None => affine_band_window(
+                cur_target_margin,
+                proj_collateral,
+                proj_cash,
+                close_cap,
+                margin_slope_num,
+                margin_slope_den,
+                margin_slack_quanta,
+                cash_slope_num,
+                cash_slope_den,
+                cash_slack_quanta,
+            ),
+        }
+    };
+    let Some((lo, upper, k_cert)) = window_opt else {
         return Ok(BandSearchOutcome::Found(
             eval_cap.cures.then_some(close_cap),
         ));
     };
 
-    for k in lo..=upper {
-        if k == close_cap {
-            return Ok(BandSearchOutcome::Found(
-                eval_cap.cures.then_some(close_cap),
-            ));
-        }
-        let rem_budget = config.max_search_evals.saturating_sub(*evals_used);
-        if rem_budget == 0 {
-            return Ok(if eval_cap.cures {
-                BandSearchOutcome::Found(Some(close_cap))
+    let pos = scratch.positions_buf[pos_idx];
+    let adverse_or_flat_slip = if pos.quantity_lots > 0 {
+        price_ticks <= pos.mark_price_ticks
+    } else {
+        price_ticks >= pos.mark_price_ticks
+    };
+    let start_budget = config.max_search_evals.saturating_sub(*evals_used);
+    let window_fits_budget = (upper - lo + 1) <= u64::from(start_budget);
+    let k0 = analytic_cure_estimate_k(
+        cur_target_margin,
+        proj_collateral,
+        proj_cash,
+        lo,
+        upper,
+        margin_slope_num,
+        margin_slope_den,
+        cash_slope_num,
+        cash_slope_den,
+    );
+
+    let mut best_verified_k: Option<u64> = eval_cap.cures.then_some(close_cap);
+    let mut k = lo;
+    let mut fallback_probed = false;
+
+    if !window_fits_budget && !adverse_or_flat_slip && start_budget > 0 {
+        fallback_probed = true;
+        if let Some(done_k) = probe_affine_probes(
+            &mut k,
+            upper,
+            close_cap,
+            k0,
+            k_cert,
+            &mut best_verified_k,
+            pos_idx,
+            price_ticks,
+            proj_cash,
+            proj_collateral,
+            marks_known,
+            target,
+            additive,
+            base_other_im,
+            base_other_mm,
+            adverse_or_flat_slip,
+            &pos,
+            config,
+            model,
+            scratch,
+            evals_used,
+        )? {
+            return Ok(BandSearchOutcome::Found(if done_k == u64::MAX {
+                best_verified_k
             } else {
-                BandSearchOutcome::BudgetHitNoCure
-            });
+                Some(done_k)
+            }));
         }
-        if rem_budget == 1
-            && k < upper
-            && let Some(kc) = k_cert
-            && kc > k
-            && kc < close_cap
-        {
-            if let Some(ev_cert) = eval_single_level_k_counted(
+        if let Some(bk) = best_verified_k {
+            let final_bk = bisect_verified_affine_cure(
+                k,
+                bk,
                 pos_idx,
-                kc,
                 price_ticks,
                 proj_cash,
                 proj_collateral,
@@ -2572,20 +2964,104 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
                 additive,
                 base_other_im,
                 base_other_mm,
+                adverse_or_flat_slip,
+                &pos,
                 config,
                 model,
                 scratch,
                 evals_used,
-            )? && ev_cert.cures
-            {
-                return Ok(BandSearchOutcome::Found(Some(kc)));
-            }
-            return Ok(if eval_cap.cures {
-                BandSearchOutcome::Found(Some(close_cap))
-            } else {
-                BandSearchOutcome::BudgetHitNoCure
+            )?;
+            return Ok(BandSearchOutcome::Found(Some(final_bk)));
+        }
+    }
+
+    while k <= upper {
+        if k == close_cap {
+            return Ok(BandSearchOutcome::Found(best_verified_k));
+        }
+        let rem_budget = config.max_search_evals.saturating_sub(*evals_used);
+        if rem_budget == 0 {
+            return Ok(match best_verified_k {
+                Some(bk) => BandSearchOutcome::Found(Some(bk)),
+                None => BandSearchOutcome::BudgetHitNoCure,
             });
         }
+        if !fallback_probed && !window_fits_budget && (upper - k + 1) > u64::from(rem_budget) {
+            let target_hi = if let Some(kc) = k_cert
+                && kc >= k
+                && kc <= upper
+                && kc < close_cap
+            {
+                kc
+            } else if let Some(bk) = best_verified_k {
+                bk.min(upper)
+            } else {
+                0
+            };
+            let reserve = if target_hi > k {
+                let span = target_hi - k;
+                let bisect_evals = 64 - span.leading_zeros();
+                (bisect_evals + 2).min((start_budget / 2).max(2))
+            } else {
+                2
+            };
+            if rem_budget <= reserve {
+                fallback_probed = true;
+                if let Some(done_k) = probe_affine_probes(
+                    &mut k,
+                    upper,
+                    close_cap,
+                    k0,
+                    k_cert,
+                    &mut best_verified_k,
+                    pos_idx,
+                    price_ticks,
+                    proj_cash,
+                    proj_collateral,
+                    marks_known,
+                    target,
+                    additive,
+                    base_other_im,
+                    base_other_mm,
+                    adverse_or_flat_slip,
+                    &pos,
+                    config,
+                    model,
+                    scratch,
+                    evals_used,
+                )? {
+                    return Ok(BandSearchOutcome::Found(if done_k == u64::MAX {
+                        best_verified_k
+                    } else {
+                        Some(done_k)
+                    }));
+                }
+                if let Some(bk) = best_verified_k {
+                    let final_bk = bisect_verified_affine_cure(
+                        k,
+                        bk,
+                        pos_idx,
+                        price_ticks,
+                        proj_cash,
+                        proj_collateral,
+                        marks_known,
+                        target,
+                        additive,
+                        base_other_im,
+                        base_other_mm,
+                        adverse_or_flat_slip,
+                        &pos,
+                        config,
+                        model,
+                        scratch,
+                        evals_used,
+                    )?;
+                    return Ok(BandSearchOutcome::Found(Some(final_bk)));
+                }
+                continue;
+            }
+        }
+
         let Some(ev) = eval_single_level_k_counted(
             pos_idx,
             k,
@@ -2603,20 +3079,30 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
             evals_used,
         )?
         else {
-            return Ok(if eval_cap.cures {
-                BandSearchOutcome::Found(Some(close_cap))
-            } else {
-                BandSearchOutcome::BudgetHitNoCure
+            return Ok(match best_verified_k {
+                Some(bk) => BandSearchOutcome::Found(Some(bk)),
+                None => BandSearchOutcome::BudgetHitNoCure,
             });
         };
         if ev.cures {
             return Ok(BandSearchOutcome::Found(Some(k)));
         }
+        let Some(next_k) = advance_or_prune_affine_k(
+            &ev,
+            k,
+            upper,
+            proj_cash,
+            adverse_or_flat_slip,
+            target,
+            &pos,
+            model,
+        ) else {
+            return Ok(BandSearchOutcome::Found(best_verified_k));
+        };
+        k = next_k;
     }
 
-    Ok(BandSearchOutcome::Found(
-        eval_cap.cures.then_some(close_cap),
-    ))
+    Ok(BandSearchOutcome::Found(best_verified_k))
 }
 
 #[allow(clippy::too_many_arguments)]

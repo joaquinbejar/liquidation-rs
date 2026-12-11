@@ -726,6 +726,41 @@ fn issue_77_n5_2_negative_slope_budget_hit_returns_budget_exhausted_never_flatte
     // c_hi = ceil(20 / 0.02097) = 954 > m_guar = 928 (so NO certified point exists!).
     let snap_neg = AccountSnapshot::new(-18, 1_320, 1_320, pos_neg.initial_margin, 500);
     let book_neg = MapBook::sell_only(vec![(10, vec![lvl(9_030, 5_000)])]);
+    // With exact one-sided bounds, lo = 859 and the exact cure (867) is only 9 evals away:
+    // budget 8 hits BudgetExhausted (0 intents, never flattens), while budget 64 cures cleanly!
+    let cfg_neg_8 = cfg_with(
+        CloseoutPolicy::SteppedBookSweep {
+            ordering: CloseoutOrdering::LargestMaintenance,
+            target: CloseoutTarget::Maintenance,
+        },
+        15,
+        100,
+        1,
+        1_000,
+        8,
+    );
+    let plan_8 = plan_closeout_with_scratch(
+        2,
+        7,
+        1,
+        0,
+        &snap_neg,
+        None,
+        &[pos_neg],
+        &[],
+        &cfg_neg_8,
+        &model_neg,
+        &book_neg,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(plan_8.outcome, CloseoutOutcome::BudgetExhausted);
+    assert_eq!(plan_8.intents_count, 0);
+    assert_eq!(plan_8.evals_used, 8);
+
+    // A tighter cash slope (~0.005/lot, lo = 1,003, cure = 1,072 -> 70 evals) exhausts budget 64 without flattening:
+    let snap_neg_wide = AccountSnapshot::new(-5, 1_650, 1_650, pos_neg.initial_margin, 500);
+    let book_neg_wide = MapBook::sell_only(vec![(10, vec![lvl(9_014, 5_000)])]);
     let cfg_neg_64 = cfg_with(
         CloseoutPolicy::SteppedBookSweep {
             ordering: CloseoutOrdering::LargestMaintenance,
@@ -737,6 +772,26 @@ fn issue_77_n5_2_negative_slope_budget_hit_returns_budget_exhausted_never_flatte
         1_000,
         64,
     );
+    let plan_64_wide = plan_closeout_with_scratch(
+        20,
+        7,
+        1,
+        0,
+        &snap_neg_wide,
+        None,
+        &[pos_neg],
+        &[],
+        &cfg_neg_64,
+        &model_neg,
+        &book_neg_wide,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(plan_64_wide.outcome, CloseoutOutcome::BudgetExhausted);
+    assert_eq!(plan_64_wide.intents_count, 0);
+    assert_eq!(plan_64_wide.evals_used, 64);
+
+    // With budget 64 on snap_neg, exact bounds reach the minimal 867-lot cure cleanly!
     let plan_64 = plan_closeout_with_scratch(
         2,
         7,
@@ -752,9 +807,8 @@ fn issue_77_n5_2_negative_slope_budget_hit_returns_budget_exhausted_never_flatte
         &mut scratch,
     )
     .unwrap();
-    assert_eq!(plan_64.outcome, CloseoutOutcome::BudgetExhausted);
-    assert_eq!(plan_64.intents_count, 0);
-    assert_eq!(plan_64.evals_used, 64);
+    assert_eq!(plan_64.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(close_orders(&scratch), vec![(10, true, 867, 9_030)]);
 
     // With sufficient budget, the same scenario finds the exact minimal brute-force cure!
     let cfg_neg_unbounded = cfg_with(
