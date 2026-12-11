@@ -202,6 +202,7 @@ struct DepthCursor {
     price: f64,
     initial_qty: f64,
     remaining_qty: f64,
+    last_round: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -670,24 +671,66 @@ fn check_always_watch(
     Ok(())
 }
 
-fn consume_depth(
-    levels: &mut [DepthCursor],
-    cursor: &mut usize,
-    dirty_end: &mut usize,
-    qty_to_fill: f64,
+#[inline]
+fn replenish_level(level: &mut DepthCursor, rho: f64, current_round: u32) {
+    if rho <= 0.0 || level.last_round >= current_round {
+        return;
+    }
+    let delta = current_round - level.last_round;
+    if level.remaining_qty < level.initial_qty {
+        if rho == 1.0 {
+            if delta == 1 {
+                let c = level.initial_qty - level.remaining_qty;
+                if c > 0.0 {
+                    level.remaining_qty += c;
+                }
+            } else {
+                level.remaining_qty = level.initial_qty;
+            }
+        } else if delta <= 32 {
+            let init = level.initial_qty;
+            let mut rem = level.remaining_qty;
+            for _ in 0..delta {
+                let c = init - rem;
+                if c <= 0.0 {
+                    break;
+                }
+                rem += rho * c;
+            }
+            level.remaining_qty = rem;
+        } else {
+            let decay = libm::pow(1.0 - rho, delta as f64);
+            level.remaining_qty = (level.initial_qty
+                - (level.initial_qty - level.remaining_qty) * decay)
+                .clamp(0.0, level.initial_qty);
+        }
+    }
+    level.last_round = current_round;
+}
+
+#[derive(Clone, Copy)]
+struct ConsumeDepthContext {
+    rho: f64,
+    current_round: u32,
     mark_price: f64,
     max_unfilled_slippage_pct: f64,
     is_sell: bool,
+}
+
+fn consume_depth(
+    levels: &mut [DepthCursor],
+    cursor: &mut usize,
+    qty_to_fill: f64,
+    ctx: ConsumeDepthContext,
 ) -> (f64, f64) {
     let mut rem = qty_to_fill;
     let mut notional = 0.0_f64;
 
     while *cursor < levels.len() && rem > 0.0 {
-        let next_dirty = *cursor + 1;
-        if next_dirty > *dirty_end {
-            *dirty_end = next_dirty;
-        }
         let level = &mut levels[*cursor];
+        if ctx.rho > 0.0 && level.last_round < ctx.current_round {
+            replenish_level(level, ctx.rho, ctx.current_round);
+        }
         // Consume book depth sequentially in caller-provided best-to-worst order,
         // skipping previously depleted levels via the per-side cursor.
         if level.remaining_qty <= 0.0 {
@@ -710,12 +753,12 @@ fn consume_depth(
     if rem > 0.0 {
         let base_ref = match levels.last() {
             Some(last) => last.price,
-            None => mark_price,
+            None => ctx.mark_price,
         };
-        let fallback_px = if is_sell {
-            base_ref * (1.0 - max_unfilled_slippage_pct)
+        let fallback_px = if ctx.is_sell {
+            base_ref * (1.0 - ctx.max_unfilled_slippage_pct)
         } else {
-            base_ref * (1.0 + max_unfilled_slippage_pct)
+            base_ref * (1.0 + ctx.max_unfilled_slippage_pct)
         };
         let safe_px = if fallback_px > 0.0 {
             fallback_px
@@ -727,29 +770,6 @@ fn consume_depth(
 
     let vwap = notional / qty_to_fill;
     (notional, vwap)
-}
-
-fn replenish_levels(
-    levels: &mut [DepthCursor],
-    rho: f64,
-    cursor: &mut usize,
-    dirty_end: &mut usize,
-) {
-    if rho == 0.0 || *dirty_end == 0 {
-        return;
-    }
-    let mut new_dirty_end = 0_usize;
-    for (idx, level) in levels[..*dirty_end].iter_mut().enumerate() {
-        let consumed = level.initial_qty - level.remaining_qty;
-        if consumed > 0.0 {
-            level.remaining_qty += rho * consumed;
-            if level.remaining_qty < level.initial_qty {
-                new_dirty_end = idx + 1;
-            }
-        }
-    }
-    *dirty_end = new_dirty_end;
-    *cursor = 0;
 }
 
 /// Runs a deterministic multi-round reflexive liquidation cascade simulation.
@@ -856,6 +876,7 @@ pub fn simulate_cascade(
                 price: (lvl.price_ticks as f64) * book.tick_scale,
                 initial_qty: qty,
                 remaining_qty: qty,
+                last_round: 0,
             }
         })
         .collect();
@@ -868,14 +889,13 @@ pub fn simulate_cascade(
                 price: (lvl.price_ticks as f64) * book.tick_scale,
                 initial_qty: qty,
                 remaining_qty: qty,
+                last_round: 0,
             }
         })
         .collect();
 
     let mut bid_cursor = 0_usize;
     let mut ask_cursor = 0_usize;
-    let mut bid_dirty_end = 0_usize;
-    let mut ask_dirty_end = 0_usize;
     let mut long_cursor = 0_usize;
     let mut short_cursor = 0_usize;
     let mut queues = WatchQueues::new(always_watch, accounts.len());
@@ -1091,6 +1111,9 @@ pub fn simulate_cascade(
             break;
         }
 
+        let current_round = u32::try_from(round).map_err(|_| {
+            AnalyticsError::InvalidCascadeConfig("cascade round index exceeded u32::MAX")
+        })?;
         let newly_liquidated = round_breached.len();
         let mut round_notional = 0.0_f64;
         let mut round_signed_flow = 0.0_f64;
@@ -1107,26 +1130,17 @@ pub fn simulate_cascade(
                 -acct.position_qty
             };
             let is_sell = acct.position_qty > 0.0;
+            let ctx = ConsumeDepthContext {
+                rho: book.replenishment_rate,
+                current_round,
+                mark_price: current_mark,
+                max_unfilled_slippage_pct: config.max_unfilled_slippage_pct,
+                is_sell,
+            };
             let (fill_notional, fill_vwap) = if is_sell {
-                consume_depth(
-                    &mut bid_book,
-                    &mut bid_cursor,
-                    &mut bid_dirty_end,
-                    abs_qty,
-                    current_mark,
-                    config.max_unfilled_slippage_pct,
-                    true,
-                )
+                consume_depth(&mut bid_book, &mut bid_cursor, abs_qty, ctx)
             } else {
-                consume_depth(
-                    &mut ask_book,
-                    &mut ask_cursor,
-                    &mut ask_dirty_end,
-                    abs_qty,
-                    current_mark,
-                    config.max_unfilled_slippage_pct,
-                    false,
-                )
+                consume_depth(&mut ask_book, &mut ask_cursor, abs_qty, ctx)
             };
 
             let fee = fill_notional * config.closeout_fee_rate;
@@ -1186,18 +1200,10 @@ pub fn simulate_cascade(
         });
 
         current_mark = next_mark;
-        replenish_levels(
-            &mut bid_book,
-            book.replenishment_rate,
-            &mut bid_cursor,
-            &mut bid_dirty_end,
-        );
-        replenish_levels(
-            &mut ask_book,
-            book.replenishment_rate,
-            &mut ask_cursor,
-            &mut ask_dirty_end,
-        );
+        if book.replenishment_rate > 0.0 {
+            bid_cursor = 0;
+            ask_cursor = 0;
+        }
 
         if !current_mark.is_finite() {
             return Err(AnalyticsError::NonFiniteResult(
@@ -1231,162 +1237,233 @@ pub fn simulate_cascade(
 mod tests {
     use super::*;
 
+    fn eager_step(initial_qty: f64, mut remaining_qty: f64, rho: f64, steps: u32) -> f64 {
+        if rho == 0.0 {
+            return remaining_qty;
+        }
+        for _ in 0..steps {
+            let consumed = initial_qty - remaining_qty;
+            if consumed > 0.0 {
+                remaining_qty += rho * consumed;
+            }
+        }
+        remaining_qty
+    }
+
     #[test]
-    fn replenish_levels_resets_and_shrinks_dirty_end() {
-        // 1. Full replenishment (rho = 1.0) resets dirty_end to 0 and restores all touched levels.
-        let mut full_levels = vec![
+    fn lazy_replenish_level_handles_rho_zero_partial_full_and_ulp_ties() {
+        // 1. rho = 0.0 leaves remaining_qty and last_round untouched.
+        let mut lvl_zero = DepthCursor {
+            price: 100.0,
+            initial_qty: 100.0,
+            remaining_qty: 25.0,
+            last_round: 0,
+        };
+        replenish_level(&mut lvl_zero, 0.0, 10);
+        assert_eq!(lvl_zero.remaining_qty.to_bits(), 25.0_f64.to_bits());
+        assert_eq!(lvl_zero.last_round, 0);
+
+        // 2. Partial rho (0.25, 0.5) across delta = 1, 2, 1000.
+        for rho in [0.25_f64, 0.5_f64] {
+            for delta in [1_u32, 2_u32] {
+                let mut lvl = DepthCursor {
+                    price: 100.0,
+                    initial_qty: 100.0,
+                    remaining_qty: 20.0,
+                    last_round: 5,
+                };
+                replenish_level(&mut lvl, rho, 5 + delta);
+                let expected = eager_step(100.0, 20.0, rho, delta);
+                assert_eq!(
+                    lvl.remaining_qty.to_bits(),
+                    expected.to_bits(),
+                    "rho={rho} delta={delta} must be bit-identical to eager steps"
+                );
+                assert_eq!(lvl.last_round, 5 + delta);
+
+                // Calling again in the same round is idempotent.
+                replenish_level(&mut lvl, rho, 5 + delta);
+                assert_eq!(lvl.remaining_qty.to_bits(), expected.to_bits());
+            }
+
+            // delta = 1000 (> 32) uses closed-form libm::pow decay and stays within 1e-12 relative error.
+            let mut lvl_far = DepthCursor {
+                price: 100.0,
+                initial_qty: 100.0,
+                remaining_qty: 12.5,
+                last_round: 3,
+            };
+            replenish_level(&mut lvl_far, rho, 1003);
+            let eager_far = eager_step(100.0, 12.5, rho, 1000);
+            let rel_err = (lvl_far.remaining_qty - eager_far).abs() / eager_far.abs().max(1.0);
+            assert!(
+                rel_err <= 1.0e-12,
+                "rho={rho} delta=1000 rel_err={rel_err} exceeded 1e-12"
+            );
+            assert!(lvl_far.remaining_qty >= 0.0 && lvl_far.remaining_qty <= lvl_far.initial_qty);
+            assert_eq!(lvl_far.last_round, 1003);
+        }
+
+        // 3. rho = 1.0 across delta = 1, 2, 1000.
+        let mut full_one = DepthCursor {
+            price: 100.0,
+            initial_qty: 10.0,
+            remaining_qty: 2.5,
+            last_round: 0,
+        };
+        replenish_level(&mut full_one, 1.0, 1);
+        assert_eq!(full_one.remaining_qty.to_bits(), 10.0_f64.to_bits());
+        assert_eq!(full_one.last_round, 1);
+
+        for delta in [2_u32, 1000_u32] {
+            let mut full_multi = DepthCursor {
+                price: 100.0,
+                initial_qty: 10.0,
+                remaining_qty: 0.0,
+                last_round: 4,
+            };
+            replenish_level(&mut full_multi, 1.0, 4 + delta);
+            assert_eq!(
+                full_multi.remaining_qty.to_bits(),
+                full_multi.initial_qty.to_bits()
+            );
+            assert_eq!(full_multi.last_round, 4 + delta);
+        }
+
+        // 4. IEEE-754 1-ULP tie cases at rho = 1.0:
+        // Case A: initial_qty = 1.0 + EPSILON, remaining_qty = EPSILON / 2.0
+        // delta = 1: consumed = 1.0 (tie to even), remaining_qty = 1.0 (< initial_qty by 1 ULP).
+        // Next delta = 1: remaining_qty = initial_qty.
+        let mut tie_plus = DepthCursor {
+            price: 100.0,
+            initial_qty: 1.0 + f64::EPSILON,
+            remaining_qty: f64::EPSILON / 2.0,
+            last_round: 0,
+        };
+        replenish_level(&mut tie_plus, 1.0, 1);
+        assert!(tie_plus.remaining_qty < tie_plus.initial_qty);
+        assert_eq!(
+            tie_plus.remaining_qty.to_bits(),
+            eager_step(1.0 + f64::EPSILON, f64::EPSILON / 2.0, 1.0, 1).to_bits()
+        );
+        assert_eq!(tie_plus.last_round, 1);
+        replenish_level(&mut tie_plus, 1.0, 2);
+        assert_eq!(
+            tie_plus.remaining_qty.to_bits(),
+            tie_plus.initial_qty.to_bits()
+        );
+        assert_eq!(tie_plus.last_round, 2);
+
+        // With delta = 2 or 1000 directly, rho = 1.0 restores initial_qty exactly.
+        for delta in [2_u32, 1000_u32] {
+            let mut tie_jump = DepthCursor {
+                price: 100.0,
+                initial_qty: 1.0 + f64::EPSILON,
+                remaining_qty: f64::EPSILON / 2.0,
+                last_round: 0,
+            };
+            replenish_level(&mut tie_jump, 1.0, delta);
+            assert_eq!(
+                tie_jump.remaining_qty.to_bits(),
+                tie_jump.initial_qty.to_bits()
+            );
+            assert_eq!(tie_jump.last_round, delta);
+        }
+
+        // Case B: initial_qty = 1.0 - EPSILON / 2.0, remaining_qty = EPSILON / 4.0
+        let mut tie_half = DepthCursor {
+            price: 100.0,
+            initial_qty: 1.0 - f64::EPSILON / 2.0,
+            remaining_qty: f64::EPSILON / 4.0,
+            last_round: 0,
+        };
+        replenish_level(&mut tie_half, 1.0, 1);
+        assert!(tie_half.remaining_qty < tie_half.initial_qty);
+        assert_eq!(
+            tie_half.remaining_qty.to_bits(),
+            eager_step(1.0 - f64::EPSILON / 2.0, f64::EPSILON / 4.0, 1.0, 1).to_bits()
+        );
+        replenish_level(&mut tie_half, 1.0, 2);
+        assert_eq!(
+            tie_half.remaining_qty.to_bits(),
+            tie_half.initial_qty.to_bits()
+        );
+
+        // Case C: initial_qty = 1.0 - EPSILON, remaining_qty = EPSILON / 2.0
+        let mut tie_minus = DepthCursor {
+            price: 100.0,
+            initial_qty: 1.0 - f64::EPSILON,
+            remaining_qty: f64::EPSILON / 2.0,
+            last_round: 0,
+        };
+        replenish_level(&mut tie_minus, 1.0, 1);
+        assert_eq!(
+            tie_minus.remaining_qty.to_bits(),
+            tie_minus.initial_qty.to_bits()
+        );
+    }
+
+    #[test]
+    fn consume_depth_lazy_replenish_only_touches_visited_prefix() {
+        let mut levels = vec![
             DepthCursor {
                 price: 100.0,
                 initial_qty: 10.0,
                 remaining_qty: 0.0,
+                last_round: 0,
             },
             DepthCursor {
                 price: 99.0,
                 initial_qty: 10.0,
-                remaining_qty: 2.5,
+                remaining_qty: 2.0,
+                last_round: 0,
             },
             DepthCursor {
                 price: 98.0,
                 initial_qty: 10.0,
-                remaining_qty: 10.0,
-            },
-            DepthCursor {
-                price: 97.0,
-                initial_qty: 10.0,
-                remaining_qty: 4.0,
-            },
-            DepthCursor {
-                price: 96.0,
-                initial_qty: 10.0,
-                remaining_qty: 10.0,
+                remaining_qty: 0.0,
+                last_round: 0,
             },
         ];
-        let mut cursor = 3_usize;
-        let mut dirty_end = 4_usize;
-        replenish_levels(&mut full_levels, 1.0, &mut cursor, &mut dirty_end);
-        assert_eq!(dirty_end, 0);
+
+        // Round 1: consume 1 unit -> only level 0 is visited & replenished (last_round=1).
+        let mut cursor = 0_usize;
+        let ctx_r1 = ConsumeDepthContext {
+            rho: 0.5,
+            current_round: 1,
+            mark_price: 100.0,
+            max_unfilled_slippage_pct: 0.1,
+            is_sell: true,
+        };
+        let (notional_r1, vwap_r1) = consume_depth(&mut levels, &mut cursor, 1.0, ctx_r1);
+        assert_eq!(notional_r1, 100.0);
+        assert_eq!(vwap_r1, 100.0);
         assert_eq!(cursor, 0);
-        for level in &full_levels {
-            assert_eq!(level.remaining_qty.to_bits(), level.initial_qty.to_bits());
-        }
+        assert_eq!(levels[0].last_round, 1);
+        assert_eq!(levels[0].remaining_qty, 4.0);
+        // Untouched deep levels keep last_round = 0 until visited.
+        assert_eq!(levels[1].last_round, 0);
+        assert_eq!(levels[2].last_round, 0);
 
-        // Calling again with dirty_end == 0 is a no-op.
-        cursor = 1;
-        replenish_levels(&mut full_levels, 1.0, &mut cursor, &mut dirty_end);
-        assert_eq!(dirty_end, 0);
-        assert_eq!(cursor, 1);
+        // Same round (round 1): second fill of 3 units must NOT replenish level 0 again.
+        let (notional_r1b, _) = consume_depth(&mut levels, &mut cursor, 3.0, ctx_r1);
+        assert_eq!(notional_r1b, 300.0);
+        assert_eq!(levels[0].remaining_qty, 1.0);
+        assert_eq!(levels[1].last_round, 0);
 
-        // 2. Partial replenishment shrinks dirty_end to highest index still < initial_qty.
-        let mut partial_levels = vec![
-            DepthCursor {
-                price: 100.0,
-                initial_qty: 100.0,
-                remaining_qty: 50.0,
-            },
-            DepthCursor {
-                price: 99.0,
-                initial_qty: 100.0,
-                remaining_qty: 100.0,
-            },
-            DepthCursor {
-                price: 98.0,
-                initial_qty: 100.0,
-                remaining_qty: 20.0,
-            },
-            DepthCursor {
-                price: 97.0,
-                initial_qty: 100.0,
-                remaining_qty: 100.0,
-            },
-            DepthCursor {
-                price: 96.0,
-                initial_qty: 100.0,
-                remaining_qty: 100.0,
-            },
-        ];
-        let mut partial_cursor = 2_usize;
-        let mut partial_dirty_end = 4_usize;
-        replenish_levels(
-            &mut partial_levels,
-            0.5,
-            &mut partial_cursor,
-            &mut partial_dirty_end,
-        );
-        assert_eq!(partial_dirty_end, 3);
-        assert_eq!(partial_cursor, 0);
-        assert_eq!(partial_levels[0].remaining_qty, 75.0);
-        assert_eq!(partial_levels[1].remaining_qty, 100.0);
-        assert_eq!(partial_levels[2].remaining_qty, 60.0);
-        assert_eq!(partial_levels[3].remaining_qty, 100.0);
-
-        // Zero replenishment leaves dirty_end and cursor intact.
-        partial_cursor = 2;
-        replenish_levels(
-            &mut partial_levels,
-            0.0,
-            &mut partial_cursor,
-            &mut partial_dirty_end,
-        );
-        assert_eq!(partial_dirty_end, 3);
-        assert_eq!(partial_cursor, 2);
-
-        // 3. IEEE-754 1-ULP tie cases at rho = 1.0:
-        // Case A: initial_qty = 1.0 + EPSILON, remaining_qty = EPSILON / 2.0
-        // Round 1: consumed = 1.0 (tie to even), remaining_qty = 1.0 (< initial_qty by 1 ULP).
-        // Round 2: consumed = EPSILON, remaining_qty = initial_qty, dirty_end resets to 0.
-        let mut tie_plus = [DepthCursor {
-            price: 100.0,
-            initial_qty: 1.0 + f64::EPSILON,
-            remaining_qty: f64::EPSILON / 2.0,
-        }];
-        let mut tie_cursor = 1_usize;
-        let mut tie_dirty = 1_usize;
-        replenish_levels(&mut tie_plus, 1.0, &mut tie_cursor, &mut tie_dirty);
-        assert_eq!(tie_cursor, 0);
-        assert!(tie_plus[0].remaining_qty < tie_plus[0].initial_qty);
-        assert_eq!(tie_dirty, 1);
-        replenish_levels(&mut tie_plus, 1.0, &mut tie_cursor, &mut tie_dirty);
-        assert_eq!(
-            tie_plus[0].remaining_qty.to_bits(),
-            tie_plus[0].initial_qty.to_bits()
-        );
-        assert_eq!(tie_dirty, 0);
-
-        // Case B: initial_qty = 1.0 - EPSILON / 2.0, remaining_qty = EPSILON / 4.0 (0.5 ULP in [0.5, 1.0))
-        // Round 1: consumed rounds to 1.0 - EPSILON, remaining_qty = 1.0 - EPSILON (< initial_qty).
-        // Round 2: consumed = EPSILON / 2.0, remaining_qty = initial_qty, dirty_end resets to 0.
-        let mut tie_half = [DepthCursor {
-            price: 100.0,
-            initial_qty: 1.0 - f64::EPSILON / 2.0,
-            remaining_qty: f64::EPSILON / 4.0,
-        }];
-        tie_cursor = 1;
-        tie_dirty = 1;
-        replenish_levels(&mut tie_half, 1.0, &mut tie_cursor, &mut tie_dirty);
-        assert_eq!(tie_cursor, 0);
-        assert!(tie_half[0].remaining_qty < tie_half[0].initial_qty);
-        assert_eq!(tie_dirty, 1);
-        replenish_levels(&mut tie_half, 1.0, &mut tie_cursor, &mut tie_dirty);
-        assert_eq!(
-            tie_half[0].remaining_qty.to_bits(),
-            tie_half[0].initial_qty.to_bits()
-        );
-        assert_eq!(tie_dirty, 0);
-
-        // Case C: initial_qty = 1.0 - EPSILON, remaining_qty = EPSILON / 2.0 (exact in [0.5, 1.0))
-        let mut tie_minus = [DepthCursor {
-            price: 100.0,
-            initial_qty: 1.0 - f64::EPSILON,
-            remaining_qty: f64::EPSILON / 2.0,
-        }];
-        tie_cursor = 1;
-        tie_dirty = 1;
-        replenish_levels(&mut tie_minus, 1.0, &mut tie_cursor, &mut tie_dirty);
-        assert_eq!(tie_cursor, 0);
-        assert_eq!(
-            tie_minus[0].remaining_qty.to_bits(),
-            tie_minus[0].initial_qty.to_bits()
-        );
-        assert_eq!(tie_dirty, 0);
+        // Round 50 (delta = 50 on level 2): reset cursor, sweep past all levels.
+        cursor = 0;
+        let ctx_r50 = ConsumeDepthContext {
+            rho: 0.5,
+            current_round: 50,
+            mark_price: 100.0,
+            max_unfilled_slippage_pct: 0.1,
+            is_sell: true,
+        };
+        let (notional_r50, _) = consume_depth(&mut levels, &mut cursor, 20.0, ctx_r50);
+        assert!(notional_r50.is_finite());
+        assert_eq!(levels[0].last_round, 50);
+        assert_eq!(levels[1].last_round, 50);
+        assert_eq!(levels[2].last_round, 50);
     }
 }
