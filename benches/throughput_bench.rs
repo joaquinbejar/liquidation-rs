@@ -1606,6 +1606,249 @@ fn main() {
         }
     }
 
+    let pr_model = PerPositionLinearModel::new(
+        [],
+        LinearInstrumentRates {
+            im_rate_num: 2,
+            mm_rate_num: 1,
+            rate_den: 10,
+        },
+    )
+    .unwrap();
+    let mut pr_scratch_stats: Vec<(&'static str, usize, usize, usize, usize, usize)> = Vec::new();
+
+    for (label, row_count, level_count, expected_outcome, expected_intents, batch) in [
+        (
+            "pro_rata_portfolio_flat_r1_l64",
+            1_usize,
+            64_usize,
+            CloseoutOutcome::TargetMet,
+            1_usize,
+            64_usize,
+        ),
+        (
+            "pro_rata_portfolio_flat_r16_l64",
+            16_usize,
+            64_usize,
+            CloseoutOutcome::TargetMet,
+            16_usize,
+            16_usize,
+        ),
+        (
+            "pro_rata_portfolio_flat_r128_l64",
+            128_usize,
+            64_usize,
+            CloseoutOutcome::TargetMet,
+            128_usize,
+            4_usize,
+        ),
+        (
+            "pro_rata_portfolio_flat_r128_l16",
+            128_usize,
+            16_usize,
+            CloseoutOutcome::PartialCloseout,
+            32_usize,
+            4_usize,
+        ),
+        (
+            "pro_rata_portfolio_flat_r128_l256",
+            128_usize,
+            256_usize,
+            CloseoutOutcome::TargetMet,
+            128_usize,
+            4_usize,
+        ),
+    ] {
+        let levels: Vec<LiquidityLevel> = (0..level_count as u128)
+            .map(|i| LiquidityLevel {
+                price_ticks: 10_000 - i,
+                qty_lots: 10,
+            })
+            .collect();
+        let pr_book = SliceBook { levels: &levels };
+        let pr_positions = vec![
+            PositionSnapshot {
+                instrument_id: 1,
+                quantity_lots: 5,
+                mark_price_ticks: 10_000,
+                index_price_ticks: 10_000,
+                tick_size: 1,
+                contract_num: 1,
+                contract_den: 1,
+                lot_size: 1,
+                initial_margin: 10_000,
+                maintenance_margin: 5_000,
+                estimated_cash_release_per_lot: 0,
+                delta_notional: 50_000,
+                estimated_slippage_bps: 0,
+            };
+            row_count
+        ];
+        let pr_snap = AccountSnapshot::new(
+            0,
+            100,
+            100,
+            (row_count as i128) * 10_000,
+            (row_count as i128) * 5_000,
+        );
+        let pr_cfg = CloseoutConfig {
+            policy: CloseoutPolicy::ProRataPortfolio {
+                target: CloseoutTarget::Flat,
+                non_monotone_grid_steps: 16,
+            },
+            reference_mode: ReferencePriceMode::Mark,
+            max_slippage_num: 5,
+            max_slippage_den: 100,
+            max_levels: 512,
+            taker_fee_num: 0,
+            taker_fee_den: 1,
+            max_search_evals: 64,
+            allow_non_monotone_fallback: true,
+            tif: CloseTimeInForce::Ioc,
+        };
+        let mut pr_scratch = LiquidationScratch::with_capacity(row_count, row_count * 2, 8);
+        let pr_plan = plan_closeout_with_scratch(
+            1,
+            7,
+            1,
+            0,
+            &pr_snap,
+            None,
+            &pr_positions,
+            &[],
+            &pr_cfg,
+            &pr_model,
+            &pr_book,
+            &mut pr_scratch,
+        )
+        .unwrap();
+        assert_eq!(pr_plan.outcome, expected_outcome, "{label}");
+        assert_eq!(pr_plan.intents_count, expected_intents, "{label}");
+        assert_eq!(pr_scratch.pro_rata_levels_len(), level_count, "{label}");
+        pr_scratch_stats.push((
+            label,
+            row_count,
+            level_count,
+            pr_scratch.pro_rata_levels_len(),
+            pr_scratch.pro_rata_levels_capacity(),
+            pr_scratch.pro_rata_levels_len() * core::mem::size_of::<LiquidityLevel>(),
+        ));
+        rows.push(measure(label, 1, batch, 1_000, || {
+            let _ = black_box(
+                plan_closeout_with_scratch(
+                    1,
+                    7,
+                    1,
+                    0,
+                    black_box(&pr_snap),
+                    None,
+                    black_box(&pr_positions),
+                    &[],
+                    black_box(&pr_cfg),
+                    &pr_model,
+                    &pr_book,
+                    &mut pr_scratch,
+                )
+                .unwrap(),
+            );
+        }));
+    }
+
+    let maint_levels: Vec<LiquidityLevel> = (0..64_u128)
+        .map(|i| LiquidityLevel {
+            price_ticks: 10_000 - i,
+            qty_lots: 10,
+        })
+        .collect();
+    let maint_book = SliceBook {
+        levels: &maint_levels,
+    };
+    let maint_positions = vec![
+        PositionSnapshot {
+            instrument_id: 1,
+            quantity_lots: 10,
+            mark_price_ticks: 10_000,
+            index_price_ticks: 10_000,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            lot_size: 1,
+            initial_margin: 20_000,
+            maintenance_margin: 10_000,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: 100_000,
+            estimated_slippage_bps: 0,
+        };
+        128
+    ];
+    let maint_snap = AccountSnapshot::new(100_000, 900_000, 900_000, 2_560_000, 1_280_000);
+    let maint_cfg = CloseoutConfig {
+        policy: CloseoutPolicy::ProRataPortfolio {
+            target: CloseoutTarget::Maintenance,
+            non_monotone_grid_steps: 16,
+        },
+        reference_mode: ReferencePriceMode::Mark,
+        max_slippage_num: 5,
+        max_slippage_den: 100,
+        max_levels: 512,
+        taker_fee_num: 0,
+        taker_fee_den: 1,
+        max_search_evals: 64,
+        allow_non_monotone_fallback: true,
+        tif: CloseTimeInForce::Ioc,
+    };
+    let mut maint_scratch = LiquidationScratch::with_capacity(128, 256, 8);
+    let maint_plan = plan_closeout_with_scratch(
+        2,
+        7,
+        1,
+        0,
+        &maint_snap,
+        None,
+        &maint_positions,
+        &[],
+        &maint_cfg,
+        &pr_model,
+        &maint_book,
+        &mut maint_scratch,
+    )
+    .unwrap();
+    assert_eq!(maint_plan.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(maint_scratch.pro_rata_levels_len(), 64);
+    pr_scratch_stats.push((
+        "pro_rata_portfolio_maint_r128_l64",
+        128,
+        64,
+        maint_scratch.pro_rata_levels_len(),
+        maint_scratch.pro_rata_levels_capacity(),
+        maint_scratch.pro_rata_levels_len() * core::mem::size_of::<LiquidityLevel>(),
+    ));
+    rows.push(measure(
+        "pro_rata_portfolio_maint_r128_l64",
+        1,
+        4,
+        1_000,
+        || {
+            let _ = black_box(
+                plan_closeout_with_scratch(
+                    2,
+                    7,
+                    1,
+                    0,
+                    black_box(&maint_snap),
+                    None,
+                    black_box(&maint_positions),
+                    &[],
+                    black_box(&maint_cfg),
+                    &pr_model,
+                    &maint_book,
+                    &mut maint_scratch,
+                )
+                .unwrap(),
+            );
+        },
+    ));
+
     println!(
         "| Benchmark | Batch | Batch p50 (ns) | Batch p95 (ns) | Batch p99 (ns) | Batch p99.9 (ns) | Mean (ns) | Throughput |"
     );
@@ -1622,5 +1865,14 @@ fn main() {
             s.mean_ns,
             s.ops_per_sec / 1_000_000.0
         );
+    }
+
+    println!();
+    println!(
+        "| ProRata Benchmark | R | L | pro_rata_levels_len | pro_rata_levels_capacity | Snapshot Bytes |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|");
+    for (name, r, l, len, cap, bytes) in pr_scratch_stats {
+        println!("| {name} | {r} | {l} | {len} | {cap} | {bytes} |");
     }
 }

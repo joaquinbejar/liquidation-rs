@@ -106,6 +106,25 @@ make alloc-test
 | `waterfall_credited_collateral_10lvl` | **295.60 ns** | `[295.37 ns, 295.90 ns]` |
 | `waterfall_credited_collateral_10lvl_distinct_prices` | **298.39 ns** | `[298.07 ns, 298.78 ns]` |
 
+### `ProRataPortfolio` Depth Snapshot Scaling (`#85`, `Apple M5 Max`, `--all-features`)
+
+`ProRataPortfolio` snapshots `opposite_levels` once per unique `(instrument_id, side)` into `LiquidationScratch::pro_rata_levels_buf`, caches per-row slippage prefixes via `BookDepthCursor::last_limit`, and indexes cursors directly from `CachedProRataLeg::cursor_idx`. For `R` duplicate long rows on one instrument and `L` visible book levels (`size_of::<LiquidityLevel>() = 32` bytes), snapshot work and scratch occupancy stay `O(L)` instead of `O(R * L)`.
+
+Reproduction:
+```sh
+cargo bench --all-features --bench throughput_bench -- pro_rata
+cargo bench --all-features --bench core_bench -- pro_rata
+```
+
+| Benchmark | `R` | `L` | `throughput_bench` Batch | Batch p50 (ns) | Batch p95 (ns) | Batch p99 (ns) | Mean (ns) | Throughput | Criterion Point Estimate | Criterion 95% CI | `pro_rata_levels_len()` | `pro_rata_levels_capacity()` | Snapshot Bytes (`len * 32`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| `pro_rata_portfolio_flat_r1_l64` | 1 | 64 | 64 | 108.08 | 110.67 | 119.14 | 108.54 | 9.18 M ops/s | **114.34 ns** | `[112.97 ns, 115.70 ns]` | 64 | 64 | 2,048 |
+| `pro_rata_portfolio_flat_r16_l64` | 16 | 64 | 16 | 656.25 | 671.88 | 705.69 | 658.85 | 1.51 M ops/s | **688.70 ns** | `[679.89 ns, 698.29 ns]` | 64 | 64 | 2,048 |
+| `pro_rata_portfolio_flat_r128_l64` | 128 | 64 | 4 | 4802.25 | 4989.50 | 5031.25 | 4824.33 | 0.21 M ops/s | **4.9148 µs** | `[4.8847 µs, 4.9584 µs]` | 64 | 512 | 2,048 |
+| `pro_rata_portfolio_flat_r128_l16` | 128 | 16 | 4 | 3781.25 | 3812.50 | 3948.00 | 3792.80 | 0.26 M ops/s | **3.8716 µs** | `[3.8403 µs, 3.9079 µs]` | 16 | 512 | 512 |
+| `pro_rata_portfolio_flat_r128_l256` | 128 | 256 | 4 | 5010.50 | 5198.00 | 5302.00 | 5031.92 | 0.20 M ops/s | **5.7297 µs** | `[5.6187 µs, 5.8661 µs]` | 256 | 512 | 8,192 |
+| `pro_rata_portfolio_maint_r128_l64` | 128 | 64 | 4 | 21333.25 | 21854.25 | 23541.50 | 21443.69 | 0.05 M ops/s | **24.508 µs** | `[24.013 µs, 25.051 µs]` | 64 | 512 | 2,048 |
+
 ## Baseline Comparison vs Design Targets
 
 | Path & Target (`v0.2+` / `v0.4` design budget) | Measured (`1770d78` + `#80`, `Apple M5 Max`) | Status |
