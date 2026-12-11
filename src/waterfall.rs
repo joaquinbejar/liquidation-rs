@@ -223,13 +223,15 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
             let price_i = i128::try_from(level.price_ticks)
                 .map_err(|_| LiquidationError::ArithmeticOverflow)?;
 
-            // O(1) fast-skip for consecutive same-price thin levels when cash is already covered
-            // and this price has already been proven infeasible for collateral gain up to `k_max`.
+            // O(1) fast-skip for consecutive same-price thin levels or lower-or-equal-priced
+            // levels within the proven infeasible `k_max` bound when cash is already covered
+            // and no `k in 1..=k_max` can yield `net_collateral_gain > 0`.
             if rem_cash == 0
                 && entry.credited_collateral_per_lot > 0
                 && let Some(ref cache) = repeat_price_cache
-                && cache.price_ticks == level.price_ticks
-                && k_max <= cache.max_infeasible_k
+                && ((cache.price_ticks == level.price_ticks && k_max <= cache.max_infeasible_k)
+                    || (level.price_ticks <= cache.best_no_pos_col_price_ticks
+                        && k_max <= cache.no_pos_col_max_k))
             {
                 continue;
             }
@@ -253,6 +255,11 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
                 false
             } else if entry.credited_collateral_per_lot <= 0 {
                 max_col_gain > 0
+            } else if let Some(ref cache) = repeat_price_cache
+                && level.price_ticks <= cache.best_no_pos_col_price_ticks
+                && k_max <= cache.no_pos_col_max_k
+            {
+                false
             } else {
                 let cache = match repeat_price_cache {
                     Some(ref mut cache) if cache.price_ticks == level.price_ticks => cache,
@@ -265,19 +272,35 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
                             taker_fee_den,
                             entry.credited_collateral_per_lot,
                         );
+                        let (best_no_pos_col_price_ticks, no_pos_col_max_k) =
+                            match repeat_price_cache {
+                                Some(ref prev) => {
+                                    (prev.best_no_pos_col_price_ticks, prev.no_pos_col_max_k)
+                                }
+                                None => (0, 0),
+                            };
+                        let init_infeasible = if level.price_ticks <= best_no_pos_col_price_ticks {
+                            k_min.saturating_sub(1).max(no_pos_col_max_k)
+                        } else {
+                            k_min.saturating_sub(1)
+                        };
                         repeat_price_cache.insert(RepeatPriceCache {
                             price_ticks: level.price_ticks,
-                            max_infeasible_k: k_min.saturating_sub(1),
+                            max_infeasible_k: init_infeasible,
                             slope: s,
                             first_pos_k: None,
+                            best_no_pos_col_price_ticks,
+                            no_pos_col_max_k,
                         })
                     }
                 };
 
                 if !cache.slope.positive {
                     cache.max_infeasible_k = cache.max_infeasible_k.max(k_max);
+                    cache.record_no_pos_col(level.price_ticks, cache.max_infeasible_k);
                     false
                 } else if k_max <= cache.max_infeasible_k {
+                    cache.record_no_pos_col(level.price_ticks, cache.max_infeasible_k);
                     false
                 } else if max_col_gain > 0 {
                     slope = Some(cache.slope);
@@ -299,10 +322,14 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
                     if let Some(kp) = k_pos {
                         cache.first_pos_k = Some(kp);
                         cache.max_infeasible_k = kp.saturating_sub(1);
+                        if kp > k_min {
+                            cache.record_no_pos_col(level.price_ticks, kp - 1);
+                        }
                         slope = Some(cache.slope);
                         true
                     } else {
                         cache.max_infeasible_k = k_max;
+                        cache.record_no_pos_col(level.price_ticks, k_max);
                         false
                     }
                 }
@@ -745,6 +772,21 @@ struct RepeatPriceCache {
     max_infeasible_k: u64,
     slope: ColSlope,
     first_pos_k: Option<u64>,
+    best_no_pos_col_price_ticks: u128,
+    no_pos_col_max_k: u64,
+}
+
+impl RepeatPriceCache {
+    #[inline]
+    fn record_no_pos_col(&mut self, price_ticks: u128, max_k: u64) {
+        if self.no_pos_col_max_k == 0
+            || price_ticks > self.best_no_pos_col_price_ticks
+            || max_k > self.no_pos_col_max_k
+        {
+            self.best_no_pos_col_price_ticks = price_ticks;
+            self.no_pos_col_max_k = max_k;
+        }
+    }
 }
 
 fn compute_col_slope(
