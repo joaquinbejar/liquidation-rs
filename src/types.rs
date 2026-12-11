@@ -557,7 +557,7 @@ pub enum LiquidationError {
     UnsupportedNonMonotone,
 }
 
-/// Computes a deterministic 64-bit FNV-1a digest of open position identifiers and quantities for [`PlanHeader`].
+/// Computes a deterministic 64-bit word-wise digest of open position identifiers and quantities for [`PlanHeader`].
 #[must_use]
 pub fn position_digest(positions: &[PositionSnapshot]) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -565,14 +565,14 @@ pub fn position_digest(positions: &[PositionSnapshot]) -> u64 {
 
     let mut hash = OFFSET_BASIS;
     for pos in positions {
-        for byte in pos.instrument_id.to_le_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(PRIME);
-        }
-        for byte in pos.quantity_lots.to_le_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(PRIME);
-        }
+        hash ^= pos.instrument_id;
+        hash = hash.wrapping_mul(PRIME);
+        hash ^= pos.quantity_lots as u64;
+        hash = hash.wrapping_mul(PRIME);
     }
+    // Avalanche upper bits across the full 64-bit word.
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    hash ^= hash >> 33;
     hash
 }

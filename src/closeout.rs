@@ -5,7 +5,7 @@ use crate::math::{RoundingMode, U256, ceil_to_tick, floor_to_tick, mul_div_i128}
 use crate::scratch::{CachedProRataLeg, LiquidationScratch, RankedCloseCandidate};
 use crate::traits::{
     BookLiquidityView, InstrumentMarginProfile, MarginModel, MonotonicityGuarantee,
-    MonotonicityQuery, PredicateContext, ProRataLegContext,
+    MonotonicityQuery, PredicateContext, ProRataLegContext, SingleLegStepCertificate,
 };
 use crate::types::{
     AccountHealth, AccountSnapshot, CloseTimeInForce, CloseoutOrdering, CloseoutOutcome,
@@ -194,7 +194,6 @@ where
     let target = policy_target(config.policy);
     let open_count = count_open(positions);
 
-    let (init_im, init_mm) = model.margin_for(positions)?;
     if health == AccountHealth::Healthy && snapshot.equity >= 0 {
         return Ok(CloseoutPlan {
             header,
@@ -207,6 +206,7 @@ where
             evals_used: 0,
         });
     }
+    let (init_im, init_mm) = model.margin_for(positions)?;
     let target_already_met = is_target_met(
         snapshot.cash,
         snapshot.collateral,
@@ -873,6 +873,103 @@ where
             (0_i128, 0_i128)
         };
 
+        let (mut pos_cert, cert_worst_px, cert_best_px) = if target == CloseoutTarget::Flat {
+            (SingleLegStepCertificate::PredicateMonotone, limit, limit)
+        } else {
+            let mut first_active_px: Option<u128> = None;
+            for lvl in levels.iter().take(config.max_levels) {
+                if !level_within_limit(is_sell, lvl.price_ticks, limit) {
+                    break;
+                }
+                if lvl.qty_lots > 0 {
+                    first_active_px = Some(lvl.price_ticks);
+                    break;
+                }
+            }
+            let Some(best_px) = first_active_px else {
+                continue;
+            };
+            let mut cur_snap = *base_snap;
+            cur_snap.cash = *proj_cash;
+            cur_snap.collateral = *proj_collateral;
+            cur_snap.equity = *proj_equity;
+            let pos_ctx = PredicateContext {
+                snapshot: &cur_snap,
+                positions: &scratch.positions_buf,
+                target,
+                taker_fee_num: config.taker_fee_num,
+                taker_fee_den: config.taker_fee_den,
+                query: MonotonicityQuery::SingleLegCloseAtIndex {
+                    instrument_id: orig.instrument_id,
+                    position_index: pos_idx,
+                    price_ticks: limit,
+                    level_lots: rem_lots,
+                },
+            };
+            let mut cert =
+                model.single_leg_step_certificate(&pos_ctx, pos_idx, limit, best_px, rem_lots);
+            let mut worst_px = limit;
+            let mut refined_best_px = best_px;
+            if matches!(
+                cert,
+                SingleLegStepCertificate::BoundedStep { .. }
+                    | SingleLegStepCertificate::NotGuaranteed
+            ) && levels.len().min(config.max_levels) <= 64
+            {
+                let mut vis_worst: Option<u128> = None;
+                let mut vis_best: Option<u128> = None;
+                let mut vis_lots = 0_u64;
+                for lvl in levels.iter().take(config.max_levels) {
+                    if !level_within_limit(is_sell, lvl.price_ticks, limit) {
+                        break;
+                    }
+                    if lvl.qty_lots == 0 {
+                        continue;
+                    }
+                    vis_lots = vis_lots.saturating_add(lvl.qty_lots);
+                    vis_worst = Some(match vis_worst {
+                        None => lvl.price_ticks,
+                        Some(w) => {
+                            if is_sell {
+                                w.min(lvl.price_ticks)
+                            } else {
+                                w.max(lvl.price_ticks)
+                            }
+                        }
+                    });
+                    vis_best = Some(match vis_best {
+                        None => lvl.price_ticks,
+                        Some(b) => {
+                            if is_sell {
+                                b.max(lvl.price_ticks)
+                            } else {
+                                b.min(lvl.price_ticks)
+                            }
+                        }
+                    });
+                }
+                if let (Some(vw), Some(vb)) = (vis_worst, vis_best) {
+                    let eff_lots = rem_lots.min(vis_lots);
+                    if vw != limit || vb != best_px || eff_lots < rem_lots {
+                        worst_px = vw;
+                        refined_best_px = vb;
+                        let vis_ctx = PredicateContext {
+                            query: MonotonicityQuery::SingleLegCloseAtIndex {
+                                instrument_id: orig.instrument_id,
+                                position_index: pos_idx,
+                                price_ticks: vw,
+                                level_lots: eff_lots,
+                            },
+                            ..pos_ctx
+                        };
+                        cert =
+                            model.single_leg_step_certificate(&vis_ctx, pos_idx, vw, vb, eff_lots);
+                    }
+                }
+            }
+            (cert, worst_px, refined_best_px)
+        };
+
         for lvl in levels.iter().take(config.max_levels) {
             if rem_lots == 0 || !level_within_limit(is_sell, lvl.price_ticks, limit) {
                 break;
@@ -917,25 +1014,142 @@ where
             }
 
             // Check predicate monotonicity on the current projected snapshot before interpreting
-            // a failed endpoint evaluation.
-            let mut cur_snap = *base_snap;
-            cur_snap.cash = *proj_cash;
-            cur_snap.collateral = *proj_collateral;
-            cur_snap.equity = *proj_equity;
-            let ctx = PredicateContext {
-                snapshot: &cur_snap,
-                positions: &scratch.positions_buf,
-                target,
-                taker_fee_num: config.taker_fee_num,
-                taker_fee_den: config.taker_fee_den,
-                query: MonotonicityQuery::SingleLegClose {
-                    instrument_id: orig.instrument_id,
-                    price_ticks: lvl.price_ticks,
-                    level_lots: close_cap,
-                },
+            // a failed endpoint evaluation, reusing the position-wide certificate when valid.
+            let in_cert_band = if is_sell {
+                lvl.price_ticks >= cert_worst_px && lvl.price_ticks <= cert_best_px
+            } else {
+                lvl.price_ticks <= cert_worst_px && lvl.price_ticks >= cert_best_px
             };
-            let guarantee =
-                model.single_leg_monotone_for_position(&ctx, pos_idx, lvl.price_ticks, close_cap);
+            let (guarantee, margin_only_monotone, bounded_step_opt) =
+                if pos_cert == SingleLegStepCertificate::Unknown {
+                    let mut cur_snap = *base_snap;
+                    cur_snap.cash = *proj_cash;
+                    cur_snap.collateral = *proj_collateral;
+                    cur_snap.equity = *proj_equity;
+                    let ctx = PredicateContext {
+                        snapshot: &cur_snap,
+                        positions: &scratch.positions_buf,
+                        target,
+                        taker_fee_num: config.taker_fee_num,
+                        taker_fee_den: config.taker_fee_den,
+                        query: MonotonicityQuery::SingleLegCloseAtIndex {
+                            instrument_id: orig.instrument_id,
+                            position_index: pos_idx,
+                            price_ticks: lvl.price_ticks,
+                            level_lots: close_cap,
+                        },
+                    };
+                    let g = model.single_leg_monotone_for_position(
+                        &ctx,
+                        pos_idx,
+                        lvl.price_ticks,
+                        close_cap,
+                    );
+                    let mo = g == MonotonicityGuarantee::NotGuaranteed
+                        && config.allow_non_monotone_fallback
+                        && model.single_leg_margin_only_monotone(
+                            &ctx,
+                            pos_idx,
+                            lvl.price_ticks,
+                            close_cap,
+                        );
+                    (g, mo, None)
+                } else if in_cert_band && pos_cert == SingleLegStepCertificate::PredicateMonotone {
+                    (MonotonicityGuarantee::PredicateMonotone, false, None)
+                } else if in_cert_band
+                    && config.allow_non_monotone_fallback
+                    && pos_cert == SingleLegStepCertificate::MarginOnlyMonotone
+                    && *proj_cash < 0
+                {
+                    (MonotonicityGuarantee::NotGuaranteed, true, None)
+                } else if let (
+                    true,
+                    true,
+                    SingleLegStepCertificate::BoundedStep {
+                        max_net_margin_step,
+                        max_cash_delta_per_lot,
+                    },
+                ) = (in_cert_band, config.allow_non_monotone_fallback, pos_cert)
+                    && bounded_step_cannot_cure(
+                        additive,
+                        target,
+                        base_snap.marks_known,
+                        running_im,
+                        running_mm,
+                        *proj_collateral,
+                        *proj_cash,
+                        close_cap,
+                        max_net_margin_step,
+                        max_cash_delta_per_lot,
+                    )
+                {
+                    (
+                        MonotonicityGuarantee::NotGuaranteed,
+                        false,
+                        Some((max_net_margin_step, max_cash_delta_per_lot)),
+                    )
+                } else {
+                    let mut cur_snap = *base_snap;
+                    cur_snap.cash = *proj_cash;
+                    cur_snap.collateral = *proj_collateral;
+                    cur_snap.equity = *proj_equity;
+                    let ctx = PredicateContext {
+                        snapshot: &cur_snap,
+                        positions: &scratch.positions_buf,
+                        target,
+                        taker_fee_num: config.taker_fee_num,
+                        taker_fee_den: config.taker_fee_den,
+                        query: MonotonicityQuery::SingleLegCloseAtIndex {
+                            instrument_id: orig.instrument_id,
+                            position_index: pos_idx,
+                            price_ticks: lvl.price_ticks,
+                            level_lots: close_cap,
+                        },
+                    };
+                    match model.single_leg_step_certificate(
+                        &ctx,
+                        pos_idx,
+                        lvl.price_ticks,
+                        lvl.price_ticks,
+                        close_cap,
+                    ) {
+                        SingleLegStepCertificate::PredicateMonotone => {
+                            (MonotonicityGuarantee::PredicateMonotone, false, None)
+                        }
+                        SingleLegStepCertificate::MarginOnlyMonotone => {
+                            (MonotonicityGuarantee::NotGuaranteed, true, None)
+                        }
+                        SingleLegStepCertificate::BoundedStep {
+                            max_net_margin_step,
+                            max_cash_delta_per_lot,
+                        } => (
+                            MonotonicityGuarantee::NotGuaranteed,
+                            false,
+                            Some((max_net_margin_step, max_cash_delta_per_lot)),
+                        ),
+                        SingleLegStepCertificate::NotGuaranteed => {
+                            (MonotonicityGuarantee::NotGuaranteed, false, None)
+                        }
+                        SingleLegStepCertificate::Unknown => {
+                            pos_cert = SingleLegStepCertificate::Unknown;
+                            let g = model.single_leg_monotone_for_position(
+                                &ctx,
+                                pos_idx,
+                                lvl.price_ticks,
+                                close_cap,
+                            );
+                            let mo = g == MonotonicityGuarantee::NotGuaranteed
+                                && config.allow_non_monotone_fallback
+                                && model.single_leg_margin_only_monotone(
+                                    &ctx,
+                                    pos_idx,
+                                    lvl.price_ticks,
+                                    close_cap,
+                                );
+                            (g, mo, None)
+                        }
+                    }
+                };
             if guarantee == MonotonicityGuarantee::NotGuaranteed
                 && !config.allow_non_monotone_fallback
             {
@@ -951,8 +1165,6 @@ where
                 );
                 return Ok(CloseoutOutcome::UnsupportedNonMonotone);
             }
-            let margin_only_monotone = guarantee == MonotonicityGuarantee::NotGuaranteed
-                && model.single_leg_margin_only_monotone(&ctx, pos_idx, lvl.price_ticks, close_cap);
 
             // Mandatory per-level endpoint check (not charged against `max_search_evals`).
             let eval_cap = eval_single_level_k_detail(
@@ -1326,6 +1538,22 @@ where
                                 None
                             }
                         }
+                    } else if bounded_step_opt.is_some_and(|(max_net, max_cash)| {
+                        !eval_cap.cures
+                            && bounded_step_cannot_cure(
+                                additive,
+                                target,
+                                base_snap.marks_known,
+                                running_im,
+                                running_mm,
+                                *proj_collateral,
+                                *proj_cash,
+                                close_cap,
+                                max_net,
+                                max_cash,
+                            )
+                    }) {
+                        None
                     } else {
                         let mut found_interior: Option<u64> = None;
                         for k in 1..close_cap {
@@ -1483,6 +1711,48 @@ where
     } else {
         Ok(CloseoutOutcome::PartialCloseout)
     }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn bounded_step_cannot_cure(
+    additive: bool,
+    target: CloseoutTarget,
+    marks_known: bool,
+    running_im: i128,
+    running_mm: i128,
+    proj_collateral: i128,
+    proj_cash: i128,
+    close_cap: u64,
+    max_net_margin_step: i128,
+    max_cash_delta_per_lot: i128,
+) -> bool {
+    if !additive || target == CloseoutTarget::Flat {
+        return false;
+    }
+    if !marks_known {
+        return true;
+    }
+    let cur_target_margin = match target {
+        CloseoutTarget::Initial => running_im,
+        CloseoutTarget::Maintenance => running_mm,
+        CloseoutTarget::Flat => return false,
+    };
+    let margin_gap = cur_target_margin.saturating_sub(proj_collateral).max(0);
+    if margin_gap > 0
+        && (max_net_margin_step <= 0
+            || i128::from(close_cap)
+                .checked_mul(max_net_margin_step)
+                .is_some_and(|max_gain| max_gain < margin_gap))
+    {
+        return true;
+    }
+    let cash_gap = proj_cash.saturating_neg().max(0);
+    cash_gap > 0
+        && (max_cash_delta_per_lot <= 0
+            || i128::from(close_cap)
+                .checked_mul(max_cash_delta_per_lot)
+                .is_some_and(|max_gain| max_gain < cash_gap))
 }
 
 #[allow(clippy::too_many_arguments)]
