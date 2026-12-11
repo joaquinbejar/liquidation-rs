@@ -50,7 +50,8 @@ make alloc-test
 | `insurance_fund_set_earmark_4096` | 4096 | 4.62 | 4.80 | 5.75 | 8.52 | 4.65 | 214.58 M ops/s |
 | `insurance_fund_apply_draw_rolling_4096` | 4096 | 48.12 | 50.00 | 54.76 | 82.64 | 48.25 | 20.72 M ops/s |
 | `waterfall_long_interval_nonmonotone` | 1024 | 496.75 | 507.85 | 514.00 | 535.12 | 497.90 | 2.01 M ops/s |
-| `waterfall_credited_collateral_10lvl` | 256 | 291.83 | 300.94 | 310.71 | 374.68 | 293.11 | 3.41 M ops/s |
+| `waterfall_credited_collateral_10lvl` | 256 | 298.99 | 312.82 | 387.21 | 501.46 | 302.08 | 3.31 M ops/s |
+| `waterfall_credited_collateral_10lvl_distinct_prices` | 256 | 300.62 | 305.18 | 339.68 | 597.82 | 302.07 | 3.31 M ops/s |
 | `cascade_simulator_500_accounts` | 1 | 10584.00 | 10917.00 | 11292.00 | 11416.00 | 10632.02 | 0.09 M ops/s |
 | `cascade_simulator_multi_round_1000_accounts` | 1 | 23833.00 | 24708.00 | 28791.00 | 37792.00 | 24043.31 | 0.04 M ops/s |
 
@@ -80,7 +81,8 @@ make alloc-test
 | `insurance_fund_set_earmark_4096` | **5.1415 ns** | `[5.0928 ns, 5.1945 ns]` |
 | `insurance_fund_apply_draw_rolling_4096` | **49.266 ns** | `[49.209 ns, 49.324 ns]` |
 | `waterfall_long_interval_nonmonotone` | **503.50 ns** | `[503.12 ns, 503.86 ns]` |
-| `waterfall_credited_collateral_10lvl` | **296.61 ns** | `[296.40 ns, 296.83 ns]` |
+| `waterfall_credited_collateral_10lvl` | **296.66 ns** | `[296.28 ns, 297.11 ns]` |
+| `waterfall_credited_collateral_10lvl_distinct_prices` | **320.84 ns** | `[315.18 ns, 328.37 ns]` |
 | `cascade_simulator_500_accounts` | **10.562 µs** | `[10.547 µs, 10.580 µs]` |
 | `cascade_simulator_multi_round_1000_accounts` | **24.087 µs** | `[24.063 µs, 24.119 µs]` |
 
@@ -95,7 +97,7 @@ make alloc-test
 | Analytical `liquidation_price` (`< 15 ns` p50, `< 30 ns` p99, `> 50 M ops/s`) | Inverse `15.70 ns` batch p50 (`18.46 ns` Criterion), `63.16 M ops/s`; Linear `17.84 ns` batch p50 (`21.40 ns` Criterion), `55.95 M ops/s` | Meets p99 (`< 30 ns`) & throughput (`> 50 M ops/s`); **misses `< 15 ns` p50** due to wide 256-bit multiplication & tick rounding (`U256` `ceil_to_tick` / `floor_to_tick`) |
 | Option `liquidation_price` bisection (`< 1.5 µs` p50, `< 3.0 µs` p99, `> 500 k ops/s`) | `143.55 ns` batch p50 (`151.63 ns` Criterion), `170.08 ns` p99, `6.92 M ops/s` | Meets all targets (with cheap `is_underwater_at_index` predicate) |
 | `SteppedBookSweep` 5 pos × 10 lvls (`< 3.0 µs` p50, `< 6.0 µs` p99, `> 250 k plans/s`) | Early-cure `490 ns` (`501 ns` Criterion); true never-curing `5×10` (`_full`, 50 intents): **`1.70 µs` batch p50 / `1.90 µs` batch p99 (`1.78 µs` Criterion), `580 k plans/s`**; gapped non-increasing book (`_gapped_not_guaranteed`, 50 intents, `0` evals): **`1.72 µs` batch p50 (`1.75 µs` Criterion), `580 k plans/s`** | **Meets all targets** |
-| Stage-2 `plan_collateral_waterfall` (positive `credited_collateral_per_lot`) | 10M-lot non-monotone curing level: **`496.75 ns` batch p50 (`503.50 ns` Criterion), `2.01 M ops/s`**; 10 same-price near-break-even thin levels (`_credited_collateral_10lvl`, 0 intents): **`291.83 ns` batch p50 (`296.61 ns` Criterion), `3.41 M ops/s`** | Meets `O(log D)` & repeat-price cache efficiency |
+| Stage-2 `plan_collateral_waterfall` (positive `credited_collateral_per_lot`) | 10M-lot non-monotone curing level: **`496.75 ns` batch p50 (`503.50 ns` Criterion), `2.01 M ops/s`**; 10 same-price near-break-even thin levels (`_credited_collateral_10lvl`, 0 intents): **`298.99 ns` batch p50 (`296.66 ns` Criterion), `3.31 M ops/s`**; 10 distinct-price 1-tick-apart thin levels (`_credited_collateral_10lvl_distinct_prices`, 0 intents): **`300.62 ns` batch p50 (`320.84 ns` Criterion), `3.31 M ops/s`** | Meets `O(log D)` & monotone price-bound cache efficiency |
 | `AdlEngine` 1,000 counterparties (`< 15 µs` p50, `< 28 µs` p99, `> 50 k passes/s`) | **200 needed: `31.45 µs` batch p50 (`32.45 µs` Criterion), `30 k passes/s`; 1,000 needed: `51.46 µs` batch p50 (`52.83 µs` Criterion), `20 k passes/s`** | **Still misses `< 15 µs` p50 / `< 28 µs` p99 / `> 50 k passes/s` target by ~2–3.5×** (validation, ranking-key construction, and selection across 1,000 candidates) |
 | `CascadeSimulator` (`< 500 µs` p50 provisional, `> 1.5 k sims/s`) | 500 accounts (3 rounds): `10.58 µs` batch p50 (`10.56 µs` Criterion), `90 k sims/s`; 1,000 accounts multi-round (501 rounds + 500 dust longs): **`23.83 µs` batch p50 (`24.09 µs` Criterion), `40 k sims/s`** | Meets provisional target across both shallow and 501-round cascades |
 
@@ -108,11 +110,11 @@ make alloc-test
    - Every planner, waterfall, insurance, and cascade benchmark asserts its expected outcome and counts once before timing:
      - `stepped_book_sweep_5pos_10lvl_full` asserts `PartialCloseout` and `50` intents; `stepped_book_sweep_5pos_10lvl_gapped_not_guaranteed` asserts `PartialCloseout`, `50` intents, and `evals_used == 0`; `flat_sweep_*` asserts `64`, `256`, `512`, and `262` intents.
      - `insurance_fund_set_earmark_4096` and `insurance_fund_apply_draw_rolling_4096` assert active earmarks, free balance, and `drawn == 1` at `E = 4,096`.
-     - `waterfall_long_interval_nonmonotone` asserts `intents_emitted == 1` and `net_collateral_gain == 3`; `waterfall_credited_collateral_10lvl` asserts `level_proceeds` crossing (`0` at `4,998` lots, `1` at `4,999` lots), `intents_emitted == 0`, and `net_collateral_gain == 0`.
+     - `waterfall_long_interval_nonmonotone` asserts `intents_emitted == 1` and `net_collateral_gain == 3`; `waterfall_credited_collateral_10lvl` and `waterfall_credited_collateral_10lvl_distinct_prices` assert `level_proceeds` crossing (`0` at `4,998` lots, `1` at `4,999` lots), `intents_emitted == 0`, and `net_collateral_gain == 0`.
      - `cascade_simulator_500_accounts` asserts `accounts_liquidated == 275` and `rounds_to_converge == 3`; `cascade_simulator_multi_round_1000_accounts` asserts `accounts_liquidated == 500` and `rounds_to_converge == 501`.
 3. **Key performance optimizations present at `a91d076`**:
    - **Linear-time `SteppedBookSweep` & position-wide certificates**: `PerPositionLinearModel` provides additive running margin tracking, position-indexed `SingleLegCloseAtIndex` hooks (including blanket `&M` / `Box<M>` delegation), position-wide `SingleLegStepCertificate` across `[worst_px, best_px]`, `BoundedStep` skipping provably non-increasing gapped levels with `0` search evals (**1.72–1.75 µs**), word-wise `position_digest`, and $O(1)$ open-position tracking (`flat_sweep_128pos_10lvl`: **9.70–9.93 µs**; `stepped_book_sweep_5pos_10lvl_full`: **1.70–1.78 µs**).
    - **Keyed `InsuranceFund` earmark table**: Deterministic open-addressing table with keyed 2-round `SplitMix64` mixer (`hash_seed`), power-of-two capacity, and backward-shift deletion (**4.6–5.1 ns** `set_earmark`, **48.1–49.3 ns** rolling `apply_draw` + `set_earmark` at `E = 4,096`).
-   - **Exact `O(log D)` Stage-2 waterfall & repeat-price cache**: `plan_collateral_waterfall` uses an `O(log D)` Euclidean first-crossing solver (`496.8–503.5 ns` on a 10M-lot non-monotone interval) and caches per-asset repeat-price infeasibility across identical-price levels (**291.8–296.6 ns** across 10 near-break-even thin levels).
+   - **Exact `O(log D)` Stage-2 waterfall & monotone price-bound cache**: `plan_collateral_waterfall` uses an `O(log D)` Euclidean first-crossing solver (`496.8–503.5 ns` on a 10M-lot non-monotone interval) and caches per-asset `(best_no_pos_col_price_ticks, no_pos_col_max_k)` bounds across both identical-price (**296.66–298.99 ns**) and distinct descending-price (**300.62–320.84 ns**) thin levels (`rustc 1.99.1`, `Apple M5 Max`).
    - **Geometric chunk ADL selection & compact ranking keys**: `plan_adl_with_scratch` precomputes compact `(tier, num, den, account_id)` keys and expands selection with geometric chunk doubling (`plan_adl_1000_all_needed`: **51.5–52.8 µs**).
    - **Wide division & cascade cursors with dust pruning**: `U256::div_rem_u256` uses normalized Knuth Algorithm D for 2–4 limb divisors, and `simulate_cascade` uses sorted trigger cursors, cumulative book-depth indexing, extreme-mark dust pruning, and sorted tight-threshold band queues (**10.56–10.58 µs** for 500 accounts / 3 rounds; **23.83–24.09 µs** for 1,000 accounts / 501 rounds).

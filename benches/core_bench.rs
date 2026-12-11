@@ -939,6 +939,52 @@ fn bench_gapped_closeout_insurance_and_waterfall(c: &mut Criterion) {
             )
         });
     });
+
+    // Stage-2 credited collateral near break-even across 10 distinct-price thin levels (issue #66 / N-2).
+    let credited_distinct_book = BenchBook {
+        levels: core::array::from_fn(|i| LiquidityLevel {
+            price_ticks: WF_PRICE - (i as u128),
+            qty_lots: THIN_QTY,
+        }),
+    };
+    wf_intents.clear();
+    let mut credited_distinct_next_id = 1_u64;
+    let credited_distinct_check = plan_collateral_waterfall(
+        42,
+        &credited_prio,
+        &credited_distinct_book,
+        CDEN,
+        0,
+        10,
+        5,
+        10_000,
+        &mut credited_distinct_next_id,
+        &mut wf_intents,
+    )
+    .unwrap();
+    assert_eq!(credited_distinct_check.intents_emitted, 0);
+    assert_eq!(credited_distinct_check.net_collateral_gain, 0);
+    c.bench_function("waterfall_credited_collateral_10lvl_distinct_prices", |b| {
+        b.iter(|| {
+            wf_intents.clear();
+            let mut id = 1_u64;
+            black_box(
+                plan_collateral_waterfall(
+                    42,
+                    black_box(&credited_prio),
+                    black_box(&credited_distinct_book),
+                    CDEN,
+                    0,
+                    10,
+                    5,
+                    10_000,
+                    &mut id,
+                    &mut wf_intents,
+                )
+                .unwrap(),
+            )
+        });
+    });
 }
 
 #[cfg(feature = "analytics")]
