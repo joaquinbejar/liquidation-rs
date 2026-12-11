@@ -545,6 +545,9 @@ fn issue_8_n2_budget_exhaustion_uses_best_verified_cure() {
             match ctx.query {
                 MonotonicityQuery::SingleLegClose {
                     instrument_id: 1, ..
+                }
+                | MonotonicityQuery::SingleLegCloseAtIndex {
+                    instrument_id: 1, ..
                 } => MonotonicityGuarantee::NotGuaranteed,
                 _ => self.inner.monotone_domain(ctx),
             }
