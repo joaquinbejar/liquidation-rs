@@ -270,6 +270,45 @@ pub trait MarginModel {
         let (_, mm) = self.position_margin(pos)?;
         Ok(mm)
     }
+
+    /// Computes exact one-sided rounding cure bounds `(lo, upper, k_cert)` for closing
+    /// `1..=close_cap` lots on `ctx.positions[pos_index]` at `price_ticks` under an additive
+    /// margin model where `base_other_req` is the constant margin requirement of all other
+    /// positions.
+    ///
+    /// Returns:
+    /// - `None` when this model cannot compute exact single-leg cure bounds (e.g. `Flat` target,
+    ///   `!ctx.snapshot.marks_known`, invalid parameters, or non-linear model).
+    /// - `Some(None)` when it is mathematically proven that no `k` in `1..=close_cap` can
+    ///   simultaneously satisfy both margin and cash legs.
+    /// - `Some(Some((lo, upper, k_cert)))` when any curing `k` must lie in `lo..=upper`, with
+    ///   optional `k_cert` in `lo..=upper` guaranteed to satisfy both legs.
+    #[inline]
+    fn exact_single_leg_cure_bounds(
+        &self,
+        _ctx: &PredicateContext<'_>,
+        _pos_index: usize,
+        _price_ticks: u128,
+        _close_cap: u64,
+        _base_other_req: i128,
+    ) -> Option<Option<(u64, u64, Option<u64>)>> {
+        None
+    }
+
+    /// Given current close lot count `k < close_cap` for `pos`, returns the smallest
+    /// `k_next` in `(k + 1)..=close_cap` at which the position's target margin requirement
+    /// (`Initial` or `Maintenance`) strictly drops by at least 1 quote quantum relative to
+    /// `Q - k`, or `None` if no such drop exists within `close_cap`.
+    #[inline]
+    fn next_margin_drop_k(
+        &self,
+        _pos: &PositionSnapshot,
+        _target: CloseoutTarget,
+        _k: u64,
+        _close_cap: u64,
+    ) -> Option<u64> {
+        None
+    }
 }
 
 impl<M: MarginModel + ?Sized> MarginModel for &M {
@@ -345,6 +384,29 @@ impl<M: MarginModel + ?Sized> MarginModel for &M {
     ) -> Result<i128, LiquidationError> {
         (*self).position_maintenance_margin(pos)
     }
+
+    #[inline]
+    fn exact_single_leg_cure_bounds(
+        &self,
+        ctx: &PredicateContext<'_>,
+        pos_index: usize,
+        price_ticks: u128,
+        close_cap: u64,
+        base_other_req: i128,
+    ) -> Option<Option<(u64, u64, Option<u64>)>> {
+        (*self).exact_single_leg_cure_bounds(ctx, pos_index, price_ticks, close_cap, base_other_req)
+    }
+
+    #[inline]
+    fn next_margin_drop_k(
+        &self,
+        pos: &PositionSnapshot,
+        target: CloseoutTarget,
+        k: u64,
+        close_cap: u64,
+    ) -> Option<u64> {
+        (*self).next_margin_drop_k(pos, target, k, close_cap)
+    }
 }
 
 impl<M: MarginModel + ?Sized> MarginModel for Box<M> {
@@ -419,6 +481,35 @@ impl<M: MarginModel + ?Sized> MarginModel for Box<M> {
         pos: &PositionSnapshot,
     ) -> Result<i128, LiquidationError> {
         (**self).position_maintenance_margin(pos)
+    }
+
+    #[inline]
+    fn exact_single_leg_cure_bounds(
+        &self,
+        ctx: &PredicateContext<'_>,
+        pos_index: usize,
+        price_ticks: u128,
+        close_cap: u64,
+        base_other_req: i128,
+    ) -> Option<Option<(u64, u64, Option<u64>)>> {
+        (**self).exact_single_leg_cure_bounds(
+            ctx,
+            pos_index,
+            price_ticks,
+            close_cap,
+            base_other_req,
+        )
+    }
+
+    #[inline]
+    fn next_margin_drop_k(
+        &self,
+        pos: &PositionSnapshot,
+        target: CloseoutTarget,
+        k: u64,
+        close_cap: u64,
+    ) -> Option<u64> {
+        (**self).next_margin_drop_k(pos, target, k, close_cap)
     }
 }
 
@@ -1151,6 +1242,234 @@ impl MarginModel for PerPositionLinearModel {
             }
         }
     }
+
+    fn exact_single_leg_cure_bounds(
+        &self,
+        ctx: &PredicateContext<'_>,
+        pos_index: usize,
+        price_ticks: u128,
+        close_cap: u64,
+        base_other_req: i128,
+    ) -> Option<Option<(u64, u64, Option<u64>)>> {
+        let pos = ctx.positions.get(pos_index)?;
+        if !single_leg_valid_ctx_and_pos(ctx, pos, close_cap) {
+            return None;
+        }
+        let q_u64 = pos.quantity_lots.unsigned_abs();
+        if close_cap > q_u64 {
+            return None;
+        }
+        let r = self.rates_for(pos.instrument_id);
+        let target_rate_num = match ctx.target {
+            CloseoutTarget::Maintenance => r.mm_rate_num,
+            CloseoutTarget::Initial => r.im_rate_num,
+            CloseoutTarget::Flat => return None,
+        };
+        if target_rate_num < 0 || r.rate_den <= 0 {
+            return None;
+        }
+
+        let c_n = u128::try_from(pos.contract_num).ok()?;
+        let c_d = u128::try_from(pos.contract_den).ok()?;
+        let l_u = u128::from(pos.lot_size);
+        let f_n = u128::try_from(ctx.taker_fee_num).ok()?;
+        let f_d = u128::try_from(ctx.taker_fee_den).ok()?;
+        let r_n = u128::try_from(target_rate_num).ok()?;
+        let r_d = u128::try_from(r.rate_den).ok()?;
+        let q_u = u128::from(q_u64);
+
+        let mark_i = i128::try_from(pos.mark_price_ticks).ok()?;
+        let exec_i = i128::try_from(price_ticks).ok()?;
+        let price_diff = if pos.quantity_lots > 0 {
+            exec_i.checked_sub(mark_i)?
+        } else {
+            mark_i.checked_sub(exec_i)?
+        };
+
+        let d_cf = crate::math::U256::mul_u128(c_d, f_d);
+        let d_m = d_cf.mul_u256_u128(r_d)?;
+        let lc_u256 = crate::math::U256::mul_u128(l_u, c_n);
+        let e_u256 = lc_u256.mul_u256_u128(pos.mark_price_ticks)?;
+
+        // Margin leg: discrete_margin_lhs(k) * D_m = M_0 + k * S_m + D_m * Delta_m(k).
+        let col_minus_other = crate::math::I256::from_i128(ctx.snapshot.collateral)
+            .checked_sub(crate::math::I256::from_i128(base_other_req))?;
+        let term1 = i256_mul_u256(col_minus_other, d_m)?;
+        let q_rn_fd = crate::math::U256::mul_u128(q_u, r_n).mul_u256_u128(f_d)?;
+        let term2_mag = u256_mul_u256(q_rn_fd, e_u256)?;
+        let m0 = term1.checked_sub(crate::math::I256::from_parts(false, term2_mag))?;
+
+        let per_unit_rel = crate::math::I256::from_parts(
+            false,
+            crate::math::U256::mul_u128(pos.mark_price_ticks, r_n).mul_u256_u128(f_d)?,
+        );
+        let rd_fd = crate::math::U256::mul_u128(r_d, f_d);
+        let per_unit_pnl = i256_mul_u256(crate::math::I256::from_i128(price_diff), rd_fd)?;
+        let per_unit_fee = crate::math::I256::from_parts(
+            false,
+            crate::math::U256::mul_u128(price_ticks, f_n).mul_u256_u128(r_d)?,
+        );
+        let per_unit_slope = per_unit_rel
+            .checked_add(per_unit_pnl)?
+            .checked_sub(per_unit_fee)?;
+        let s_m = i256_mul_u256(per_unit_slope, lc_u256)?;
+
+        let exec_gross_unit = lc_u256.mul_u256_u128(price_ticks)?;
+        let g_x = gcd_u256_u128(exec_gross_unit, c_d);
+        let pnl_unit = lc_u256.mul_u256_u128(price_diff.unsigned_abs())?;
+        let g_p = gcd_u256_u128(pnl_unit, c_d);
+        let g_f = if f_n == 0 { f_d } else { gcd_u128(f_n, f_d) };
+
+        let e_m_up = if f_n == 0 {
+            crate::math::U256::ZERO
+        } else {
+            crate::math::U256::mul_u128(c_d - g_x, f_n).mul_u256_u128(r_d)?
+        };
+        let e_m_pnl_down = crate::math::U256::mul_u128(c_d - g_p, r_d).mul_u256_u128(f_d)?;
+        let e_m_fee_down = if f_n == 0 {
+            crate::math::U256::ZERO
+        } else {
+            crate::math::U256::mul_u128(c_d, r_d).mul_u256_u128(f_d - g_f)?
+        };
+        let e_m_tm_down = if r_n == 0 {
+            crate::math::U256::ZERO
+        } else {
+            let g_e = gcd_u256_u128(e_u256, c_d);
+            let g_r = gcd_u128(r_n, r_d);
+            let part1 = crate::math::U256::mul_u128(c_d - g_e, r_n);
+            let part2 = crate::math::U256::mul_u128(c_d, r_d - g_r);
+            part1.checked_add(part2)?.mul_u256_u128(f_d)?
+        };
+        let e_m_down = e_m_pnl_down
+            .checked_add(e_m_fee_down)?
+            .checked_add(e_m_tm_down)?;
+
+        let Some(m_int) = exact_affine_leg_interval(m0, s_m, e_m_up, e_m_down, close_cap)? else {
+            return Some(None);
+        };
+
+        // Cash leg: discrete_cash_lhs(k) * D_c = C_0 + k * S_c + D_c * Delta_c(k).
+        let c0 = i256_mul_u256(crate::math::I256::from_i128(ctx.snapshot.cash), d_cf)?;
+        let rel_term = i256_mul_u256(
+            crate::math::I256::from_i128(pos.estimated_cash_release_per_lot),
+            d_cf,
+        )?;
+        let cash_pnl_unit = i256_mul_u256(
+            crate::math::I256::from_i128(price_diff),
+            crate::math::U256::from_u128(f_d),
+        )?;
+        let cash_fee_unit =
+            crate::math::I256::from_parts(false, crate::math::U256::mul_u128(price_ticks, f_n));
+        let cash_col_unit = i256_mul_u256(cash_pnl_unit.checked_sub(cash_fee_unit)?, lc_u256)?;
+        let s_c = rel_term.checked_add(cash_col_unit)?;
+
+        let e_c_up = if f_n == 0 {
+            crate::math::U256::ZERO
+        } else {
+            crate::math::U256::mul_u128(c_d - g_x, f_n)
+        };
+        let e_c_pnl_down = crate::math::U256::mul_u128(c_d - g_p, f_d);
+        let e_c_fee_down = if f_n == 0 {
+            crate::math::U256::ZERO
+        } else {
+            crate::math::U256::mul_u128(c_d, f_d - g_f)
+        };
+        let e_c_down = e_c_pnl_down.checked_add(e_c_fee_down)?;
+
+        let Some(c_int) = exact_affine_leg_interval(c0, s_c, e_c_up, e_c_down, close_cap)? else {
+            return Some(None);
+        };
+
+        let lo = m_int.lo.max(c_int.lo);
+        let upper = m_int.upper.min(c_int.upper).min(close_cap);
+        if lo > upper {
+            return Some(None);
+        }
+        let k_cert = match (m_int.guar, c_int.guar) {
+            (Some((mg_lo, mg_hi)), Some((cg_lo, cg_hi))) => {
+                let cert_lo = lo.max(mg_lo).max(cg_lo);
+                let cert_hi = upper.min(mg_hi).min(cg_hi);
+                (cert_lo <= cert_hi).then_some(cert_lo)
+            }
+            _ => None,
+        };
+        Some(Some((lo, upper, k_cert)))
+    }
+
+    fn next_margin_drop_k(
+        &self,
+        pos: &PositionSnapshot,
+        target: CloseoutTarget,
+        k: u64,
+        close_cap: u64,
+    ) -> Option<u64> {
+        let q = pos.quantity_lots.unsigned_abs();
+        if q == 0
+            || k >= close_cap
+            || close_cap > q
+            || pos.lot_size == 0
+            || pos.contract_num <= 0
+            || pos.contract_den <= 0
+            || pos.mark_price_ticks == 0
+        {
+            return None;
+        }
+        let r = self.rates_for(pos.instrument_id);
+        let target_rate_num = match target {
+            CloseoutTarget::Maintenance => r.mm_rate_num,
+            CloseoutTarget::Initial => r.im_rate_num,
+            CloseoutTarget::Flat => return None,
+        };
+        if target_rate_num <= 0 || r.rate_den <= 0 {
+            return None;
+        }
+        let rem_k = q - k;
+        let mut pos_rem = *pos;
+        if let Ok(rem_i64) = i64::try_from(rem_k) {
+            pos_rem.quantity_lots = if pos.quantity_lots < 0 {
+                -rem_i64
+            } else {
+                rem_i64
+            };
+        } else {
+            pos_rem.quantity_lots = pos.quantity_lots;
+        }
+        let m = match target {
+            CloseoutTarget::Maintenance => self.position_maintenance_margin(&pos_rem).ok()?,
+            CloseoutTarget::Initial => self.position_margin(&pos_rem).ok()?.0,
+            CloseoutTarget::Flat => return None,
+        };
+        if m <= 0 {
+            return None;
+        }
+        let m_next = u128::try_from(m - 1).ok()?;
+        let r_n = u128::try_from(target_rate_num).ok()?;
+        let r_d = u128::try_from(r.rate_den).ok()?;
+        let c_n = u128::try_from(pos.contract_num).ok()?;
+        let c_d = u128::try_from(pos.contract_den).ok()?;
+        let l = u128::from(pos.lot_size);
+
+        // Two-step exact ceil inversion:
+        // ceil(ceil(rem * E / c_d) * r_n / r_d) <= m - 1
+        // <=> notional <= floor((m - 1) * r_d / r_n)
+        // <=> rem <= floor(notional_max * c_d / E).
+        let (notional_max, _) = crate::math::U256::mul_u128(m_next, r_d)
+            .div_rem_u128(r_n)
+            .ok()?;
+        let e_u256 = crate::math::U256::mul_u128(l, c_n).mul_u256_u128(pos.mark_price_ticks)?;
+        if e_u256.is_zero() {
+            return None;
+        }
+        let num_u256 = notional_max.mul_u256_u128(c_d)?;
+        let (rem_max_u256, _) = num_u256.div_rem_u256(e_u256).ok()?;
+        let rem_max = if rem_max_u256.hi != 0 {
+            q
+        } else {
+            u64::try_from(rem_max_u256.lo).unwrap_or(q).min(q)
+        };
+        let k_next = q.saturating_sub(rem_max).max(k + 1);
+        (k_next <= close_cap).then_some(k_next)
+    }
 }
 
 impl PerPositionLinearModel {
@@ -1199,5 +1518,158 @@ impl PerPositionLinearModel {
             }
             _ => MonotonicityGuarantee::NotGuaranteed,
         }
+    }
+}
+
+#[inline]
+const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+#[inline]
+fn gcd_u256_u128(a: crate::math::U256, b: u128) -> u128 {
+    let Ok((_, rem)) = a.div_rem_u128(b) else {
+        return 1;
+    };
+    gcd_u128(rem, b)
+}
+
+#[inline]
+const fn u256_mul_u256(a: crate::math::U256, b: crate::math::U256) -> Option<crate::math::U256> {
+    if b.hi == 0 {
+        return a.mul_u256_u128(b.lo);
+    }
+    if a.hi == 0 {
+        return b.mul_u256_u128(a.lo);
+    }
+    None
+}
+
+#[inline]
+const fn i256_mul_u256(a: crate::math::I256, b: crate::math::U256) -> Option<crate::math::I256> {
+    if a.mag.is_zero() || b.is_zero() {
+        return Some(crate::math::I256::ZERO);
+    }
+    let Some(mag) = u256_mul_u256(a.mag, b) else {
+        return None;
+    };
+    Some(crate::math::I256::from_parts(a.neg, mag))
+}
+
+#[inline]
+fn u256_ceil_div_u64_opt(num: crate::math::U256, den: crate::math::U256, cap: u64) -> Option<u64> {
+    if den.is_zero() {
+        return None;
+    }
+    if num.is_zero() {
+        return Some(0);
+    }
+    let (q, r) = num.div_rem_u256(den).ok()?;
+    let q_ceil = if !r.is_zero() {
+        q.checked_add(crate::math::U256::ONE)?
+    } else {
+        q
+    };
+    if q_ceil.hi != 0 {
+        return None;
+    }
+    let k = u64::try_from(q_ceil.lo).ok()?;
+    (k <= cap).then_some(k)
+}
+
+#[inline]
+fn u256_floor_div_u64_cap(num: crate::math::U256, den: crate::math::U256, cap: u64) -> u64 {
+    if num.is_zero() || den.is_zero() {
+        return 0;
+    }
+    let Ok((q, _)) = num.div_rem_u256(den) else {
+        return 0;
+    };
+    if q.hi != 0 {
+        cap
+    } else {
+        u64::try_from(q.lo).map_or(cap, |v| v.min(cap))
+    }
+}
+
+struct ExactLegInterval {
+    lo: u64,
+    upper: u64,
+    guar: Option<(u64, u64)>,
+}
+
+/// Computes `(lo, upper, guar)` for `val0_scaled + k * slope_num + Delta(k) >= 0`
+/// where `-err_down_scaled <= Delta(k) <= err_up_scaled` across `1..=close_cap`.
+///
+/// Returns `None` on overflow, `Some(None)` if empty, `Some(Some(interval))` otherwise.
+fn exact_affine_leg_interval(
+    val0_scaled: crate::math::I256,
+    slope_num: crate::math::I256,
+    err_up_scaled: crate::math::U256,
+    err_down_scaled: crate::math::U256,
+    close_cap: u64,
+) -> Option<Option<ExactLegInterval>> {
+    if close_cap == 0 {
+        return Some(None);
+    }
+    let max_offset =
+        val0_scaled.checked_add(crate::math::I256::from_parts(false, err_up_scaled))?;
+    let min_offset =
+        val0_scaled.checked_sub(crate::math::I256::from_parts(false, err_down_scaled))?;
+
+    if !slope_num.neg && !slope_num.mag.is_zero() {
+        let lo = if !max_offset.neg {
+            1_u64
+        } else {
+            let Some(k) = u256_ceil_div_u64_opt(max_offset.mag, slope_num.mag, close_cap) else {
+                return Some(None);
+            };
+            k.max(1)
+        };
+        let guar = if !min_offset.neg {
+            Some((1_u64, close_cap))
+        } else {
+            u256_ceil_div_u64_opt(min_offset.mag, slope_num.mag, close_cap)
+                .map(|k| (k.max(1), close_cap))
+        };
+        Some(Some(ExactLegInterval {
+            lo,
+            upper: close_cap,
+            guar,
+        }))
+    } else if slope_num.mag.is_zero() {
+        if max_offset.neg {
+            return Some(None);
+        }
+        let guar = (!min_offset.neg).then_some((1_u64, close_cap));
+        Some(Some(ExactLegInterval {
+            lo: 1_u64,
+            upper: close_cap,
+            guar,
+        }))
+    } else {
+        if max_offset.neg || max_offset.mag.is_zero() {
+            return Some(None);
+        }
+        let upper = u256_floor_div_u64_cap(max_offset.mag, slope_num.mag, close_cap);
+        if upper == 0 {
+            return Some(None);
+        }
+        let guar = if !min_offset.neg && !min_offset.mag.is_zero() {
+            let g_hi = u256_floor_div_u64_cap(min_offset.mag, slope_num.mag, close_cap);
+            (g_hi >= 1).then_some((1_u64, g_hi))
+        } else {
+            None
+        };
+        Some(Some(ExactLegInterval {
+            lo: 1_u64,
+            upper,
+            guar,
+        }))
     }
 }
