@@ -506,18 +506,18 @@ fn brute_force_waterfall(
     taker_fee_num: i128,
     taker_fee_den: i128,
 ) -> (WaterfallSummary, Vec<LiquidationIntent>) {
-    let mut rem_mm = initial_mm_shortfall.max(0);
+    let mut mm_balance = initial_mm_shortfall.max(0);
     let mut rem_cash = initial_cash_shortfall.max(0);
     let mut summary = WaterfallSummary::default();
     let mut intents = Vec::new();
     let mut next_id = 1_u64;
 
-    if (rem_mm == 0 && rem_cash == 0) || max_levels == 0 {
+    if (mm_balance <= 0 && rem_cash == 0) || max_levels == 0 {
         return (summary, intents);
     }
 
     for entry in priorities {
-        if rem_mm == 0 && rem_cash == 0 {
+        if mm_balance <= 0 && rem_cash == 0 {
             break;
         }
         if entry.available_lots < entry.min_lot {
@@ -546,6 +546,7 @@ fn brute_force_waterfall(
             .iter()
             .take(max_levels)
         {
+            let rem_mm = mm_balance.max(0);
             if rem_mm == 0 && rem_cash == 0 {
                 break;
             }
@@ -627,7 +628,7 @@ fn brute_force_waterfall(
             next_id += 1;
             remaining_asset_lots -= close_lots;
             rem_cash = rem_cash.saturating_sub(level_cash).max(0);
-            rem_mm = rem_mm.saturating_sub(level_col_gain).max(0);
+            mm_balance -= level_col_gain;
             summary.net_cash_proceeds += level_cash;
             summary.net_collateral_gain += level_col_gain;
             summary.intents_emitted += 1;

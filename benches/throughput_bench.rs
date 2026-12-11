@@ -17,13 +17,14 @@ use liquidation_rs::analytics::{
 use liquidation_rs::{
     AccountHealth, AccountSnapshot, AdlInstrumentInput, AdlPolicy, Adr0014Ranking,
     BookLiquidityView, CloseTimeInForce, CloseoutConfig, CloseoutOrdering, CloseoutOutcome,
-    CloseoutPolicy, CloseoutTarget, CounterpartyCandidate, InstrumentMarginProfile,
-    InversePositionParams, LinearInstrumentRates, LinearPositionParams, LiquidationError,
-    LiquidationPriceResult, LiquidationScratch, LiquidityLevel, MarginModel, MonotonicityGuarantee,
-    MonotonicityQuery, OptionLiqParams, PerPositionLinearModel, PositionSnapshot, PredicateContext,
-    ReferencePriceMode, assess_health, compute_insurance_draw, inverse_liquidation_price,
-    linear_liquidation_price, option_liquidation_price, plan_adl_with_scratch,
-    plan_batch_with_scratch, plan_closeout_with_scratch,
+    CloseoutPolicy, CloseoutTarget, CollateralPriority, CounterpartyCandidate,
+    InstrumentMarginProfile, InversePositionParams, LinearInstrumentRates, LinearPositionParams,
+    LiquidationError, LiquidationIntent, LiquidationPriceResult, LiquidationScratch,
+    LiquidityLevel, MarginModel, MonotonicityGuarantee, MonotonicityQuery, OptionLiqParams,
+    PerPositionLinearModel, PositionSnapshot, PredicateContext, ReferencePriceMode, assess_health,
+    compute_insurance_draw, inverse_liquidation_price, linear_liquidation_price,
+    option_liquidation_price, plan_adl_with_scratch, plan_batch_with_scratch,
+    plan_closeout_with_scratch, plan_collateral_waterfall,
 };
 
 const WARMUP_DURATION: Duration = Duration::from_millis(50);
@@ -727,6 +728,90 @@ fn main() {
             );
         }));
     }
+
+    struct SingleBook {
+        levels: [LiquidityLevel; 1],
+    }
+    impl BookLiquidityView for SingleBook {
+        fn opposite_levels(&self, _instrument_id: u64, is_sell_close: bool) -> &[LiquidityLevel] {
+            if is_sell_close { &self.levels } else { &[] }
+        }
+    }
+
+    let wf_prio = [CollateralPriority {
+        asset_id: 1,
+        available_lots: 10_461_574,
+        min_lot: 1,
+        lot_size: 1,
+        contract_num: 75_173,
+        contract_den: 15_712,
+        index_price_ticks: 1,
+        mark_price_ticks: 1,
+        tick_size: 1,
+        credited_collateral_per_lot: 2,
+        max_slippage_num: 1,
+        max_slippage_den: 10,
+        reference_mode: ReferencePriceMode::Index,
+    }];
+    let wf_book = SingleBook {
+        levels: [LiquidityLevel {
+            price_ticks: 1,
+            qty_lots: 10_461_574,
+        }],
+    };
+    let mut wf_intents = Vec::with_capacity(4);
+    let mut wf_next_id = 1_u64;
+    let wf_check = plan_collateral_waterfall(
+        41,
+        &wf_prio,
+        &wf_book,
+        3,
+        0,
+        1,
+        3_720,
+        6_392,
+        &mut wf_next_id,
+        &mut wf_intents,
+    )
+    .unwrap();
+    assert_eq!(wf_check.intents_emitted, 1);
+    assert_eq!(wf_check.net_collateral_gain, 3);
+    assert_eq!(
+        wf_intents[0],
+        LiquidationIntent::SubmitSpotCollateralSale {
+            intent_id: 1,
+            account: 41,
+            asset: 1,
+            qty_lots: 6_279_674,
+            limit_ticks: 1,
+        }
+    );
+    let s_wf_long = measure(
+        "waterfall_long_interval_nonmonotone",
+        1,
+        1_024,
+        2_000,
+        || {
+            wf_intents.clear();
+            let mut id = 1_u64;
+            let _ = black_box(
+                plan_collateral_waterfall(
+                    41,
+                    black_box(&wf_prio),
+                    &wf_book,
+                    3,
+                    0,
+                    1,
+                    3_720,
+                    6_392,
+                    &mut id,
+                    &mut wf_intents,
+                )
+                .unwrap(),
+            );
+        },
+    );
+    rows.push(s_wf_long);
 
     #[cfg(feature = "analytics")]
     {

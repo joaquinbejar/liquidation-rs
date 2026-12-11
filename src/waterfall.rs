@@ -6,7 +6,7 @@ use crate::math::{RoundingMode, U256, ceil_to_tick, mul_div_i128};
 use crate::traits::BookLiquidityView;
 use crate::types::{LiquidationError, LiquidationIntent, ReferencePriceMode};
 
-const MAX_COLLATERAL_GAIN_SCAN: u64 = 4096;
+const MAX_EUCLID_STEPS: usize = 256;
 
 /// Single collateral asset configuration in priority liquidation order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -140,7 +140,9 @@ pub fn level_proceeds(
 ///
 /// # Errors
 /// Returns [`LiquidationError::InvalidParameters`] on invalid asset/fee/slippage config,
-/// or [`LiquidationError::ArithmeticOverflow`] on integer overflow.
+/// [`LiquidationError::ArithmeticOverflow`] on integer overflow, or
+/// [`LiquidationError::UnsupportedNonMonotone`] if the exact non-monotone crossing solver
+/// exceeds its step budget.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
     account_id: u64,
@@ -159,16 +161,17 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
             "taker fee rate must lie in [0, 1)",
         ));
     }
-    let mut rem_mm = initial_mm_shortfall.max(0);
+    // Signed maintenance balance: > 0 means remaining deficit, <= 0 means carried collateral surplus.
+    let mut mm_balance = initial_mm_shortfall.max(0);
     let mut rem_cash = initial_cash_shortfall.max(0);
     let mut summary = WaterfallSummary::default();
 
-    if (rem_mm == 0 && rem_cash == 0) || max_levels == 0 {
+    if (mm_balance <= 0 && rem_cash == 0) || max_levels == 0 {
         return Ok(summary);
     }
 
     for entry in priorities {
-        if rem_mm == 0 && rem_cash == 0 {
+        if mm_balance <= 0 && rem_cash == 0 {
             break;
         }
         validate_priority(entry)?;
@@ -195,6 +198,7 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
         let levels = book.opposite_levels(entry.asset_id, true);
 
         for level in levels.iter().take(max_levels) {
+            let rem_mm = mm_balance.max(0);
             if rem_mm == 0 && rem_cash == 0 {
                 break;
             }
@@ -253,7 +257,7 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
                     false
                 } else {
                     k_pos = match s.first_k_at_least(1, k_min, k_max, entry.lot_size)? {
-                        Some(k_pos_lo) => find_k_col_gain_at_least(&ctx, &s, 1, k_pos_lo, k_max)?.0,
+                        Some(k_pos_lo) => find_k_col_gain_at_least(&ctx, 1, k_pos_lo, k_max)?,
                         None => None,
                     };
                     let found = k_pos.is_some();
@@ -293,12 +297,10 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
                 } else if let Some(ref s) = slope {
                     match s.first_k_at_least(rem_mm as u128, k_min, k_max, entry.lot_size)? {
                         None => (k_max, false),
-                        Some(k_lo) => {
-                            match find_k_col_gain_at_least(&ctx, s, rem_mm, k_lo, k_max)?.0 {
-                                Some(k) => (k, true),
-                                None => (k_max, false),
-                            }
-                        }
+                        Some(k_lo) => match find_k_col_gain_at_least(&ctx, rem_mm, k_lo, k_max)? {
+                            Some(k) => (k, true),
+                            None => (k_max, false),
+                        },
                     }
                 } else {
                     (k_max, false)
@@ -312,12 +314,11 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
                 && k_cash > k_mm
                 && entry.credited_collateral_per_lot > 0
                 && k_chosen < k_max
-                && let Some(ref s) = slope
             {
                 let (_, gain_at_cash) = ctx.proceeds(k_chosen)?;
                 if gain_at_cash < rem_mm
                     && let Some(k_step) =
-                        find_k_col_gain_at_least(&ctx, s, rem_mm, k_chosen + 1, k_max)?.0
+                        find_k_col_gain_at_least(&ctx, rem_mm, k_chosen + 1, k_max)?
                 {
                     k_chosen = k_step;
                 }
@@ -340,7 +341,9 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
 
             remaining_asset_lots -= close_lots;
             rem_cash = rem_cash.saturating_sub(level_cash).max(0);
-            rem_mm = rem_mm.saturating_sub(level_col_gain).max(0);
+            mm_balance = mm_balance
+                .checked_sub(level_col_gain)
+                .ok_or(LiquidationError::ArithmeticOverflow)?;
 
             summary.net_cash_proceeds = summary
                 .net_cash_proceeds
@@ -420,64 +423,273 @@ fn binary_search_col_gain(
     Ok(lo)
 }
 
+#[derive(Clone, Copy)]
+enum EuclidFrame {
+    None,
+    Add(u64),
+    Invert { d2: u128, q2: u128, p2: u128 },
+}
+
 fn find_k_col_gain_at_least(
     ctx: &LevelCtx,
-    slope: &ColSlope,
     min_gain: i128,
     k_lo: u64,
     k_max: u64,
-) -> Result<(Option<u64>, Option<u64>), LiquidationError> {
-    let k_hi_opt = slope.first_k_at_least((min_gain as u128) + 2, k_lo, k_max, ctx.lot_size)?;
-    let (scan_end, hi_guaranteed) = match k_hi_opt {
-        Some(k_hi) => (k_hi, true),
-        None => (k_max, false),
+) -> Result<Option<u64>, LiquidationError> {
+    find_k_col_gain_at_least_with_budget(ctx, min_gain, k_lo, k_max, MAX_EUCLID_STEPS)
+}
+
+/// Exact `O(log D)` first-crossing solver for positive-credit rounded collateral gains
+/// with an explicit Euclidean step budget.
+///
+/// Exposed for deterministic budget-exhaustion and differential testing.
+///
+/// # Errors
+/// Returns [`LiquidationError::InvalidParameters`] on invalid inputs,
+/// [`LiquidationError::ArithmeticOverflow`] on valuation overflow, or
+/// [`LiquidationError::UnsupportedNonMonotone`] if `max_steps` is exceeded.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn first_collateral_crossing_with_budget(
+    lot_size: u64,
+    price_i: i128,
+    contract_num: i128,
+    contract_den: i128,
+    taker_fee_num: i128,
+    taker_fee_den: i128,
+    credited_collateral_per_lot: i128,
+    min_gain: i128,
+    k_lo: u64,
+    k_max: u64,
+    max_steps: usize,
+) -> Result<Option<u64>, LiquidationError> {
+    if lot_size == 0
+        || price_i < 0
+        || contract_num <= 0
+        || contract_den <= 0
+        || taker_fee_den <= 0
+        || taker_fee_num < 0
+        || taker_fee_num >= taker_fee_den
+        || credited_collateral_per_lot <= 0
+        || min_gain <= 0
+    {
+        return Err(LiquidationError::InvalidParameters(
+            "first_collateral_crossing_with_budget requires positive parameters",
+        ));
+    }
+    let ctx = LevelCtx {
+        lot_size,
+        price_i,
+        contract_num,
+        contract_den,
+        taker_fee_num,
+        taker_fee_den,
+        credited_collateral_per_lot,
+    };
+    find_k_col_gain_at_least_with_budget(&ctx, min_gain, k_lo, k_max, max_steps)
+}
+
+fn find_k_col_gain_at_least_with_budget(
+    ctx: &LevelCtx,
+    min_gain: i128,
+    k_start: u64,
+    k_max: u64,
+    max_steps: usize,
+) -> Result<Option<u64>, LiquidationError> {
+    if k_start > k_max {
+        return Ok(None);
+    }
+    if min_gain <= 0 || ctx.credited_collateral_per_lot <= 0 {
+        return Err(LiquidationError::InvalidParameters(
+            "exact lattice crossing requires positive credit and target gain",
+        ));
+    }
+    if ctx.price_i == 0 {
+        return Ok(None);
+    }
+
+    let lot = u128::from(ctx.lot_size);
+    let c_u256 = U256::mul_u128(lot, ctx.credited_collateral_per_lot as u128);
+    let f_den = ctx.taker_fee_den as u128;
+    let f_num = ctx.taker_fee_num as u128;
+    let g_num = f_den - f_num;
+
+    let mut p1 = u512_checked_mul_u128(u512_from_u256(c_u256), f_den)
+        .ok_or(LiquidationError::UnsupportedNonMonotone)?;
+    let c_k = u512_checked_mul_u128(u512_from_u256(c_u256), u128::from(k_start))
+        .ok_or(LiquidationError::UnsupportedNonMonotone)?;
+    let c_k_plus_g = u512_checked_add(c_k, u512_from_u128(min_gain as u128))
+        .ok_or(LiquidationError::UnsupportedNonMonotone)?;
+    let mut q1 =
+        u512_checked_mul_u128(c_k_plus_g, f_den).ok_or(LiquidationError::UnsupportedNonMonotone)?;
+    let mut d1 = g_num;
+
+    let a_u256 = U256::mul_u128(lot, ctx.price_i as u128);
+    let mut p2 = u512_checked_mul_u128(u512_from_u256(a_u256), ctx.contract_num as u128)
+        .ok_or(LiquidationError::UnsupportedNonMonotone)?;
+    let mut q2 = u512_checked_mul_u128(p2, u128::from(k_start))
+        .ok_or(LiquidationError::UnsupportedNonMonotone)?;
+    let mut d2 = ctx.contract_den as u128;
+
+    let p1_d2_init =
+        u512_checked_mul_u128(p1, d2).ok_or(LiquidationError::UnsupportedNonMonotone)?;
+    let p2_d1_init =
+        u512_checked_mul_u128(p2, d1).ok_or(LiquidationError::UnsupportedNonMonotone)?;
+    if u512_cmp(p1_d2_init, p2_d1_init) != Ordering::Less {
+        return Ok(None);
+    }
+
+    let limit = k_max - k_start;
+    let mut frames = [EuclidFrame::None; MAX_EUCLID_STEPS * 2];
+    let mut frame_len = 0_usize;
+    let mut base_res: Option<u64> = None;
+
+    for _step in 0..max_steps {
+        let q1_d2 =
+            u512_checked_mul_u128(q1, d2).ok_or(LiquidationError::UnsupportedNonMonotone)?;
+        let q2_d1 =
+            u512_checked_mul_u128(q2, d1).ok_or(LiquidationError::UnsupportedNonMonotone)?;
+        if u512_cmp(q1_d2, q2_d1) == Ordering::Greater {
+            let p2_d1 =
+                u512_checked_mul_u128(p2, d1).ok_or(LiquidationError::UnsupportedNonMonotone)?;
+            let p1_d2 =
+                u512_checked_mul_u128(p1, d2).ok_or(LiquidationError::UnsupportedNonMonotone)?;
+            let den = u512_sub(p2_d1, p1_d2);
+            let num = u512_sub(q1_d2, q2_d1);
+            let Some(x0) = u512_div_ceil_bounded(num, den, limit)? else {
+                return Ok(None);
+            };
+            if frame_len >= frames.len() {
+                return Err(LiquidationError::UnsupportedNonMonotone);
+            }
+            frames[frame_len] = EuclidFrame::Add(x0);
+            frame_len += 1;
+
+            let p1_x0 = u512_checked_mul_u128(p1, u128::from(x0))
+                .ok_or(LiquidationError::UnsupportedNonMonotone)?;
+            let p2_x0 = u512_checked_mul_u128(p2, u128::from(x0))
+                .ok_or(LiquidationError::UnsupportedNonMonotone)?;
+            q1 = u512_checked_add(q1, p1_x0).ok_or(LiquidationError::UnsupportedNonMonotone)?;
+            q2 = u512_checked_add(q2, p2_x0).ok_or(LiquidationError::UnsupportedNonMonotone)?;
+        }
+
+        let (q1_q, q1_r) = u512_div_rem_u128(q1, d1)?;
+        let ceil_q1 = if q1_r == 0 {
+            q1_q
+        } else {
+            u512_checked_add(q1_q, [1, 0, 0, 0]).ok_or(LiquidationError::UnsupportedNonMonotone)?
+        };
+        let (floor_q2, _) = u512_div_rem_u128(q2, d2)?;
+        if u512_cmp(ceil_q1, floor_q2) != Ordering::Greater {
+            base_res = Some(0);
+            break;
+        }
+
+        let (s, p1_rem) = u512_div_rem_u128(p1, d1)?;
+        let (c, q1_rem) = u512_div_rem_u128(q1, d1)?;
+        let s_d2 = u512_checked_mul_u128(s, d2).ok_or(LiquidationError::UnsupportedNonMonotone)?;
+        let c_d2 = u512_checked_mul_u128(c, d2).ok_or(LiquidationError::UnsupportedNonMonotone)?;
+        p2 = u512_sub(p2, s_d2);
+        q2 = u512_sub(q2, c_d2);
+
+        if p1_rem == 0 {
+            let num = d2 - q2[0];
+            let Some(r) = u512_div_ceil_bounded(u512_from_u128(num), p2, limit)? else {
+                return Ok(None);
+            };
+            base_res = Some(r);
+            break;
+        }
+
+        if u512_cmp(p2, u512_from_u128(d2)) != Ordering::Less {
+            let x_low = q1_rem.div_ceil(d1 - p1_rem);
+            let r_opt = if p2[1] == 0 && p2[2] == 0 && p2[3] == 0 && p2[0] == d2 {
+                (x_low <= u128::from(limit)).then_some(x_low as u64)
+            } else {
+                let p2_minus_d2 = u512_sub(p2, u512_from_u128(d2));
+                match u512_div_ceil_bounded(u512_from_u128(d2 - q2[0]), p2_minus_d2, limit)? {
+                    Some(x_high) => {
+                        let m = x_low.min(u128::from(x_high));
+                        (m <= u128::from(limit)).then_some(m as u64)
+                    }
+                    None => (x_low <= u128::from(limit)).then_some(x_low as u64),
+                }
+            };
+            let Some(r) = r_opt else {
+                return Ok(None);
+            };
+            base_res = Some(r);
+            break;
+        }
+
+        if frame_len >= frames.len() {
+            return Err(LiquidationError::UnsupportedNonMonotone);
+        }
+        frames[frame_len] = EuclidFrame::Invert {
+            d2,
+            q2: q2[0],
+            p2: p2[0],
+        };
+        frame_len += 1;
+
+        let new_p1 = u512_from_u128(d2);
+        let new_q1 = u512_from_u128(d2 - q2[0]);
+        let new_d1 = p2[0];
+        let new_p2 = u512_from_u128(d1);
+        let new_q2 = u512_from_u128(d1 - q1_rem);
+        let new_d2 = p1_rem;
+
+        p1 = new_p1;
+        q1 = new_q1;
+        d1 = new_d1;
+        p2 = new_p2;
+        q2 = new_q2;
+        d2 = new_d2;
+    }
+
+    let Some(mut ans) = base_res else {
+        return Err(LiquidationError::UnsupportedNonMonotone);
     };
 
-    if scan_end.saturating_sub(k_lo) <= MAX_COLLATERAL_GAIN_SCAN {
-        for k in k_lo..=scan_end {
-            if ctx.proceeds(k)?.1 >= min_gain {
-                return Ok((Some(k), k_hi_opt));
+    for frame in frames[..frame_len].iter().rev() {
+        match *frame {
+            EuclidFrame::None => {}
+            EuclidFrame::Add(x0) => {
+                let Some(sum) = ans.checked_add(x0) else {
+                    return Ok(None);
+                };
+                if sum > limit {
+                    return Ok(None);
+                }
+                ans = sum;
+            }
+            EuclidFrame::Invert { d2, q2, p2 } => {
+                let prod = U256::mul_u128(d2, u128::from(ans) + 1);
+                let num = prod
+                    .checked_sub(U256::from_u128(q2))
+                    .ok_or(LiquidationError::UnsupportedNonMonotone)?;
+                let (q_res, rem) = num.div_rem_u128(p2)?;
+                let next = if rem == 0 {
+                    q_res
+                } else {
+                    q_res
+                        .checked_add(U256::ONE)
+                        .ok_or(LiquidationError::UnsupportedNonMonotone)?
+                };
+                if next.hi != 0 || next.lo > u128::from(limit) {
+                    return Ok(None);
+                }
+                ans = next.lo as u64;
             }
         }
-        return Ok((None, k_hi_opt));
     }
 
-    let half = MAX_COLLATERAL_GAIN_SCAN / 2;
-    for k in k_lo..(k_lo + half) {
-        if ctx.proceeds(k)?.1 >= min_gain {
-            return Ok((Some(k), k_hi_opt));
-        }
+    let k_ans = k_start + ans;
+    if ctx.proceeds(k_ans)?.1 >= min_gain {
+        Ok(Some(k_ans))
+    } else {
+        Err(LiquidationError::UnsupportedNonMonotone)
     }
-
-    if hi_guaranteed {
-        let mut lo = k_lo + half;
-        let mut hi = scan_end;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if ctx.proceeds(mid)?.1 >= min_gain {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        let back_start = hi.saturating_sub(64).max(k_lo + half);
-        let mut best = hi;
-        for k in back_start..hi {
-            if ctx.proceeds(k)?.1 >= min_gain {
-                best = k;
-                break;
-            }
-        }
-        return Ok((Some(best), k_hi_opt));
-    }
-
-    let tail_start = scan_end.saturating_sub(half - 1).max(k_lo + half);
-    for k in tail_start..=scan_end {
-        if ctx.proceeds(k)?.1 >= min_gain {
-            return Ok((Some(k), k_hi_opt));
-        }
-    }
-    Ok((None, k_hi_opt))
 }
 
 struct ColSlope {
@@ -585,6 +797,16 @@ const fn u512_from_u128(v: u128) -> [u128; 4] {
 }
 
 #[inline]
+const fn u512_from_u256(v: U256) -> [u128; 4] {
+    [v.lo, v.hi, 0, 0]
+}
+
+#[inline]
+const fn u512_is_zero(a: [u128; 4]) -> bool {
+    a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0
+}
+
+#[inline]
 const fn u512_mul_u128(a: [u128; 4], b: u128) -> [u128; 4] {
     let mut out = [0_u128; 4];
     let mut carry = 0_u128;
@@ -597,6 +819,21 @@ const fn u512_mul_u128(a: [u128; 4], b: u128) -> [u128; 4] {
         i += 1;
     }
     out
+}
+
+#[inline]
+const fn u512_checked_mul_u128(a: [u128; 4], b: u128) -> Option<[u128; 4]> {
+    let mut out = [0_u128; 4];
+    let mut carry = 0_u128;
+    let mut i = 0;
+    while i < 4 {
+        let prod = U256::mul_u128(a[i], b);
+        let (lo, c1) = prod.lo.overflowing_add(carry);
+        out[i] = lo;
+        carry = prod.hi + (c1 as u128);
+        i += 1;
+    }
+    if carry != 0 { None } else { Some(out) }
 }
 
 #[inline]
@@ -615,6 +852,21 @@ const fn u512_add(a: [u128; 4], b: [u128; 4]) -> [u128; 4] {
 }
 
 #[inline]
+const fn u512_checked_add(a: [u128; 4], b: [u128; 4]) -> Option<[u128; 4]> {
+    let mut out = [0_u128; 4];
+    let mut carry = 0_u128;
+    let mut i = 0;
+    while i < 4 {
+        let (s1, c1) = a[i].overflowing_add(b[i]);
+        let (s2, c2) = s1.overflowing_add(carry);
+        out[i] = s2;
+        carry = (c1 as u128) + (c2 as u128);
+        i += 1;
+    }
+    if carry != 0 { None } else { Some(out) }
+}
+
+#[inline]
 const fn u512_sub(a: [u128; 4], b: [u128; 4]) -> [u128; 4] {
     let mut out = [0_u128; 4];
     let mut borrow = 0_u128;
@@ -627,6 +879,90 @@ const fn u512_sub(a: [u128; 4], b: [u128; 4]) -> [u128; 4] {
         i += 1;
     }
     out
+}
+
+#[inline]
+const fn u512_checked_shl_lt64(a: [u128; 4], shift: u32) -> Option<[u128; 4]> {
+    if shift == 0 {
+        return Some(a);
+    }
+    if (a[3] >> (128 - shift)) != 0 {
+        return None;
+    }
+    let rs = 128 - shift;
+    Some([
+        a[0] << shift,
+        (a[1] << shift) | (a[0] >> rs),
+        (a[2] << shift) | (a[1] >> rs),
+        (a[3] << shift) | (a[2] >> rs),
+    ])
+}
+
+#[inline]
+fn u512_div_rem_u128(n: [u128; 4], d: u128) -> Result<([u128; 4], u128), LiquidationError> {
+    if n[2] == 0 && n[3] == 0 {
+        let (q, r) = U256 { lo: n[0], hi: n[1] }.div_rem_u128(d)?;
+        return Ok(([q.lo, q.hi, 0, 0], r));
+    }
+    let (q_hi, r1) = U256 { lo: n[2], hi: n[3] }.div_rem_u128(d)?;
+    let (q_mid, r2) = U256 { lo: n[1], hi: r1 }.div_rem_u128(d)?;
+    let (q_lo, r3) = U256 { lo: n[0], hi: r2 }.div_rem_u128(d)?;
+    Ok(([q_lo.lo, q_mid.lo, q_hi.lo, q_hi.hi], r3))
+}
+
+fn u512_div_ceil_bounded(
+    num: [u128; 4],
+    den: [u128; 4],
+    limit: u64,
+) -> Result<Option<u64>, LiquidationError> {
+    if u512_is_zero(num) {
+        return Ok(Some(0));
+    }
+    if u512_is_zero(den) {
+        return Err(LiquidationError::DivisionByZero);
+    }
+    if limit == 0 {
+        return Ok(None);
+    }
+    if den[1] == 0 && den[2] == 0 && den[3] == 0 {
+        let (q, r) = u512_div_rem_u128(num, den[0])?;
+        let ceil_q = if r == 0 {
+            q
+        } else {
+            let Some(c) = u512_checked_add(q, [1, 0, 0, 0]) else {
+                return Ok(None);
+            };
+            c
+        };
+        if ceil_q[1] == 0 && ceil_q[2] == 0 && ceil_q[3] == 0 && ceil_q[0] <= u128::from(limit) {
+            return Ok(Some(ceil_q[0] as u64));
+        }
+        return Ok(None);
+    }
+
+    if let Some(max_num) = u512_checked_mul_u128(den, u128::from(limit)) {
+        if u512_cmp(num, max_num) == Ordering::Greater {
+            return Ok(None);
+        }
+    } else {
+        return Err(LiquidationError::UnsupportedNonMonotone);
+    }
+
+    let bits = 64 - limit.leading_zeros();
+    let mut rem = num;
+    let mut q = 0_u64;
+    let mut bit = bits;
+    while bit > 0 {
+        bit -= 1;
+        if let Some(shifted) = u512_checked_shl_lt64(den, bit)
+            && u512_cmp(rem, shifted) != Ordering::Less
+        {
+            rem = u512_sub(rem, shifted);
+            q |= 1_u64 << bit;
+        }
+    }
+    let ans = if u512_is_zero(rem) { q } else { q + 1 };
+    Ok(Some(ans))
 }
 
 #[inline]
