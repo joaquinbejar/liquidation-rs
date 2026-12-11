@@ -16,8 +16,9 @@ use liquidation_rs::{
     AccountHealth, AccountSnapshot, BookLiquidityView, CloseTimeInForce, CloseoutConfig,
     CloseoutOrdering, CloseoutOutcome, CloseoutPolicy, CloseoutTarget, CollateralPriority,
     InstrumentMarginProfile, LinearInstrumentRates, LiquidationError, LiquidationIntent,
-    LiquidationScratch, LiquidityLevel, MarginModel, MonotonicityGuarantee, MonotonicityQuery,
-    PerPositionLinearModel, PositionSnapshot, PredicateContext, ReferencePriceMode, assess_health,
+    LiquidationPhase, LiquidationScratch, LiquidityLevel, MarginModel, MonotonicityGuarantee,
+    MonotonicityQuery, PerPositionLinearModel, PositionSnapshot, PredicateContext,
+    ReferencePriceMode, assess_health, plan_closeout_for_phase_with_scratch,
     plan_closeout_with_scratch,
 };
 
@@ -914,18 +915,23 @@ fn issue_29_n3_healthy_account_always_returns_recovered_for_all_targets() {
         assert_eq!(plan.projected_remaining_positions, 1);
     }
 
-    // collateral 6_000 (mm <= col < im) returns Recovered for Maintenance/Flat,
-    // and plans closeout to IM for Initial.
+    // collateral 6_000 (mm <= col < im) returns Recovered for ALL policies under phase=None,
+    // and plans closeout to IM for Initial under phase=Active.
     for policy in [
         CloseoutPolicy::FullFlatten,
         sweep(CloseoutTarget::Flat),
         sweep(CloseoutTarget::Maintenance),
+        sweep(CloseoutTarget::Initial),
         CloseoutPolicy::ProRataPortfolio {
             target: CloseoutTarget::Flat,
             non_monotone_grid_steps: 4,
         },
         CloseoutPolicy::ProRataPortfolio {
             target: CloseoutTarget::Maintenance,
+            non_monotone_grid_steps: 4,
+        },
+        CloseoutPolicy::ProRataPortfolio {
+            target: CloseoutTarget::Initial,
             non_monotone_grid_steps: 4,
         },
     ] {
@@ -947,7 +953,7 @@ fn issue_29_n3_healthy_account_always_returns_recovered_for_all_targets() {
         assert_eq!(
             plan.outcome,
             CloseoutOutcome::Recovered,
-            "policy {policy:?} liquidated a Healthy account under Maintenance/Flat"
+            "policy {policy:?} liquidated a Healthy account under phase=None"
         );
         assert_eq!(plan.intents_count, 0);
         assert_eq!(plan.evals_used, 0);
@@ -964,13 +970,14 @@ fn issue_29_n3_healthy_account_always_returns_recovered_for_all_targets() {
             500,
         ),
     ] {
-        let plan = plan_closeout_with_scratch(
+        let plan = plan_closeout_for_phase_with_scratch(
             1,
             7,
             1,
             0,
             &healthy_snap,
             None,
+            LiquidationPhase::Active,
             &positions,
             &[],
             &cfg(policy, 64, true, 0),
@@ -983,13 +990,14 @@ fn issue_29_n3_healthy_account_always_returns_recovered_for_all_targets() {
         assert_eq!(close_orders(&scratch), vec![(1, expected_lots, 100)]);
     }
 
-    // Stale marks (ReduceOnly) still liquidates under explicit Flat policies.
+    // Solvent stale marks (ReduceOnly) returns MarksUnknown under phase=None,
+    // and flattens when continuing an Active episode under explicit Flat policies.
     let stale_snap = AccountSnapshot {
         marks_known: false,
         ..healthy_snap
     };
     assert_ne!(assess_health(&stale_snap, None), AccountHealth::Healthy);
-    let stale_plan = plan_closeout_with_scratch(
+    let stale_plan_none = plan_closeout_with_scratch(
         2,
         7,
         1,
@@ -1004,7 +1012,26 @@ fn issue_29_n3_healthy_account_always_returns_recovered_for_all_targets() {
         &mut scratch,
     )
     .unwrap();
-    assert_eq!(stale_plan.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(stale_plan_none.outcome, CloseoutOutcome::MarksUnknown);
+    assert_eq!(stale_plan_none.intents_count, 0);
+
+    let stale_plan_active = plan_closeout_for_phase_with_scratch(
+        3,
+        7,
+        1,
+        0,
+        &stale_snap,
+        None,
+        LiquidationPhase::Active,
+        &positions,
+        &[],
+        &cfg(CloseoutPolicy::FullFlatten, 64, true, 0),
+        &m,
+        &book,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(stale_plan_active.outcome, CloseoutOutcome::TargetMet);
     assert_eq!(close_orders(&scratch), vec![(1, 1_000, 100)]);
 }
 

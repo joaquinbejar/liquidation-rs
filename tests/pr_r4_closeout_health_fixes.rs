@@ -2,7 +2,6 @@
 
 use std::cell::Cell;
 
-use liquidation_rs::closeout::plan_closeout_for_phase_with_scratch;
 use liquidation_rs::{
     AccountHealth, AccountSnapshot, BookLiquidityView, CloseOutcome, CloseTimeInForce,
     CloseoutConfig, CloseoutOrdering, CloseoutOutcome, CloseoutPolicy, CloseoutTarget,
@@ -10,7 +9,7 @@ use liquidation_rs::{
     LiquidationIntent, LiquidationPhase, LiquidationScratch, LiquidationStateTracker,
     LiquidityLevel, MarginCallConfig, MarginModel, MonotonicityGuarantee, PerPositionLinearModel,
     PositionSnapshot, PredicateContext, ReferencePriceMode, TimestampNs, XynthexOutcome,
-    assess_health, plan_closeout_with_scratch,
+    assess_health, plan_closeout_for_phase_with_scratch, plan_closeout_with_scratch,
 };
 
 struct TestBook {
@@ -262,7 +261,8 @@ fn issue_50_unknown_marks_do_not_liquidate_solvent_account_or_escalate_tracker()
     assert_eq!(neg_eq_plan.projected_deficit, 250);
     assert_eq!(neg_eq_plan.intents_count, 0);
 
-    // 2. Explicit Flat policies still flatten when requested.
+    // 2. Under phase=None (and Inactive), even explicit Flat policies return MarksUnknown on
+    //    solvent stale marks; under phase=Active, explicit Flat policies flatten.
     for policy in [
         CloseoutPolicy::FullFlatten,
         CloseoutPolicy::SteppedBookSweep {
@@ -274,7 +274,7 @@ fn issue_50_unknown_marks_do_not_liquidate_solvent_account_or_escalate_tracker()
             non_monotone_grid_steps: 16,
         },
     ] {
-        let plan = plan_closeout_with_scratch(
+        let plan_none = plan_closeout_with_scratch(
             3,
             7,
             1,
@@ -289,7 +289,26 @@ fn issue_50_unknown_marks_do_not_liquidate_solvent_account_or_escalate_tracker()
             &mut scratch,
         )
         .unwrap();
-        assert_eq!(plan.outcome, CloseoutOutcome::TargetMet);
+        assert_eq!(plan_none.outcome, CloseoutOutcome::MarksUnknown);
+        assert_eq!(plan_none.intents_count, 0);
+
+        let plan_active = plan_closeout_for_phase_with_scratch(
+            3,
+            7,
+            1,
+            0,
+            &stale_solvent,
+            None,
+            LiquidationPhase::Active,
+            &positions,
+            &[],
+            &cfg(policy, 64, true),
+            &m,
+            &book,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(plan_active.outcome, CloseoutOutcome::TargetMet);
         assert_eq!(close_orders(&scratch), vec![(1, 400, 100), (1, 600, 99)]);
     }
 
@@ -405,13 +424,14 @@ fn issue_51_cure_target_initial_and_flat_hysteresis_and_phase_closeout() {
         LiquidationPhase::Active
     );
 
-    let sweep_plan = plan_closeout_with_scratch(
+    let sweep_plan = plan_closeout_for_phase_with_scratch(
         1,
         7,
         1,
         0,
         &between_mm_im,
         tracker.last_health(),
+        tracker.phase(),
         &positions,
         &[],
         &cfg(
@@ -431,13 +451,14 @@ fn issue_51_cure_target_initial_and_flat_hysteresis_and_phase_closeout() {
     assert_eq!(close_orders(&scratch), vec![(1, 400, 100)]);
 
     // When no liquidity exists, planner emits PartialCloseout and tracker stays Active/Open.
-    let illiquid_plan = plan_closeout_with_scratch(
+    let illiquid_plan = plan_closeout_for_phase_with_scratch(
         2,
         7,
         2,
         0,
         &between_mm_im,
         tracker.last_health(),
+        tracker.phase(),
         &positions,
         &[],
         &cfg(
@@ -464,11 +485,11 @@ fn issue_51_cure_target_initial_and_flat_hysteresis_and_phase_closeout() {
     );
     assert_eq!(tracker.phase(), LiquidationPhase::Active);
 
-    // Even if a host passes CloseoutOutcome::Recovered while !last_cure_satisfied and open positions exist,
-    // tracker stays Active / XynthexOutcome::Open.
+    // If a host passes CloseoutOutcome::Recovered while Active, !last_cure_satisfied, and open positions exist,
+    // tracker keeps Active and returns XynthexOutcome::PlanUnavailable (#69).
     assert_eq!(
         tracker.on_closeout_result(CloseoutOutcome::Recovered, true, false),
-        XynthexOutcome::Open
+        XynthexOutcome::PlanUnavailable
     );
     assert_eq!(tracker.phase(), LiquidationPhase::Active);
 
@@ -484,20 +505,21 @@ fn issue_51_cure_target_initial_and_flat_hysteresis_and_phase_closeout() {
     assert_eq!(tracker.phase(), LiquidationPhase::Inactive);
 
     // 2. Fast Recovered check skips model.margin_for when collateral >= snapshot.initial_margin,
-    //    and checks init_im when collateral < snapshot.initial_margin.
+    //    and checks init_im when collateral < snapshot.initial_margin in phase=Active.
     let guard_above = CountingAndGuardModel {
         inner: linear_model(5, 10, 100),
         margin_for_calls: Cell::new(0),
         monotone_calls: Cell::new(0),
         override_im: None,
     };
-    let fast_rec = plan_closeout_with_scratch(
+    let fast_rec = plan_closeout_for_phase_with_scratch(
         3,
         7,
         1,
         0,
         &at_im,
         None,
+        LiquidationPhase::Active,
         &positions,
         &[],
         &cfg(
@@ -523,13 +545,14 @@ fn issue_51_cure_target_initial_and_flat_hysteresis_and_phase_closeout() {
         monotone_calls: Cell::new(0),
         override_im: Some(5_500),
     };
-    let model_rec = plan_closeout_with_scratch(
+    let model_rec = plan_closeout_for_phase_with_scratch(
         4,
         7,
         1,
         0,
         &between_mm_im,
         None,
+        LiquidationPhase::Active,
         &positions,
         &[],
         &cfg(
@@ -568,7 +591,8 @@ fn issue_51_cure_target_initial_and_flat_hysteresis_and_phase_closeout() {
         LiquidationPhase::Active
     );
 
-    // Stateless planner returns Recovered for Healthy Flat, and tracker prevents premature Inactive drop.
+    // Stateless planner returns Recovered for Healthy Flat, and tracker prevents premature Inactive drop
+    // while signaling PlanUnavailable (#69).
     let stateless_flat = plan_closeout_with_scratch(
         5,
         7,
@@ -594,7 +618,7 @@ fn issue_51_cure_target_initial_and_flat_hysteresis_and_phase_closeout() {
     assert_eq!(stateless_flat.outcome, CloseoutOutcome::Recovered);
     assert_eq!(
         flat_tracker.on_closeout_result(stateless_flat.outcome, true, false),
-        XynthexOutcome::Open
+        XynthexOutcome::PlanUnavailable
     );
     assert_eq!(flat_tracker.phase(), LiquidationPhase::Active);
 

@@ -140,6 +140,21 @@ pub enum SingleLegStepCertificate {
         /// Upper bound on `cash_delta` per closed lot.
         max_cash_delta_per_lot: i128,
     },
+    /// Exact rational per-lot net margin improvement slope `slope_num / slope_den` and
+    /// rounding-slack bound across `[worst_price_ticks, best_price_ticks]` when per-lot
+    /// integer bounds straddle zero (`min_net_margin_step < 0 < max_net_margin_step`).
+    AffineBand {
+        /// Numerator of exact continuous per-lot net margin improvement (`margin_release + pnl - fee`).
+        slope_num: i128,
+        /// Common positive denominator of `slope_num / slope_den` (`contract_den * rate_den * taker_fee_den`).
+        slope_den: u128,
+        /// Conservative integer rounding slack in quote quanta between discrete step and `k * slope`.
+        slack_quanta: i128,
+        /// Upper bound on `cash_delta` per closed lot across the queried price range.
+        max_cash_delta_per_lot: i128,
+        /// Whether the cash leg (`cash_after >= 0`) is monotone across `0..=level_lots`.
+        cash_monotone: bool,
+    },
     /// Model certifies neither monotonicity nor step upper bounds over the queried domain.
     NotGuaranteed,
     /// Hook not overridden; caller falls back to [`MarginModel::single_leg_monotone_for_position`]
@@ -653,6 +668,44 @@ fn single_leg_step_bounds_range(
         RoundingMode::Floor,
     )
     .ok()?;
+    let (min_col_delta_per_lot, min_cash_delta_per_lot, cash_delta_k1) =
+        single_leg_cash_step_bounds(
+            ctx,
+            pos,
+            units_contract,
+            worst_i,
+            best_i,
+            price_diff_worst,
+            price_diff_best,
+            min_gross_per_lot,
+        )?;
+    let min_net_margin_step = min_margin_release_per_lot.checked_add(min_col_delta_per_lot)?;
+    if min_net_margin_step < 0 {
+        return Some(StepRangeEval::NonMonotoneMargin {
+            max_cash_delta_per_lot,
+            max_col_delta_per_lot,
+        });
+    }
+
+    Some(StepRangeEval::Monotone {
+        min_cash_delta_per_lot,
+        max_cash_delta_per_lot,
+        cash_delta_k1,
+        max_col_delta_per_lot,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn single_leg_cash_step_bounds(
+    ctx: &PredicateContext<'_>,
+    pos: &PositionSnapshot,
+    units_contract: i128,
+    worst_i: i128,
+    best_i: i128,
+    price_diff_worst: i128,
+    price_diff_best: i128,
+    min_gross_per_lot: i128,
+) -> Option<(i128, i128, i128)> {
     let min_pnl_per_lot = mul_div_i128(
         units_contract,
         price_diff_worst,
@@ -676,15 +729,6 @@ fn single_leg_step_bounds_range(
     )
     .ok()?;
     let min_col_delta_per_lot = min_pnl_per_lot.checked_sub(max_fee_per_lot)?;
-    let min_net_margin_step = min_margin_release_per_lot.checked_add(min_col_delta_per_lot)?;
-    if min_net_margin_step < 0 {
-        return Some(StepRangeEval::NonMonotoneMargin {
-            max_cash_delta_per_lot,
-            max_col_delta_per_lot,
-        });
-    }
-
-    // 3. Per-lot cash lower bound + upper bound on 1-lot best cash delta.
     let min_cash_delta_per_lot = pos
         .estimated_cash_release_per_lot
         .checked_add(min_col_delta_per_lot)?;
@@ -706,13 +750,106 @@ fn single_leg_step_bounds_range(
     let cash_delta_k1 = pos
         .estimated_cash_release_per_lot
         .checked_add(col_delta_k1)?;
+    Some((min_col_delta_per_lot, min_cash_delta_per_lot, cash_delta_k1))
+}
 
-    Some(StepRangeEval::Monotone {
+fn single_leg_cash_monotone_over_range(
+    ctx: &PredicateContext<'_>,
+    pos: &PositionSnapshot,
+    worst_price_ticks: u128,
+    best_price_ticks: u128,
+    level_lots: u64,
+    max_cash_delta_per_lot: i128,
+) -> bool {
+    let Some(mark_i) = i128::try_from(pos.mark_price_ticks).ok() else {
+        return false;
+    };
+    let Some(worst_i) = i128::try_from(worst_price_ticks).ok() else {
+        return false;
+    };
+    let Some(best_i) = i128::try_from(best_price_ticks).ok() else {
+        return false;
+    };
+    let Some(units_contract) = i128::from(pos.lot_size).checked_mul(pos.contract_num) else {
+        return false;
+    };
+    let is_sell = pos.quantity_lots > 0;
+    let (Some(price_diff_worst), Some(price_diff_best)) = (if is_sell {
+        (worst_i.checked_sub(mark_i), best_i.checked_sub(mark_i))
+    } else {
+        (mark_i.checked_sub(worst_i), mark_i.checked_sub(best_i))
+    }) else {
+        return false;
+    };
+    let min_exec_ticks = worst_i.min(best_i);
+    let Ok(min_gross_per_lot) = mul_div_i128(
+        units_contract,
+        min_exec_ticks,
+        pos.contract_den,
+        RoundingMode::Floor,
+    ) else {
+        return false;
+    };
+    let Some((_, min_cash_delta_per_lot, cash_delta_k1)) = single_leg_cash_step_bounds(
+        ctx,
+        pos,
+        units_contract,
+        worst_i,
+        best_i,
+        price_diff_worst,
+        price_diff_best,
+        min_gross_per_lot,
+    ) else {
+        return false;
+    };
+    single_leg_is_monotone_from_eval(
+        ctx,
+        pos,
+        level_lots,
         min_cash_delta_per_lot,
         max_cash_delta_per_lot,
         cash_delta_k1,
-        max_col_delta_per_lot,
-    })
+    )
+}
+
+fn exact_net_margin_slope(
+    ctx: &PredicateContext<'_>,
+    pos: &PositionSnapshot,
+    exec_price_ticks: u128,
+    target_rate_num: i128,
+    rate_den: i128,
+) -> Option<(i128, u128)> {
+    let mark_i = i128::try_from(pos.mark_price_ticks).ok()?;
+    let exec_i = i128::try_from(exec_price_ticks).ok()?;
+    let units_contract = i128::from(pos.lot_size).checked_mul(pos.contract_num)?;
+    let price_diff = if pos.quantity_lots > 0 {
+        exec_i.checked_sub(mark_i)?
+    } else {
+        mark_i.checked_sub(exec_i)?
+    };
+    let denom_rf = rate_den.checked_mul(ctx.taker_fee_den)?;
+    let slope_den_i = pos.contract_den.checked_mul(denom_rf)?;
+    let slope_den = u128::try_from(slope_den_i).ok()?;
+    let rel_i = mark_i
+        .checked_mul(target_rate_num)?
+        .checked_mul(ctx.taker_fee_den)?;
+    let pnl_i = price_diff.checked_mul(denom_rf)?;
+    let fee_i = exec_i
+        .checked_mul(ctx.taker_fee_num)?
+        .checked_mul(rate_den)?;
+    let per_unit_slope = rel_i.checked_add(pnl_i)?.checked_sub(fee_i)?;
+    let slope_num = units_contract.checked_mul(per_unit_slope)?;
+    Some((slope_num, slope_den))
+}
+
+#[inline]
+const fn affine_band_slack_quanta(target_rate_num: i128, rate_den: i128) -> i128 {
+    let rate_slack = if target_rate_num <= 0 {
+        1
+    } else {
+        ((target_rate_num - 1) / rate_den) + 1
+    };
+    2 + rate_slack
 }
 
 fn max_margin_release_per_lot(
@@ -992,6 +1129,33 @@ impl MarginModel for PerPositionLinearModel {
                 let Some(max_net_margin_step) = max_rel.checked_add(max_col_delta_per_lot) else {
                     return SingleLegStepCertificate::NotGuaranteed;
                 };
+                if max_net_margin_step > 0
+                    && let Some((slope_num, slope_den)) = exact_net_margin_slope(
+                        ctx,
+                        pos,
+                        best_price_ticks,
+                        target_rate_num,
+                        r.rate_den,
+                    )
+                    && (worst_price_ticks == best_price_ticks || slope_num <= 0)
+                {
+                    let cash_monotone = single_leg_cash_monotone_over_range(
+                        ctx,
+                        pos,
+                        worst_price_ticks,
+                        best_price_ticks,
+                        level_lots,
+                        max_cash_delta_per_lot,
+                    );
+                    let slack_quanta = affine_band_slack_quanta(target_rate_num, r.rate_den);
+                    return SingleLegStepCertificate::AffineBand {
+                        slope_num,
+                        slope_den,
+                        slack_quanta,
+                        max_cash_delta_per_lot,
+                        cash_monotone,
+                    };
+                }
                 SingleLegStepCertificate::BoundedStep {
                     max_net_margin_step,
                     max_cash_delta_per_lot,
