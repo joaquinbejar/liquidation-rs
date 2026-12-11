@@ -113,14 +113,19 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
             if rem_mm == 0 && rem_cash == 0 {
                 break;
             }
-            if level.price_ticks < sell_limit || level.qty_lots == 0 {
+            if (remaining_asset_lots / entry.lot_size) * entry.lot_size < entry.min_lot
+                || level.price_ticks < sell_limit
+            {
                 break;
             }
+            if level.qty_lots == 0 {
+                continue;
+            }
             let max_step_lots = remaining_asset_lots.min(level.qty_lots);
-            // Enforce lot_size grid multiples and min_lot floor.
+            // Enforce lot_size grid multiples and min_lot floor; continue past undersized in-band levels.
             let grid_max = (max_step_lots / entry.lot_size) * entry.lot_size;
             if grid_max < entry.min_lot {
-                break;
+                continue;
             }
 
             let price_i = i128::try_from(level.price_ticks)

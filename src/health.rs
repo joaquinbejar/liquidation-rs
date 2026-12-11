@@ -126,6 +126,11 @@ impl LiquidationStateTracker {
 
     /// Updates phase given a confirmed snapshot and monotonic logical timestamp `now`.
     ///
+    /// When [`MarginCallConfig::cure_target`] is [`CloseoutTarget::Flat`] and open-position counts
+    /// are not supplied explicitly, this infers open positions from `initial_margin > 0 ||
+    /// maintenance_margin > 0`. Prefer [`Self::on_snapshot_with_open_positions`] when exact
+    /// open-position state is known.
+    ///
     /// # Errors
     /// Returns [`LiquidationError::NonMonotonicTimestamp`] if `now < last_timestamp`, or
     /// [`LiquidationError::InvalidParameters`] if `hard_mm_bps > 10_000`.
@@ -133,6 +138,31 @@ impl LiquidationStateTracker {
         &mut self,
         snapshot: &AccountSnapshot,
         now: TimestampNs,
+    ) -> Result<LiquidationPhase, LiquidationError> {
+        self.on_snapshot_inner(snapshot, now, None)
+    }
+
+    /// Updates phase given a confirmed snapshot, monotonic logical timestamp `now`, and whether
+    /// the account currently has any open positions (`has_open_positions` is required to cure
+    /// [`CloseoutTarget::Flat`] accurately).
+    ///
+    /// # Errors
+    /// Returns [`LiquidationError::NonMonotonicTimestamp`] if `now < last_timestamp`, or
+    /// [`LiquidationError::InvalidParameters`] if `hard_mm_bps > 10_000`.
+    pub fn on_snapshot_with_open_positions(
+        &mut self,
+        snapshot: &AccountSnapshot,
+        now: TimestampNs,
+        has_open_positions: bool,
+    ) -> Result<LiquidationPhase, LiquidationError> {
+        self.on_snapshot_inner(snapshot, now, Some(has_open_positions))
+    }
+
+    fn on_snapshot_inner(
+        &mut self,
+        snapshot: &AccountSnapshot,
+        now: TimestampNs,
+        has_open_positions: Option<bool>,
     ) -> Result<LiquidationPhase, LiquidationError> {
         if let Some(prev_ts) = self.last_timestamp
             && now < prev_ts
@@ -154,13 +184,46 @@ impl LiquidationStateTracker {
         let health = assess_health(snapshot, self.last_health);
         self.last_health = Some(health);
 
+        let is_cured = health == AccountHealth::Healthy
+            && match self.config.cure_target {
+                CloseoutTarget::Maintenance => true,
+                CloseoutTarget::Initial => snapshot.collateral >= snapshot.initial_margin,
+                CloseoutTarget::Flat => !has_open_positions
+                    .unwrap_or(snapshot.initial_margin > 0 || snapshot.maintenance_margin > 0),
+            };
+
+        if is_cured {
+            self.phase = LiquidationPhase::Inactive;
+            return Ok(self.phase);
+        }
+
         if health == AccountHealth::Healthy {
             self.phase = match self.phase {
-                LiquidationPhase::Inactive => LiquidationPhase::Inactive,
-                LiquidationPhase::Closed(CloseOutcome::Recovered) => {
-                    LiquidationPhase::Closed(CloseOutcome::Recovered)
+                LiquidationPhase::Inactive | LiquidationPhase::Closed(_) => {
+                    LiquidationPhase::Inactive
                 }
-                _ => LiquidationPhase::Inactive,
+                LiquidationPhase::MarginCall { since, deadline } => {
+                    if now >= deadline {
+                        LiquidationPhase::Active
+                    } else {
+                        LiquidationPhase::MarginCall { since, deadline }
+                    }
+                }
+                LiquidationPhase::AuctionPending {
+                    auction_id,
+                    deadline,
+                } => {
+                    if now < deadline {
+                        LiquidationPhase::AuctionPending {
+                            auction_id,
+                            deadline,
+                        }
+                    } else {
+                        LiquidationPhase::Active
+                    }
+                }
+                LiquidationPhase::Active => LiquidationPhase::Active,
+                LiquidationPhase::DeficitResolution => LiquidationPhase::DeficitResolution,
             };
             return Ok(self.phase);
         }
@@ -178,7 +241,9 @@ impl LiquidationStateTracker {
                 LiquidationPhase::Active
             }
             LiquidationPhase::DeficitResolution => LiquidationPhase::DeficitResolution,
-            LiquidationPhase::Closed(outcome) => LiquidationPhase::Closed(outcome),
+            LiquidationPhase::Closed(CloseOutcome::Uncovered) => {
+                LiquidationPhase::Closed(CloseOutcome::Uncovered)
+            }
             LiquidationPhase::MarginCall { deadline, .. } => {
                 if hard_breach || now >= deadline {
                     LiquidationPhase::Active
@@ -186,7 +251,10 @@ impl LiquidationStateTracker {
                     self.phase
                 }
             }
-            LiquidationPhase::Inactive => {
+            LiquidationPhase::Inactive
+            | LiquidationPhase::Closed(
+                CloseOutcome::Recovered | CloseOutcome::FlatCovered | CloseOutcome::FlatByAdl,
+            ) => {
                 if hard_breach {
                     LiquidationPhase::Active
                 } else if let Some(grace_ns) = self.config.grace_duration_ns {
@@ -239,6 +307,10 @@ impl LiquidationStateTracker {
         has_deficit: bool,
     ) -> XynthexOutcome {
         match outcome {
+            CloseoutOutcome::Recovered if has_deficit => {
+                self.phase = LiquidationPhase::DeficitResolution;
+                XynthexOutcome::Uncovered
+            }
             CloseoutOutcome::Recovered => {
                 self.phase = LiquidationPhase::Inactive;
                 XynthexOutcome::Recovered

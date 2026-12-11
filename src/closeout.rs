@@ -4,8 +4,8 @@ use crate::health::assess_health;
 use crate::math::{RoundingMode, U256, ceil_to_tick, floor_to_tick, mul_div_i128};
 use crate::scratch::{LiquidationScratch, RankedCloseCandidate};
 use crate::traits::{
-    BookLiquidityView, LiquidityLevel, MarginModel, MonotonicityGuarantee, MonotonicityQuery,
-    PredicateContext, ProRataLegContext,
+    BookLiquidityView, InstrumentMarginProfile, LiquidityLevel, MarginModel, MonotonicityGuarantee,
+    MonotonicityQuery, PredicateContext, ProRataLegContext,
 };
 use crate::types::{
     AccountHealth, AccountSnapshot, CloseTimeInForce, CloseoutOrdering, CloseoutOutcome,
@@ -176,9 +176,10 @@ where
 
     let health = assess_health(snapshot, previous_health);
     let target = policy_target(config.policy);
+    let open_count = count_open(positions);
 
     let (init_im, init_mm) = model.margin_for(positions)?;
-    if is_target_met(
+    let target_already_met = is_target_met(
         snapshot.cash,
         snapshot.collateral,
         init_im,
@@ -186,16 +187,31 @@ where
         snapshot.marks_known,
         positions,
         target,
-    ) && (health == AccountHealth::Healthy || target != CloseoutTarget::Maintenance)
-    {
+    );
+    if health == AccountHealth::Healthy && snapshot.equity >= 0 && target_already_met {
         return Ok(CloseoutPlan {
             header,
             outcome: CloseoutOutcome::Recovered,
             intents_count: 0,
             projected_cash: snapshot.cash,
             projected_collateral: snapshot.collateral,
-            projected_deficit: (-snapshot.equity).max(0),
-            projected_remaining_positions: count_open(positions),
+            projected_deficit: 0,
+            projected_remaining_positions: open_count,
+            evals_used: 0,
+        });
+    }
+    if open_count == 0
+        && target_already_met
+        && (collateral_priorities.is_empty() || config.max_levels == 0)
+    {
+        return Ok(CloseoutPlan {
+            header,
+            outcome: CloseoutOutcome::TargetMet,
+            intents_count: 0,
+            projected_cash: snapshot.cash,
+            projected_collateral: snapshot.collateral,
+            projected_deficit: snapshot.equity.saturating_neg().max(0),
+            projected_remaining_positions: 0,
             evals_used: 0,
         });
     }
@@ -211,7 +227,7 @@ where
     if !collateral_priorities.is_empty() && config.max_levels > 0 {
         let target_req = margin_for_target(init_im, init_mm, target);
         let mm_gap = target_req.saturating_sub(proj_collateral).max(0);
-        let cash_gap = (-proj_cash).max(0);
+        let cash_gap = proj_cash.saturating_neg().max(0);
         let wf = plan_collateral_waterfall(
             account_id,
             collateral_priorities,
@@ -248,7 +264,7 @@ where
                 intents_count: scratch.intents_buf.len(),
                 projected_cash: proj_cash,
                 projected_collateral: proj_collateral,
-                projected_deficit: (-proj_equity).max(0),
+                projected_deficit: proj_equity.saturating_neg().max(0),
                 projected_remaining_positions: count_open(&scratch.positions_buf),
                 evals_used: 0,
             });
@@ -300,6 +316,8 @@ where
             account_id,
             ordering,
             target,
+            init_im,
+            init_mm,
             &base_snap,
             config,
             model,
@@ -337,7 +355,7 @@ where
         intents_count: scratch.intents_buf.len(),
         projected_cash: proj_cash,
         projected_collateral: proj_collateral,
-        projected_deficit: (-proj_equity).max(0),
+        projected_deficit: proj_equity.saturating_neg().max(0),
         projected_remaining_positions: count_open(&scratch.positions_buf),
         evals_used,
     })
@@ -593,11 +611,135 @@ fn run_full_flatten<B: BookLiquidityView + ?Sized>(
     }
 }
 
+struct SingleLevelEval {
+    cures: bool,
+    cash_delta: i128,
+    col_delta: i128,
+    new_qty: i64,
+    new_pos_im: i128,
+    new_pos_mm: i128,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_stage3_on_abort(
+    stage3_intent_start: usize,
+    saved_cash: i128,
+    saved_col: i128,
+    saved_eq: i128,
+    proj_cash: &mut i128,
+    proj_collateral: &mut i128,
+    proj_equity: &mut i128,
+    scratch: &mut LiquidationScratch,
+) {
+    scratch.intents_buf.truncate(stage3_intent_start);
+    *proj_cash = saved_cash;
+    *proj_collateral = saved_col;
+    *proj_equity = saved_eq;
+    for (pos_ref, &q) in scratch
+        .positions_buf
+        .iter_mut()
+        .zip(scratch.saved_qty_buf.iter())
+    {
+        pos_ref.quantity_lots = q;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_linear_tiers_min_k(
+    pos: &PositionSnapshot,
+    exec_price_ticks: u128,
+    base_cash: i128,
+    base_col: i128,
+    cur_target_margin: i128,
+    target_rate_num: i128,
+    rate_den: i128,
+    taker_fee_num: i128,
+    taker_fee_den: i128,
+    close_cap: u64,
+) -> Option<u64> {
+    if pos.quantity_lots == 0
+        || pos.lot_size == 0
+        || pos.contract_num <= 0
+        || pos.contract_den <= 0
+        || rate_den <= 0
+        || target_rate_num < 0
+        || taker_fee_den <= 0
+        || taker_fee_num < 0
+        || close_cap <= 1
+    {
+        return None;
+    }
+    let mark_i = i128::try_from(pos.mark_price_ticks).ok()?;
+    let exec_i = i128::try_from(exec_price_ticks).ok()?;
+    let units_contract = i128::from(pos.lot_size).checked_mul(pos.contract_num)?;
+    let price_diff = if pos.quantity_lots > 0 {
+        exec_i.checked_sub(mark_i)?
+    } else {
+        mark_i.checked_sub(exec_i)?
+    };
+
+    let margin_gap = cur_target_margin.checked_sub(base_col)?.max(0);
+    let mut k_est = 1_u64;
+
+    if margin_gap > 0 {
+        let denom_rf = rate_den.checked_mul(taker_fee_den)?;
+        let denom_common = pos.contract_den.checked_mul(denom_rf)?;
+        let rel_i = mark_i
+            .checked_mul(target_rate_num)?
+            .checked_mul(taker_fee_den)?;
+        let pnl_i = price_diff.checked_mul(denom_rf)?;
+        let fee_i = exec_i.checked_mul(taker_fee_num)?.checked_mul(rate_den)?;
+        let per_unit_slope = rel_i.checked_add(pnl_i)?.checked_sub(fee_i)?;
+        if per_unit_slope <= 0 {
+            return None;
+        }
+        let gap_scaled = U256::mul_u128(margin_gap.unsigned_abs(), denom_common.unsigned_abs());
+        let slope_num =
+            U256::mul_u128(units_contract.unsigned_abs(), per_unit_slope.unsigned_abs());
+        let q = gap_scaled
+            .div_round_u256(slope_num, RoundingMode::Up)
+            .ok()?;
+        let k_margin = if q.hi != 0 {
+            close_cap
+        } else {
+            u64::try_from(q.lo).unwrap_or(close_cap)
+        };
+        k_est = k_est.max(k_margin);
+    }
+
+    if base_cash < 0 {
+        let cash_gap = base_cash.saturating_neg().max(0);
+        let denom_cash = pos.contract_den.checked_mul(taker_fee_den)?;
+        let rel_term = pos.estimated_cash_release_per_lot.checked_mul(denom_cash)?;
+        let pnl_fee_unit = price_diff
+            .checked_mul(taker_fee_den)?
+            .checked_sub(exec_i.checked_mul(taker_fee_num)?)?;
+        let cash_slope = rel_term.checked_add(units_contract.checked_mul(pnl_fee_unit)?)?;
+        if cash_slope <= 0 {
+            return None;
+        }
+        let gap_scaled = U256::mul_u128(cash_gap.unsigned_abs(), denom_cash.unsigned_abs());
+        let q = gap_scaled
+            .div_round_u256(U256::from_u128(cash_slope.unsigned_abs()), RoundingMode::Up)
+            .ok()?;
+        let k_cash = if q.hi != 0 {
+            close_cap
+        } else {
+            u64::try_from(q.lo).unwrap_or(close_cap)
+        };
+        k_est = k_est.max(k_cash);
+    }
+
+    Some(k_est.clamp(1, close_cap))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_stepped_sweep<M, B>(
     account_id: u64,
     ordering: CloseoutOrdering,
     target: CloseoutTarget,
+    init_im: i128,
+    init_mm: i128,
     base_snap: &AccountSnapshot,
     config: &CloseoutConfig,
     model: &M,
@@ -613,6 +755,15 @@ where
     M: MarginModel + ?Sized,
     B: BookLiquidityView + ?Sized,
 {
+    let stage3_intent_start = scratch.intents_buf.len();
+    let saved_cash = *proj_cash;
+    let saved_col = *proj_collateral;
+    let saved_eq = *proj_equity;
+    scratch.saved_qty_buf.clear();
+    for pos in &scratch.positions_buf {
+        scratch.saved_qty_buf.push(pos.quantity_lots);
+    }
+
     scratch.ranked_buf.clear();
     for (idx, pos) in scratch.positions_buf.iter().enumerate() {
         if pos.quantity_lots == 0 {
@@ -624,7 +775,7 @@ where
             }
             CloseoutOrdering::CashFirst => pos.estimated_cash_release_per_lot,
             CloseoutOrdering::LowestSlippage => -i128::from(pos.estimated_slippage_bps),
-            CloseoutOrdering::HighestDeltaRisk => pos.delta_notional.abs(),
+            CloseoutOrdering::HighestDeltaRisk => pos.delta_notional.saturating_abs(),
         };
         scratch.ranked_buf.push(RankedCloseCandidate {
             pos_index: idx,
@@ -632,11 +783,34 @@ where
             sort_key,
         });
     }
-    scratch.ranked_buf.sort_unstable_by(|a, b| {
-        b.sort_key
-            .cmp(&a.sort_key)
-            .then_with(|| a.instrument_id.cmp(&b.instrument_id))
-    });
+    if ordering == CloseoutOrdering::HighestDeltaRisk {
+        scratch.ranked_buf.sort_unstable_by(|a, b| {
+            scratch.positions_buf[b.pos_index]
+                .delta_notional
+                .unsigned_abs()
+                .cmp(
+                    &scratch.positions_buf[a.pos_index]
+                        .delta_notional
+                        .unsigned_abs(),
+                )
+                .then_with(|| a.instrument_id.cmp(&b.instrument_id))
+        });
+    } else {
+        scratch.ranked_buf.sort_unstable_by(|a, b| {
+            b.sort_key
+                .cmp(&a.sort_key)
+                .then_with(|| a.instrument_id.cmp(&b.instrument_id))
+        });
+    }
+
+    let mut open_positions = scratch.ranked_buf.len();
+    if target == CloseoutTarget::Flat && open_positions == 0 {
+        return Ok(CloseoutOutcome::TargetMet);
+    }
+
+    let additive = model.is_additive_per_position();
+    let mut running_im = init_im;
+    let mut running_mm = init_mm;
 
     for cand_idx in 0..scratch.ranked_buf.len() {
         let pos_idx = scratch.ranked_buf[cand_idx].pos_index;
@@ -645,6 +819,33 @@ where
         let limit = slippage_limit_ticks(&orig, config)?;
         let levels = book.opposite_levels(orig.instrument_id, is_sell);
         let mut rem_lots = orig.quantity_lots.unsigned_abs();
+
+        let (base_other_im, base_other_mm) = if additive && target != CloseoutTarget::Flat {
+            match target {
+                CloseoutTarget::Maintenance => {
+                    let pos_mm =
+                        model.position_maintenance_margin(&scratch.positions_buf[pos_idx])?;
+                    let other_mm = running_mm
+                        .checked_sub(pos_mm)
+                        .ok_or(LiquidationError::ArithmeticOverflow)?;
+                    (0_i128, other_mm)
+                }
+                CloseoutTarget::Initial => {
+                    let (pos_im, pos_mm) =
+                        model.position_margin(&scratch.positions_buf[pos_idx])?;
+                    let other_im = running_im
+                        .checked_sub(pos_im)
+                        .ok_or(LiquidationError::ArithmeticOverflow)?;
+                    let other_mm = running_mm
+                        .checked_sub(pos_mm)
+                        .ok_or(LiquidationError::ArithmeticOverflow)?;
+                    (other_im, other_mm)
+                }
+                CloseoutTarget::Flat => (0_i128, 0_i128),
+            }
+        } else {
+            (0_i128, 0_i128)
+        };
 
         for lvl in levels.iter().take(config.max_levels) {
             if rem_lots == 0 || !level_within_limit(is_sell, lvl.price_ticks, limit) {
@@ -657,6 +858,7 @@ where
 
             if target == CloseoutTarget::Flat {
                 let cur = scratch.positions_buf[pos_idx];
+                let was_open = cur.quantity_lots != 0;
                 let (cd, cold, nq) = fill_deltas(&cur, close_cap, lvl.price_ticks, config)?;
                 *proj_cash = proj_cash
                     .checked_add(cd)
@@ -668,6 +870,9 @@ where
                     .checked_add(cold)
                     .ok_or(LiquidationError::ArithmeticOverflow)?;
                 scratch.positions_buf[pos_idx].quantity_lots = nq;
+                if was_open && nq == 0 {
+                    open_positions -= 1;
+                }
                 rem_lots -= close_cap;
                 emit_close_order(
                     account_id,
@@ -679,60 +884,20 @@ where
                     next_intent_id,
                     &mut scratch.intents_buf,
                 );
-                if count_open(&scratch.positions_buf) == 0 {
+                if open_positions == 0 {
                     return Ok(CloseoutOutcome::TargetMet);
                 }
                 continue;
             }
 
-            // Evaluate upper endpoint `close_cap` first to verify whether crossing lies inside level.
-            let full_cures = eval_single_level_k(
-                pos_idx,
-                close_cap,
-                lvl.price_ticks,
-                *proj_cash,
-                *proj_collateral,
-                base_snap.marks_known,
-                target,
-                config,
-                model,
-                scratch,
-                evals_used,
-            )?;
-            let Some(cures_at_cap) = full_cures else {
-                return Ok(CloseoutOutcome::BudgetExhausted);
-            };
-
-            if !cures_at_cap {
-                let cur = scratch.positions_buf[pos_idx];
-                let (cd, cold, nq) = fill_deltas(&cur, close_cap, lvl.price_ticks, config)?;
-                *proj_cash = proj_cash
-                    .checked_add(cd)
-                    .ok_or(LiquidationError::ArithmeticOverflow)?;
-                *proj_collateral = proj_collateral
-                    .checked_add(cold)
-                    .ok_or(LiquidationError::ArithmeticOverflow)?;
-                *proj_equity = proj_equity
-                    .checked_add(cold)
-                    .ok_or(LiquidationError::ArithmeticOverflow)?;
-                scratch.positions_buf[pos_idx].quantity_lots = nq;
-                rem_lots -= close_cap;
-                emit_close_order(
-                    account_id,
-                    orig.instrument_id,
-                    is_sell,
-                    close_cap,
-                    lvl.price_ticks,
-                    config.tif,
-                    next_intent_id,
-                    &mut scratch.intents_buf,
-                );
-                continue;
-            }
-
-            // Level crosses the target: check whole-predicate monotonicity before bisecting 1..=close_cap.
+            // Check predicate monotonicity on the current projected snapshot before interpreting
+            // a failed endpoint evaluation.
+            let mut cur_snap = *base_snap;
+            cur_snap.cash = *proj_cash;
+            cur_snap.collateral = *proj_collateral;
+            cur_snap.equity = *proj_equity;
             let ctx = PredicateContext {
-                snapshot: base_snap,
+                snapshot: &cur_snap,
                 positions: &scratch.positions_buf,
                 target,
                 taker_fee_num: config.taker_fee_num,
@@ -743,43 +908,316 @@ where
                     level_lots: close_cap,
                 },
             };
-            let chosen_k = match model.monotone_domain(&ctx) {
+            let guarantee = model.monotone_domain(&ctx);
+            if guarantee == MonotonicityGuarantee::NotGuaranteed
+                && !config.allow_non_monotone_fallback
+            {
+                restore_stage3_on_abort(
+                    stage3_intent_start,
+                    saved_cash,
+                    saved_col,
+                    saved_eq,
+                    proj_cash,
+                    proj_collateral,
+                    proj_equity,
+                    scratch,
+                );
+                return Ok(CloseoutOutcome::UnsupportedNonMonotone);
+            }
+
+            // Mandatory per-level endpoint check (not charged against `max_search_evals`).
+            let eval_cap = eval_single_level_k_detail(
+                pos_idx,
+                close_cap,
+                lvl.price_ticks,
+                *proj_cash,
+                *proj_collateral,
+                base_snap.marks_known,
+                target,
+                additive,
+                base_other_im,
+                base_other_mm,
+                config,
+                model,
+                scratch,
+            )?;
+
+            match guarantee {
                 MonotonicityGuarantee::PredicateMonotone => {
-                    let mut left = 1_u64;
-                    let mut right = close_cap;
-                    while left < right {
-                        let mid = left + (right - left) / 2;
-                        let Some(cures) = eval_single_level_k(
-                            pos_idx,
-                            mid,
-                            lvl.price_ticks,
-                            *proj_cash,
-                            *proj_collateral,
-                            base_snap.marks_known,
-                            target,
-                            config,
-                            model,
-                            scratch,
-                            evals_used,
-                        )?
-                        else {
-                            return Ok(CloseoutOutcome::BudgetExhausted);
-                        };
-                        if cures {
-                            right = mid;
-                        } else {
-                            left = mid + 1;
+                    if !eval_cap.cures {
+                        // Monotonicity + !cures_at_cap proves no crossing inside 1..=close_cap.
+                        *proj_cash = proj_cash
+                            .checked_add(eval_cap.cash_delta)
+                            .ok_or(LiquidationError::ArithmeticOverflow)?;
+                        *proj_collateral = proj_collateral
+                            .checked_add(eval_cap.col_delta)
+                            .ok_or(LiquidationError::ArithmeticOverflow)?;
+                        *proj_equity = proj_equity
+                            .checked_add(eval_cap.col_delta)
+                            .ok_or(LiquidationError::ArithmeticOverflow)?;
+                        scratch.positions_buf[pos_idx].quantity_lots = eval_cap.new_qty;
+                        if additive {
+                            match target {
+                                CloseoutTarget::Maintenance => {
+                                    running_mm = base_other_mm
+                                        .checked_add(eval_cap.new_pos_mm)
+                                        .ok_or(LiquidationError::ArithmeticOverflow)?;
+                                }
+                                CloseoutTarget::Initial => {
+                                    running_im = base_other_im
+                                        .checked_add(eval_cap.new_pos_im)
+                                        .ok_or(LiquidationError::ArithmeticOverflow)?;
+                                    running_mm = base_other_mm
+                                        .checked_add(eval_cap.new_pos_mm)
+                                        .ok_or(LiquidationError::ArithmeticOverflow)?;
+                                }
+                                CloseoutTarget::Flat => {}
+                            }
                         }
+                        rem_lots -= close_cap;
+                        emit_close_order(
+                            account_id,
+                            orig.instrument_id,
+                            is_sell,
+                            close_cap,
+                            lvl.price_ticks,
+                            config.tif,
+                            next_intent_id,
+                            &mut scratch.intents_buf,
+                        );
+                        continue;
                     }
-                    left
+
+                    // Crossing lies in 1..=close_cap; use closed-form tight bracket for LinearTiers.
+                    let chosen_k = if close_cap == 1 {
+                        1_u64
+                    } else {
+                        let mut left = 1_u64;
+                        let mut right = close_cap;
+                        let mut exact_found: Option<u64> = None;
+
+                        if additive
+                            && let InstrumentMarginProfile::LinearTiers {
+                                im_rate_num,
+                                mm_rate_num,
+                                rate_den,
+                            } = model.profile(orig.instrument_id)
+                        {
+                            let (target_rate_num, cur_target_margin) = match target {
+                                CloseoutTarget::Initial => (im_rate_num, running_im),
+                                CloseoutTarget::Maintenance | CloseoutTarget::Flat => {
+                                    (mm_rate_num, running_mm)
+                                }
+                            };
+                            if let Some(k_est) = estimate_linear_tiers_min_k(
+                                &scratch.positions_buf[pos_idx],
+                                lvl.price_ticks,
+                                *proj_cash,
+                                *proj_collateral,
+                                cur_target_margin,
+                                target_rate_num,
+                                rate_den,
+                                config.taker_fee_num,
+                                config.taker_fee_den,
+                                close_cap,
+                            ) {
+                                match eval_single_level_k_counted(
+                                    pos_idx,
+                                    k_est,
+                                    lvl.price_ticks,
+                                    *proj_cash,
+                                    *proj_collateral,
+                                    base_snap.marks_known,
+                                    target,
+                                    additive,
+                                    base_other_im,
+                                    base_other_mm,
+                                    config,
+                                    model,
+                                    scratch,
+                                    evals_used,
+                                )? {
+                                    None => {
+                                        exact_found = Some(close_cap);
+                                    }
+                                    Some(true) => {
+                                        right = k_est;
+                                        if k_est == 1 {
+                                            exact_found = Some(1);
+                                        } else {
+                                            match eval_single_level_k_counted(
+                                                pos_idx,
+                                                k_est - 1,
+                                                lvl.price_ticks,
+                                                *proj_cash,
+                                                *proj_collateral,
+                                                base_snap.marks_known,
+                                                target,
+                                                additive,
+                                                base_other_im,
+                                                base_other_mm,
+                                                config,
+                                                model,
+                                                scratch,
+                                                evals_used,
+                                            )? {
+                                                None => {
+                                                    exact_found = Some(close_cap);
+                                                }
+                                                Some(false) => {
+                                                    exact_found = Some(k_est);
+                                                }
+                                                Some(true) => {
+                                                    right = k_est - 1;
+                                                    let lo_probe = k_est.saturating_sub(4).max(1);
+                                                    if lo_probe < right {
+                                                        match eval_single_level_k_counted(
+                                                            pos_idx,
+                                                            lo_probe,
+                                                            lvl.price_ticks,
+                                                            *proj_cash,
+                                                            *proj_collateral,
+                                                            base_snap.marks_known,
+                                                            target,
+                                                            additive,
+                                                            base_other_im,
+                                                            base_other_mm,
+                                                            config,
+                                                            model,
+                                                            scratch,
+                                                            evals_used,
+                                                        )? {
+                                                            None => {
+                                                                exact_found = Some(close_cap);
+                                                            }
+                                                            Some(true) => {
+                                                                right = lo_probe;
+                                                                if right == 1 {
+                                                                    exact_found = Some(1);
+                                                                }
+                                                            }
+                                                            Some(false) => {
+                                                                left = lo_probe + 1;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Some(false) => {
+                                        left = k_est + 1;
+                                        let hi_probe = (k_est + 4).min(close_cap);
+                                        if hi_probe > left && hi_probe < close_cap {
+                                            match eval_single_level_k_counted(
+                                                pos_idx,
+                                                hi_probe,
+                                                lvl.price_ticks,
+                                                *proj_cash,
+                                                *proj_collateral,
+                                                base_snap.marks_known,
+                                                target,
+                                                additive,
+                                                base_other_im,
+                                                base_other_mm,
+                                                config,
+                                                model,
+                                                scratch,
+                                                evals_used,
+                                            )? {
+                                                None => {
+                                                    exact_found = Some(close_cap);
+                                                }
+                                                Some(true) => {
+                                                    right = hi_probe;
+                                                }
+                                                Some(false) => {
+                                                    left = hi_probe + 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(k) = exact_found {
+                            k
+                        } else {
+                            while left < right {
+                                let mid = left + (right - left) / 2;
+                                let Some(cures) = eval_single_level_k_counted(
+                                    pos_idx,
+                                    mid,
+                                    lvl.price_ticks,
+                                    *proj_cash,
+                                    *proj_collateral,
+                                    base_snap.marks_known,
+                                    target,
+                                    additive,
+                                    base_other_im,
+                                    base_other_mm,
+                                    config,
+                                    model,
+                                    scratch,
+                                    evals_used,
+                                )?
+                                else {
+                                    // `cures_at_cap == true`, so fall back to `close_cap`.
+                                    left = close_cap;
+                                    break;
+                                };
+                                if cures {
+                                    right = mid;
+                                } else {
+                                    left = mid + 1;
+                                }
+                            }
+                            left
+                        }
+                    };
+
+                    if chosen_k == close_cap {
+                        *proj_cash = proj_cash
+                            .checked_add(eval_cap.cash_delta)
+                            .ok_or(LiquidationError::ArithmeticOverflow)?;
+                        *proj_collateral = proj_collateral
+                            .checked_add(eval_cap.col_delta)
+                            .ok_or(LiquidationError::ArithmeticOverflow)?;
+                        *proj_equity = proj_equity
+                            .checked_add(eval_cap.col_delta)
+                            .ok_or(LiquidationError::ArithmeticOverflow)?;
+                        scratch.positions_buf[pos_idx].quantity_lots = eval_cap.new_qty;
+                    } else {
+                        let cur = scratch.positions_buf[pos_idx];
+                        let (cd, cold, nq) = fill_deltas(&cur, chosen_k, lvl.price_ticks, config)?;
+                        *proj_cash = proj_cash
+                            .checked_add(cd)
+                            .ok_or(LiquidationError::ArithmeticOverflow)?;
+                        *proj_collateral = proj_collateral
+                            .checked_add(cold)
+                            .ok_or(LiquidationError::ArithmeticOverflow)?;
+                        *proj_equity = proj_equity
+                            .checked_add(cold)
+                            .ok_or(LiquidationError::ArithmeticOverflow)?;
+                        scratch.positions_buf[pos_idx].quantity_lots = nq;
+                    }
+                    emit_close_order(
+                        account_id,
+                        orig.instrument_id,
+                        is_sell,
+                        chosen_k,
+                        lvl.price_ticks,
+                        config.tif,
+                        next_intent_id,
+                        &mut scratch.intents_buf,
+                    );
+                    return Ok(CloseoutOutcome::TargetMet);
                 }
                 MonotonicityGuarantee::NotGuaranteed => {
-                    if !config.allow_non_monotone_fallback {
-                        return Ok(CloseoutOutcome::UnsupportedNonMonotone);
-                    }
-                    let mut found = None;
-                    for k in 1..=close_cap {
-                        let Some(cures) = eval_single_level_k(
+                    let mut found_interior: Option<u64> = None;
+                    for k in 1..close_cap {
+                        let Some(cures) = eval_single_level_k_counted(
                             pos_idx,
                             k,
                             lvl.price_ticks,
@@ -787,50 +1225,135 @@ where
                             *proj_collateral,
                             base_snap.marks_known,
                             target,
+                            additive,
+                            base_other_im,
+                            base_other_mm,
                             config,
                             model,
                             scratch,
                             evals_used,
                         )?
                         else {
+                            if eval_cap.cures {
+                                found_interior = Some(close_cap);
+                                break;
+                            }
+                            restore_stage3_on_abort(
+                                stage3_intent_start,
+                                saved_cash,
+                                saved_col,
+                                saved_eq,
+                                proj_cash,
+                                proj_collateral,
+                                proj_equity,
+                                scratch,
+                            );
                             return Ok(CloseoutOutcome::BudgetExhausted);
                         };
                         if cures {
-                            found = Some(k);
+                            found_interior = Some(k);
                             break;
                         }
                     }
-                    found.unwrap_or(close_cap)
-                }
-            };
 
-            let cur = scratch.positions_buf[pos_idx];
-            let (cd, cold, nq) = fill_deltas(&cur, chosen_k, lvl.price_ticks, config)?;
-            *proj_cash = proj_cash
-                .checked_add(cd)
-                .ok_or(LiquidationError::ArithmeticOverflow)?;
-            *proj_collateral = proj_collateral
-                .checked_add(cold)
-                .ok_or(LiquidationError::ArithmeticOverflow)?;
-            *proj_equity = proj_equity
-                .checked_add(cold)
-                .ok_or(LiquidationError::ArithmeticOverflow)?;
-            scratch.positions_buf[pos_idx].quantity_lots = nq;
-            emit_close_order(
-                account_id,
-                orig.instrument_id,
-                is_sell,
-                chosen_k,
-                lvl.price_ticks,
-                config.tif,
-                next_intent_id,
-                &mut scratch.intents_buf,
-            );
-            return Ok(CloseoutOutcome::TargetMet);
+                    let chosen_opt = if found_interior.is_some() {
+                        found_interior
+                    } else if eval_cap.cures {
+                        Some(close_cap)
+                    } else {
+                        None
+                    };
+
+                    if let Some(chosen_k) = chosen_opt {
+                        if chosen_k == close_cap {
+                            *proj_cash = proj_cash
+                                .checked_add(eval_cap.cash_delta)
+                                .ok_or(LiquidationError::ArithmeticOverflow)?;
+                            *proj_collateral = proj_collateral
+                                .checked_add(eval_cap.col_delta)
+                                .ok_or(LiquidationError::ArithmeticOverflow)?;
+                            *proj_equity = proj_equity
+                                .checked_add(eval_cap.col_delta)
+                                .ok_or(LiquidationError::ArithmeticOverflow)?;
+                            scratch.positions_buf[pos_idx].quantity_lots = eval_cap.new_qty;
+                        } else {
+                            let cur = scratch.positions_buf[pos_idx];
+                            let (cd, cold, nq) =
+                                fill_deltas(&cur, chosen_k, lvl.price_ticks, config)?;
+                            *proj_cash = proj_cash
+                                .checked_add(cd)
+                                .ok_or(LiquidationError::ArithmeticOverflow)?;
+                            *proj_collateral = proj_collateral
+                                .checked_add(cold)
+                                .ok_or(LiquidationError::ArithmeticOverflow)?;
+                            *proj_equity = proj_equity
+                                .checked_add(cold)
+                                .ok_or(LiquidationError::ArithmeticOverflow)?;
+                            scratch.positions_buf[pos_idx].quantity_lots = nq;
+                        }
+                        emit_close_order(
+                            account_id,
+                            orig.instrument_id,
+                            is_sell,
+                            chosen_k,
+                            lvl.price_ticks,
+                            config.tif,
+                            next_intent_id,
+                            &mut scratch.intents_buf,
+                        );
+                        return Ok(CloseoutOutcome::TargetMet);
+                    }
+
+                    // Verified across 1..=close_cap that no lot count cures on this level.
+                    *proj_cash = proj_cash
+                        .checked_add(eval_cap.cash_delta)
+                        .ok_or(LiquidationError::ArithmeticOverflow)?;
+                    *proj_collateral = proj_collateral
+                        .checked_add(eval_cap.col_delta)
+                        .ok_or(LiquidationError::ArithmeticOverflow)?;
+                    *proj_equity = proj_equity
+                        .checked_add(eval_cap.col_delta)
+                        .ok_or(LiquidationError::ArithmeticOverflow)?;
+                    scratch.positions_buf[pos_idx].quantity_lots = eval_cap.new_qty;
+                    if additive {
+                        match target {
+                            CloseoutTarget::Maintenance => {
+                                running_mm = base_other_mm
+                                    .checked_add(eval_cap.new_pos_mm)
+                                    .ok_or(LiquidationError::ArithmeticOverflow)?;
+                            }
+                            CloseoutTarget::Initial => {
+                                running_im = base_other_im
+                                    .checked_add(eval_cap.new_pos_im)
+                                    .ok_or(LiquidationError::ArithmeticOverflow)?;
+                                running_mm = base_other_mm
+                                    .checked_add(eval_cap.new_pos_mm)
+                                    .ok_or(LiquidationError::ArithmeticOverflow)?;
+                            }
+                            CloseoutTarget::Flat => {}
+                        }
+                    }
+                    rem_lots -= close_cap;
+                    emit_close_order(
+                        account_id,
+                        orig.instrument_id,
+                        is_sell,
+                        close_cap,
+                        lvl.price_ticks,
+                        config.tif,
+                        next_intent_id,
+                        &mut scratch.intents_buf,
+                    );
+                }
+            }
         }
     }
 
-    let (final_im, final_mm) = model.margin_for(&scratch.positions_buf)?;
+    let (final_im, final_mm) = if additive && target != CloseoutTarget::Flat {
+        (running_im, running_mm)
+    } else {
+        model.margin_for(&scratch.positions_buf)?
+    };
     if is_target_met(
         *proj_cash,
         *proj_collateral,
@@ -847,7 +1370,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_single_level_k<M: MarginModel + ?Sized>(
+fn eval_single_level_k_detail<M: MarginModel + ?Sized>(
     pos_idx: usize,
     k: u64,
     price_ticks: u128,
@@ -855,16 +1378,13 @@ fn eval_single_level_k<M: MarginModel + ?Sized>(
     base_collateral: i128,
     marks_known: bool,
     target: CloseoutTarget,
+    additive: bool,
+    base_other_im: i128,
+    base_other_mm: i128,
     config: &CloseoutConfig,
     model: &M,
     scratch: &mut LiquidationScratch,
-    evals_used: &mut u32,
-) -> Result<Option<bool>, LiquidationError> {
-    if *evals_used >= config.max_search_evals {
-        return Ok(None);
-    }
-    *evals_used += 1;
-
+) -> Result<SingleLevelEval, LiquidationError> {
     let saved = scratch.positions_buf[pos_idx];
     let (cd, cold, new_qty) = fill_deltas(&saved, k, price_ticks, config)?;
     let cand_cash = base_cash
@@ -875,19 +1395,113 @@ fn eval_single_level_k<M: MarginModel + ?Sized>(
         .ok_or(LiquidationError::ArithmeticOverflow)?;
 
     scratch.positions_buf[pos_idx].quantity_lots = new_qty;
-    let margin_res = model.margin_for(&scratch.positions_buf);
-    scratch.positions_buf[pos_idx] = saved;
+    let eval_res = if additive {
+        match target {
+            CloseoutTarget::Maintenance => {
+                match model.position_maintenance_margin(&scratch.positions_buf[pos_idx]) {
+                    Ok(pos_mm) => match base_other_mm.checked_add(pos_mm) {
+                        Some(tot_mm) => Ok((0_i128, pos_mm, 0_i128, tot_mm)),
+                        None => Err(LiquidationError::ArithmeticOverflow),
+                    },
+                    Err(e) => Err(e),
+                }
+            }
+            CloseoutTarget::Initial => {
+                match model.position_margin(&scratch.positions_buf[pos_idx]) {
+                    Ok((pos_im, pos_mm)) => {
+                        match (
+                            base_other_im.checked_add(pos_im),
+                            base_other_mm.checked_add(pos_mm),
+                        ) {
+                            (Some(tot_im), Some(tot_mm)) => Ok((pos_im, pos_mm, tot_im, tot_mm)),
+                            _ => Err(LiquidationError::ArithmeticOverflow),
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            CloseoutTarget::Flat => Ok((0_i128, 0_i128, 0_i128, 0_i128)),
+        }
+    } else {
+        model
+            .margin_for(&scratch.positions_buf)
+            .map(|(im, mm)| (0_i128, 0_i128, im, mm))
+    };
 
-    let (im, mm) = margin_res?;
-    Ok(Some(is_target_met(
-        cand_cash,
-        cand_col,
-        im,
-        mm,
+    match eval_res {
+        Ok((new_pos_im, new_pos_mm, tot_im, tot_mm)) => {
+            let met = is_target_met(
+                cand_cash,
+                cand_col,
+                tot_im,
+                tot_mm,
+                marks_known,
+                &scratch.positions_buf,
+                target,
+            );
+            scratch.positions_buf[pos_idx] = saved;
+            Ok(SingleLevelEval {
+                cures: met,
+                cash_delta: cd,
+                col_delta: cold,
+                new_qty,
+                new_pos_im,
+                new_pos_mm,
+            })
+        }
+        Err(err) => {
+            scratch.positions_buf[pos_idx] = saved;
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_single_level_k_counted<M: MarginModel + ?Sized>(
+    pos_idx: usize,
+    k: u64,
+    price_ticks: u128,
+    base_cash: i128,
+    base_collateral: i128,
+    marks_known: bool,
+    target: CloseoutTarget,
+    additive: bool,
+    base_other_im: i128,
+    base_other_mm: i128,
+    config: &CloseoutConfig,
+    model: &M,
+    scratch: &mut LiquidationScratch,
+    evals_used: &mut u32,
+) -> Result<Option<bool>, LiquidationError> {
+    if *evals_used >= config.max_search_evals {
+        return Ok(None);
+    }
+    *evals_used += 1;
+    eval_single_level_k_detail(
+        pos_idx,
+        k,
+        price_ticks,
+        base_cash,
+        base_collateral,
         marks_known,
-        &scratch.positions_buf,
         target,
-    )))
+        additive,
+        base_other_im,
+        base_other_mm,
+        config,
+        model,
+        scratch,
+    )
+    .map(|r| Some(r.cures))
+}
+
+#[derive(Clone, Copy)]
+struct CachedProRataLeg<'a> {
+    pos_index: usize,
+    is_sell: bool,
+    abs_qty: u64,
+    limit_ticks: u128,
+    levels: &'a [LiquidityLevel],
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -915,7 +1529,8 @@ where
         scratch.saved_qty_buf.push(pos.quantity_lots);
     }
 
-    // Build zero-alloc stack leg context slice up to MAX_STACK_LEGS.
+    // Validate all open positions and precompute slippage limits + book lookups once outside
+    // the alpha search loop; cache up to MAX_STACK_LEGS on stack for zero-allocation hot paths.
     const EMPTY_LEVELS: &[LiquidityLevel] = &[];
     let dummy = ProRataLegContext {
         instrument_id: 0,
@@ -923,19 +1538,36 @@ where
         available_levels: EMPTY_LEVELS,
         lot_size: 1,
     };
+    let dummy_cache = CachedProRataLeg {
+        pos_index: 0,
+        is_sell: true,
+        abs_qty: 0,
+        limit_ticks: 0,
+        levels: EMPTY_LEVELS,
+    };
     let mut stack_legs = [dummy; MAX_STACK_LEGS];
+    let mut leg_cache = [dummy_cache; MAX_STACK_LEGS];
     let mut leg_count = 0_usize;
-    for pos in &scratch.positions_buf {
+    for (idx, pos) in scratch.positions_buf.iter().enumerate() {
         if pos.quantity_lots == 0 {
             continue;
         }
+        let is_sell = pos.quantity_lots > 0;
+        let limit_ticks = slippage_limit_ticks(pos, config)?;
+        let levels = book.opposite_levels(pos.instrument_id, is_sell);
         if leg_count < MAX_STACK_LEGS {
-            let is_sell = pos.quantity_lots > 0;
             stack_legs[leg_count] = ProRataLegContext {
                 instrument_id: pos.instrument_id,
                 side_sign: if is_sell { -1 } else { 1 },
-                available_levels: book.opposite_levels(pos.instrument_id, is_sell),
+                available_levels: levels,
                 lot_size: pos.lot_size,
+            };
+            leg_cache[leg_count] = CachedProRataLeg {
+                pos_index: idx,
+                is_sell,
+                abs_qty: pos.quantity_lots.unsigned_abs(),
+                limit_ticks,
+                levels,
             };
         }
         leg_count += 1;
@@ -957,10 +1589,16 @@ where
         MonotonicityGuarantee::NotGuaranteed
     };
 
+    let cached_slice = if leg_count <= MAX_STACK_LEGS {
+        Some(&leg_cache[..leg_count])
+    } else {
+        None
+    };
+
     let (chosen_num, chosen_den) = match guarantee {
         MonotonicityGuarantee::PredicateMonotone => {
-            // Check alpha = 1.0 (10_000 bps) first.
-            let Some(full_cures) = eval_pro_rata_alpha(
+            // Mandatory endpoint check at alpha = 1.0 (not charged against `max_search_evals`).
+            let full_cures = eval_pro_rata_alpha(
                 PRO_RATA_SCALE_BPS,
                 PRO_RATA_SCALE_BPS,
                 *proj_cash,
@@ -970,12 +1608,9 @@ where
                 config,
                 model,
                 book,
+                cached_slice,
                 scratch,
-                evals_used,
-            )?
-            else {
-                return Ok(CloseoutOutcome::BudgetExhausted);
-            };
+            )?;
             if !full_cures {
                 (PRO_RATA_SCALE_BPS, PRO_RATA_SCALE_BPS)
             } else {
@@ -983,7 +1618,13 @@ where
                 let mut right = PRO_RATA_SCALE_BPS;
                 while left < right {
                     let mid = left + (right - left) / 2;
-                    let Some(cures) = eval_pro_rata_alpha(
+                    if *evals_used >= config.max_search_evals {
+                        // `full_cures == true`, so fall back to alpha = 1.0 instead of failing.
+                        left = PRO_RATA_SCALE_BPS;
+                        break;
+                    }
+                    *evals_used += 1;
+                    let cures = eval_pro_rata_alpha(
                         mid,
                         PRO_RATA_SCALE_BPS,
                         *proj_cash,
@@ -993,12 +1634,9 @@ where
                         config,
                         model,
                         book,
+                        cached_slice,
                         scratch,
-                        evals_used,
-                    )?
-                    else {
-                        return Ok(CloseoutOutcome::BudgetExhausted);
-                    };
+                    )?;
                     if cures {
                         right = mid;
                     } else {
@@ -1015,7 +1653,11 @@ where
             let steps = u64::from(non_monotone_grid_steps.max(1));
             let mut found_step: Option<u64> = None;
             for step in 1..=steps {
-                let Some(cures) = eval_pro_rata_alpha(
+                if *evals_used >= config.max_search_evals {
+                    return Ok(CloseoutOutcome::BudgetExhausted);
+                }
+                *evals_used += 1;
+                let cures = eval_pro_rata_alpha(
                     step,
                     steps,
                     *proj_cash,
@@ -1025,12 +1667,9 @@ where
                     config,
                     model,
                     book,
+                    cached_slice,
                     scratch,
-                    evals_used,
-                )?
-                else {
-                    return Ok(CloseoutOutcome::BudgetExhausted);
-                };
+                )?;
                 if cures {
                     found_step = Some(step);
                     break;
@@ -1049,6 +1688,7 @@ where
         config,
         model,
         book,
+        cached_slice,
         proj_cash,
         proj_collateral,
         proj_equity,
@@ -1068,64 +1708,97 @@ fn eval_pro_rata_alpha<M, B>(
     config: &CloseoutConfig,
     model: &M,
     book: &B,
+    cached_legs: Option<&[CachedProRataLeg<'_>]>,
     scratch: &mut LiquidationScratch,
-    evals_used: &mut u32,
-) -> Result<Option<bool>, LiquidationError>
+) -> Result<bool, LiquidationError>
 where
     M: MarginModel + ?Sized,
     B: BookLiquidityView + ?Sized,
 {
-    if *evals_used >= config.max_search_evals {
-        return Ok(None);
-    }
-    *evals_used += 1;
-
     let mut cand_cash = base_cash;
     let mut cand_col = base_collateral;
 
-    for pos_ref in &mut scratch.positions_buf {
-        let pos = *pos_ref;
-        if pos.quantity_lots == 0 {
-            continue;
-        }
-        let abs_qty = pos.quantity_lots.unsigned_abs();
-        let raw_target_close =
-            ((u128::from(abs_qty) * u128::from(alpha_num)) / u128::from(alpha_den)) as u64;
-        let rounded_close = (raw_target_close / pos.lot_size) * pos.lot_size;
-        if rounded_close == 0 {
-            continue;
-        }
-        let is_sell = pos.quantity_lots > 0;
-        let limit = slippage_limit_ticks(&pos, config)?;
-        let levels = book.opposite_levels(pos.instrument_id, is_sell);
-        let mut rem = rounded_close;
-        let mut closed_total = 0_u64;
-
-        for lvl in levels.iter().take(config.max_levels) {
-            if rem == 0 || !level_within_limit(is_sell, lvl.price_ticks, limit) {
-                break;
-            }
-            if lvl.qty_lots == 0 {
+    if let Some(legs) = cached_legs {
+        for leg in legs {
+            let pos = scratch.positions_buf[leg.pos_index];
+            let target_close =
+                ((u128::from(leg.abs_qty) * u128::from(alpha_num)) / u128::from(alpha_den)) as u64;
+            if target_close == 0 {
                 continue;
             }
-            let take = rem.min(lvl.qty_lots);
-            let (cd, cold, _) = fill_deltas(&pos, take, lvl.price_ticks, config)?;
-            cand_cash = cand_cash
-                .checked_add(cd)
-                .ok_or(LiquidationError::ArithmeticOverflow)?;
-            cand_col = cand_col
-                .checked_add(cold)
-                .ok_or(LiquidationError::ArithmeticOverflow)?;
-            rem -= take;
-            closed_total += take;
+            let mut rem = target_close;
+            let mut closed_total = 0_u64;
+
+            for lvl in leg.levels.iter().take(config.max_levels) {
+                if rem == 0 || !level_within_limit(leg.is_sell, lvl.price_ticks, leg.limit_ticks) {
+                    break;
+                }
+                if lvl.qty_lots == 0 {
+                    continue;
+                }
+                let take = rem.min(lvl.qty_lots);
+                let (cd, cold, _) = fill_deltas(&pos, take, lvl.price_ticks, config)?;
+                cand_cash = cand_cash
+                    .checked_add(cd)
+                    .ok_or(LiquidationError::ArithmeticOverflow)?;
+                cand_col = cand_col
+                    .checked_add(cold)
+                    .ok_or(LiquidationError::ArithmeticOverflow)?;
+                rem -= take;
+                closed_total += take;
+            }
+            let closed_i =
+                i64::try_from(closed_total).map_err(|_| LiquidationError::ArithmeticOverflow)?;
+            scratch.positions_buf[leg.pos_index].quantity_lots = if leg.is_sell {
+                pos.quantity_lots - closed_i
+            } else {
+                pos.quantity_lots + closed_i
+            };
         }
-        let closed_i =
-            i64::try_from(closed_total).map_err(|_| LiquidationError::ArithmeticOverflow)?;
-        pos_ref.quantity_lots = if is_sell {
-            pos.quantity_lots - closed_i
-        } else {
-            pos.quantity_lots + closed_i
-        };
+    } else {
+        for pos_ref in &mut scratch.positions_buf {
+            let pos = *pos_ref;
+            if pos.quantity_lots == 0 {
+                continue;
+            }
+            let abs_qty = pos.quantity_lots.unsigned_abs();
+            let target_close =
+                ((u128::from(abs_qty) * u128::from(alpha_num)) / u128::from(alpha_den)) as u64;
+            if target_close == 0 {
+                continue;
+            }
+            let is_sell = pos.quantity_lots > 0;
+            let limit = slippage_limit_ticks(&pos, config)?;
+            let levels = book.opposite_levels(pos.instrument_id, is_sell);
+            let mut rem = target_close;
+            let mut closed_total = 0_u64;
+
+            for lvl in levels.iter().take(config.max_levels) {
+                if rem == 0 || !level_within_limit(is_sell, lvl.price_ticks, limit) {
+                    break;
+                }
+                if lvl.qty_lots == 0 {
+                    continue;
+                }
+                let take = rem.min(lvl.qty_lots);
+                let (cd, cold, _) = fill_deltas(&pos, take, lvl.price_ticks, config)?;
+                cand_cash = cand_cash
+                    .checked_add(cd)
+                    .ok_or(LiquidationError::ArithmeticOverflow)?;
+                cand_col = cand_col
+                    .checked_add(cold)
+                    .ok_or(LiquidationError::ArithmeticOverflow)?;
+                rem -= take;
+                closed_total += take;
+            }
+            let closed_i =
+                i64::try_from(closed_total).map_err(|_| LiquidationError::ArithmeticOverflow)?;
+            pos_ref.quantity_lots = if is_sell {
+                pos.quantity_lots - closed_i
+            } else {
+                pos.quantity_lots + closed_i
+            };
+        }
     }
 
     let margin_res = model.margin_for(&scratch.positions_buf);
@@ -1150,7 +1823,7 @@ where
         pos_ref.quantity_lots = saved_q;
     }
 
-    target_ok.map(Some)
+    target_ok
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1163,6 +1836,7 @@ fn apply_pro_rata_alpha<M, B>(
     config: &CloseoutConfig,
     model: &M,
     book: &B,
+    cached_legs: Option<&[CachedProRataLeg<'_>]>,
     proj_cash: &mut i128,
     proj_collateral: &mut i128,
     proj_equity: &mut i128,
@@ -1175,31 +1849,48 @@ where
 {
     // Sort open positions deterministically by instrument_id ascending for emitted intents.
     scratch.ranked_buf.clear();
-    for (idx, pos) in scratch.positions_buf.iter().enumerate() {
-        if pos.quantity_lots != 0 {
+    if let Some(legs) = cached_legs {
+        for (leg_idx, leg) in legs.iter().enumerate() {
+            let pos = scratch.positions_buf[leg.pos_index];
             scratch.ranked_buf.push(RankedCloseCandidate {
-                pos_index: idx,
+                pos_index: leg.pos_index,
                 instrument_id: pos.instrument_id,
-                sort_key: 0,
+                sort_key: leg_idx as i128,
             });
+        }
+    } else {
+        for (idx, pos) in scratch.positions_buf.iter().enumerate() {
+            if pos.quantity_lots != 0 {
+                scratch.ranked_buf.push(RankedCloseCandidate {
+                    pos_index: idx,
+                    instrument_id: pos.instrument_id,
+                    sort_key: 0,
+                });
+            }
         }
     }
     scratch.ranked_buf.sort_unstable_by_key(|c| c.instrument_id);
 
     for cand_idx in 0..scratch.ranked_buf.len() {
-        let pos_idx = scratch.ranked_buf[cand_idx].pos_index;
+        let cand = scratch.ranked_buf[cand_idx];
+        let pos_idx = cand.pos_index;
         let pos = scratch.positions_buf[pos_idx];
         let abs_qty = pos.quantity_lots.unsigned_abs();
-        let raw_target_close =
+        let target_close =
             ((u128::from(abs_qty) * u128::from(alpha_num)) / u128::from(alpha_den)) as u64;
-        let rounded_close = (raw_target_close / pos.lot_size) * pos.lot_size;
-        if rounded_close == 0 {
+        if target_close == 0 {
             continue;
         }
-        let is_sell = pos.quantity_lots > 0;
-        let limit = slippage_limit_ticks(&pos, config)?;
-        let levels = book.opposite_levels(pos.instrument_id, is_sell);
-        let mut rem = rounded_close;
+        let (is_sell, limit, levels) = if let Some(legs) = cached_legs {
+            let leg = legs[cand.sort_key as usize];
+            (leg.is_sell, leg.limit_ticks, leg.levels)
+        } else {
+            let is_sell = pos.quantity_lots > 0;
+            let limit = slippage_limit_ticks(&pos, config)?;
+            let levels = book.opposite_levels(pos.instrument_id, is_sell);
+            (is_sell, limit, levels)
+        };
+        let mut rem = target_close;
 
         for lvl in levels.iter().take(config.max_levels) {
             if rem == 0 || !level_within_limit(is_sell, lvl.price_ticks, limit) {
