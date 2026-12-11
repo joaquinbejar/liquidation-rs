@@ -451,6 +451,9 @@ impl<'de> serde::Deserialize<'de> for InsuranceFund {
             {
                 return Err(E::custom("total_earmarked does not match sum of earmarks"));
             }
+            if total_earmarked > balance {
+                return Err(E::custom("earmarks exceed balance"));
+            }
             Ok(InsuranceFund {
                 balance,
                 config,

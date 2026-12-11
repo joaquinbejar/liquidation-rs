@@ -416,7 +416,7 @@ mod serde_tests {
         SerializeTuple, SerializeTupleStruct, SerializeTupleVariant, Serializer,
     };
 
-    use liquidation_rs::{InsuranceDraw, InsuranceFund, InsuranceFundConfig, LiquidationIntent};
+    use liquidation_rs::{InsuranceFund, InsuranceFundConfig, LiquidationIntent};
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Val {
@@ -984,9 +984,8 @@ mod serde_tests {
                 .is_err()
         );
 
-        // Deserializing balance < total_earmarked (e.g. balance=0, earmark={7: 100}) followed by
-        // apply_draw(7, shortfall=50) exercises the exhausted-balance ReleaseInsuranceEarmark (#31)
-        // branch cleanly.
+        // Overcommitted payload (balance < total_earmarked, e.g. balance=0, earmark={7: 100})
+        // is rejected on deserialization (#52).
         let exhausted_payload = Val::Struct {
             name: "InsuranceFund",
             fields: vec![
@@ -998,24 +997,22 @@ mod serde_tests {
                 ),
             ],
         };
-        let mut exhausted_fund =
+        assert!(
             <InsuranceFund as serde::Deserialize>::deserialize(ValDeserializer(exhausted_payload))
-                .unwrap();
-        let (draw, intent) = exhausted_fund.apply_draw(7, 50, 900);
-        assert_eq!(
-            draw,
-            InsuranceDraw {
-                drawn: 0,
-                remaining_shortfall: 50,
-            }
+                .is_err()
         );
+
+        // On a valid fund (balance=100, earmark={7: 100}), release_earmark emits
+        // ReleaseInsuranceEarmark (#31) cleanly.
+        let mut valid_fund = InsuranceFund::new(100, InsuranceFundConfig::default()).unwrap();
+        valid_fund.set_earmark(7, 100, 1).unwrap();
         assert_eq!(
-            intent,
+            valid_fund.release_earmark(7, 900),
             Some(LiquidationIntent::ReleaseInsuranceEarmark {
                 intent_id: 900,
                 account: 7,
             })
         );
-        assert_eq!(exhausted_fund.earmark_of(7), 0);
+        assert_eq!(valid_fund.earmark_of(7), 0);
     }
 }
