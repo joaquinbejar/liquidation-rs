@@ -201,9 +201,132 @@ struct DepthCursor {
     remaining_qty: f64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct TriggerEntry {
+    threshold: f64,
+    idx: usize,
+}
+
+enum TriggerClass {
+    /// Breaches only when `mark <= threshold` (standard long with `mm_rate < 1`).
+    Downward(f64),
+    /// Breaches only when `mark >= threshold` (short, or long with `mm_rate > 1`).
+    Upward(f64),
+    /// Degenerate or non-finite threshold (`mm_rate ~ 1` or huge values); check each round.
+    AlwaysWatch,
+}
+
+#[inline]
+fn classify_trigger(acct: &SimulatedAccount) -> TriggerClass {
+    const EPS_SCALE: f64 = 1.0e-13;
+    const MM_ONE_TOL: f64 = 1.0e-9;
+    let u = 0.5 * f64::EPSILON;
+
+    let q = acct.position_qty;
+    let mm_rate = acct.maintenance_margin_rate;
+
+    if q > 0.0 {
+        if mm_rate < 1.0 - MM_ONE_TOL {
+            let q_entry = q * acct.entry_price;
+            let scale = q_entry + acct.initial_cash.abs();
+            let num = (q_entry - acct.initial_cash) + 8.0 * u * scale;
+            let denom = q * ((1.0 - mm_rate) - 16.0 * u);
+            let raw = num / denom;
+            let p_upper = if raw > 0.0 {
+                raw * (1.0 + EPS_SCALE) + 1.0e-300
+            } else {
+                raw
+            };
+            if p_upper.is_finite() {
+                TriggerClass::Downward(p_upper)
+            } else {
+                TriggerClass::AlwaysWatch
+            }
+        } else if mm_rate > 1.0 + MM_ONE_TOL {
+            let q_entry = q * acct.entry_price;
+            let scale = q_entry + acct.initial_cash.abs();
+            let num = (acct.initial_cash - q_entry) - 8.0 * u * scale;
+            let denom = q * ((mm_rate - 1.0) + 16.0 * u * (1.0 + mm_rate));
+            let raw = num / denom;
+            let p_lower = if raw > 0.0 {
+                raw * (1.0 - EPS_SCALE) - 1.0e-300
+            } else {
+                raw
+            };
+            if p_lower.is_finite() {
+                TriggerClass::Upward(p_lower)
+            } else {
+                TriggerClass::AlwaysWatch
+            }
+        } else {
+            TriggerClass::AlwaysWatch
+        }
+    } else {
+        let abs_q = -q;
+        let q_entry = abs_q * acct.entry_price;
+        let scale = q_entry + acct.initial_cash.abs();
+        let num = (acct.initial_cash + q_entry) - 8.0 * u * scale;
+        let denom = abs_q * (1.0 + mm_rate) * (1.0 + EPS_SCALE);
+        let raw = num / denom;
+        let p_lower = if raw > 0.0 {
+            raw * (1.0 - EPS_SCALE) - 1.0e-300
+        } else {
+            raw
+        };
+        if p_lower.is_finite() {
+            TriggerClass::Upward(p_lower)
+        } else {
+            TriggerClass::AlwaysWatch
+        }
+    }
+}
+
+#[inline]
+fn is_account_breached(acct: &SimulatedAccount, current_mark: f64) -> Result<bool, AnalyticsError> {
+    let abs_qty = if acct.position_qty >= 0.0 {
+        acct.position_qty
+    } else {
+        -acct.position_qty
+    };
+    let notional = abs_qty * current_mark;
+    let equity = acct.initial_cash + acct.position_qty * (current_mark - acct.entry_price);
+    let im = notional * acct.initial_margin_rate;
+    let mm = notional * acct.maintenance_margin_rate;
+
+    let eq_i = to_scaled_i128(equity)?;
+    let snap = AccountSnapshot::new(eq_i, eq_i, eq_i, to_scaled_i128(im)?, to_scaled_i128(mm)?);
+    Ok(assess_health(&snap, None) != AccountHealth::Healthy)
+}
+
+#[inline]
+fn check_watch_list(
+    watch: &mut Vec<usize>,
+    accounts: &[SimulatedAccount],
+    liquidated: &[bool],
+    current_mark: f64,
+    round_breached: &mut Vec<usize>,
+) -> Result<(), AnalyticsError> {
+    let mut i = 0;
+    while i < watch.len() {
+        let idx = watch[i];
+        if liquidated[idx] {
+            watch.swap_remove(i);
+            continue;
+        }
+        if is_account_breached(&accounts[idx], current_mark)? {
+            round_breached.push(idx);
+            watch.swap_remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
 fn consume_depth(
     levels: &mut [DepthCursor],
     cursor: &mut usize,
+    dirty_end: &mut usize,
     qty_to_fill: f64,
     mark_price: f64,
     max_unfilled_slippage_pct: f64,
@@ -213,6 +336,10 @@ fn consume_depth(
     let mut notional = 0.0_f64;
 
     while *cursor < levels.len() && rem > 0.0 {
+        let next_dirty = *cursor + 1;
+        if next_dirty > *dirty_end {
+            *dirty_end = next_dirty;
+        }
         let level = &mut levels[*cursor];
         // Consume book depth sequentially in caller-provided best-to-worst order,
         // skipping previously depleted levels via the per-side cursor.
@@ -255,11 +382,11 @@ fn consume_depth(
     (notional, vwap)
 }
 
-fn replenish_levels(levels: &mut [DepthCursor], rho: f64, cursor: &mut usize) {
-    if rho == 0.0 {
+fn replenish_levels(levels: &mut [DepthCursor], rho: f64, cursor: &mut usize, dirty_end: usize) {
+    if rho == 0.0 || dirty_end == 0 {
         return;
     }
-    for level in levels {
+    for level in &mut levels[..dirty_end] {
         let consumed = level.initial_qty - level.remaining_qty;
         if consumed > 0.0 {
             level.remaining_qty += rho * consumed;
@@ -287,6 +414,11 @@ pub fn simulate_cascade(
     config.validate()?;
     book.validate()?;
 
+    let mut max_abs_qty = 0.0_f64;
+    let mut max_margin_rate = 0.0_f64;
+    let mut max_entry_price = 0.0_f64;
+    let mut max_abs_cash = 0.0_f64;
+
     for acct in accounts {
         if !acct.initial_cash.is_finite()
             || !acct.position_qty.is_finite()
@@ -301,7 +433,62 @@ pub fn simulate_cascade(
                 "account contains non-finite or invalid position/margin parameters",
             ));
         }
+        if acct.position_qty != 0.0 {
+            let abs_qty = if acct.position_qty >= 0.0 {
+                acct.position_qty
+            } else {
+                -acct.position_qty
+            };
+            if abs_qty > max_abs_qty {
+                max_abs_qty = abs_qty;
+            }
+            if acct.initial_margin_rate > max_margin_rate {
+                max_margin_rate = acct.initial_margin_rate;
+            }
+            if acct.maintenance_margin_rate > max_margin_rate {
+                max_margin_rate = acct.maintenance_margin_rate;
+            }
+            if acct.entry_price > max_entry_price {
+                max_entry_price = acct.entry_price;
+            }
+            let abs_cash = acct.initial_cash.abs();
+            if abs_cash > max_abs_cash {
+                max_abs_cash = abs_cash;
+            }
+        }
     }
+
+    let mut sorted_longs = Vec::new();
+    let mut sorted_shorts = Vec::new();
+    let mut always_watch = Vec::new();
+
+    for (idx, acct) in accounts.iter().enumerate() {
+        if acct.position_qty == 0.0 {
+            continue;
+        }
+        match classify_trigger(acct) {
+            TriggerClass::Downward(threshold) => {
+                sorted_longs.push(TriggerEntry { threshold, idx });
+            }
+            TriggerClass::Upward(threshold) => {
+                sorted_shorts.push(TriggerEntry { threshold, idx });
+            }
+            TriggerClass::AlwaysWatch => {
+                always_watch.push(idx);
+            }
+        }
+    }
+
+    sorted_longs.sort_unstable_by(|a, b| {
+        b.threshold
+            .total_cmp(&a.threshold)
+            .then_with(|| a.idx.cmp(&b.idx))
+    });
+    sorted_shorts.sort_unstable_by(|a, b| {
+        a.threshold
+            .total_cmp(&b.threshold)
+            .then_with(|| a.idx.cmp(&b.idx))
+    });
 
     let mut bid_book: Vec<DepthCursor> = book
         .bid_levels
@@ -330,7 +517,15 @@ pub fn simulate_cascade(
 
     let mut bid_cursor = 0_usize;
     let mut ask_cursor = 0_usize;
+    let mut bid_dirty_end = 0_usize;
+    let mut ask_dirty_end = 0_usize;
+    let mut long_cursor = 0_usize;
+    let mut short_cursor = 0_usize;
+    let mut watch_longs: Vec<usize> = Vec::new();
+    let mut watch_shorts: Vec<usize> = Vec::new();
+    let mut round_breached: Vec<usize> = Vec::new();
     let mut liquidated = vec![false; accounts.len()];
+
     let shocked_mark = config.initial_mark_price * (1.0 + config.initial_shock_pct);
     let min_mark_floor = config.initial_mark_price * 1.0e-6;
     let mut current_mark = if shocked_mark > min_mark_floor {
@@ -348,42 +543,114 @@ pub fn simulate_cascade(
     let mut per_round_trace = Vec::new();
 
     for round in 0..config.max_rounds {
-        let mut newly_liquidated = 0_usize;
+        round_breached.clear();
+
+        let overflow_possible = !((current_mark * max_abs_qty).is_finite()
+            && ((current_mark * max_abs_qty) * max_margin_rate).is_finite()
+            && (max_abs_cash + max_abs_qty * (current_mark + max_entry_price)).is_finite());
+
+        if overflow_possible {
+            for (idx, acct) in accounts.iter().enumerate() {
+                if liquidated[idx] || acct.position_qty == 0.0 {
+                    continue;
+                }
+                if is_account_breached(acct, current_mark)? {
+                    round_breached.push(idx);
+                }
+            }
+        } else {
+            check_watch_list(
+                &mut watch_longs,
+                accounts,
+                &liquidated,
+                current_mark,
+                &mut round_breached,
+            )?;
+            while long_cursor < sorted_longs.len()
+                && current_mark <= sorted_longs[long_cursor].threshold
+            {
+                let idx = sorted_longs[long_cursor].idx;
+                long_cursor += 1;
+                if liquidated[idx] {
+                    continue;
+                }
+                if is_account_breached(&accounts[idx], current_mark)? {
+                    round_breached.push(idx);
+                } else {
+                    watch_longs.push(idx);
+                }
+            }
+
+            check_watch_list(
+                &mut watch_shorts,
+                accounts,
+                &liquidated,
+                current_mark,
+                &mut round_breached,
+            )?;
+            while short_cursor < sorted_shorts.len()
+                && current_mark >= sorted_shorts[short_cursor].threshold
+            {
+                let idx = sorted_shorts[short_cursor].idx;
+                short_cursor += 1;
+                if liquidated[idx] {
+                    continue;
+                }
+                if is_account_breached(&accounts[idx], current_mark)? {
+                    round_breached.push(idx);
+                } else {
+                    watch_shorts.push(idx);
+                }
+            }
+
+            check_watch_list(
+                &mut always_watch,
+                accounts,
+                &liquidated,
+                current_mark,
+                &mut round_breached,
+            )?;
+
+            if round_breached.len() > 1 {
+                round_breached.sort_unstable();
+            }
+        }
+
+        if round_breached.is_empty() {
+            per_round_trace.push(CascadeRoundSummary {
+                round,
+                mark_price: current_mark,
+                newly_liquidated: 0,
+                closeout_notional: 0.0,
+                signed_net_flow: 0.0,
+                insurance_draw: 0.0,
+                adl_shortfall: 0.0,
+                endogenous_price_delta: 0.0,
+            });
+            break;
+        }
+
+        let newly_liquidated = round_breached.len();
         let mut round_notional = 0.0_f64;
         let mut round_signed_flow = 0.0_f64;
         let mut round_ins_draw = 0.0_f64;
         let mut round_adl = 0.0_f64;
 
-        for (idx, acct) in accounts.iter().enumerate() {
-            if liquidated[idx] || acct.position_qty == 0.0 {
-                continue;
-            }
+        for &idx in &round_breached {
+            let acct = &accounts[idx];
+            liquidated[idx] = true;
+
             let abs_qty = if acct.position_qty >= 0.0 {
                 acct.position_qty
             } else {
                 -acct.position_qty
             };
-            let notional = abs_qty * current_mark;
-            let equity = acct.initial_cash + acct.position_qty * (current_mark - acct.entry_price);
-            let im = notional * acct.initial_margin_rate;
-            let mm = notional * acct.maintenance_margin_rate;
-
-            let eq_i = to_scaled_i128(equity)?;
-            let snap =
-                AccountSnapshot::new(eq_i, eq_i, eq_i, to_scaled_i128(im)?, to_scaled_i128(mm)?);
-            let health = assess_health(&snap, None);
-            if health == AccountHealth::Healthy {
-                continue;
-            }
-
-            liquidated[idx] = true;
-            newly_liquidated += 1;
-
             let is_sell = acct.position_qty > 0.0;
             let (fill_notional, fill_vwap) = if is_sell {
                 consume_depth(
                     &mut bid_book,
                     &mut bid_cursor,
+                    &mut bid_dirty_end,
                     abs_qty,
                     current_mark,
                     config.max_unfilled_slippage_pct,
@@ -393,6 +660,7 @@ pub fn simulate_cascade(
                 consume_depth(
                     &mut ask_book,
                     &mut ask_cursor,
+                    &mut ask_dirty_end,
                     abs_qty,
                     current_mark,
                     config.max_unfilled_slippage_pct,
@@ -432,20 +700,6 @@ pub fn simulate_cascade(
             round_signed_flow -= acct.position_qty;
         }
 
-        if newly_liquidated == 0 {
-            per_round_trace.push(CascadeRoundSummary {
-                round,
-                mark_price: current_mark,
-                newly_liquidated: 0,
-                closeout_notional: 0.0,
-                signed_net_flow: 0.0,
-                insurance_draw: 0.0,
-                adl_shortfall: 0.0,
-                endogenous_price_delta: 0.0,
-            });
-            break;
-        }
-
         let raw_next_mark = current_mark + config.permanent_impact_gamma * round_signed_flow;
         let next_mark = if raw_next_mark > min_mark_floor {
             raw_next_mark
@@ -471,8 +725,18 @@ pub fn simulate_cascade(
         });
 
         current_mark = next_mark;
-        replenish_levels(&mut bid_book, book.replenishment_rate, &mut bid_cursor);
-        replenish_levels(&mut ask_book, book.replenishment_rate, &mut ask_cursor);
+        replenish_levels(
+            &mut bid_book,
+            book.replenishment_rate,
+            &mut bid_cursor,
+            bid_dirty_end,
+        );
+        replenish_levels(
+            &mut ask_book,
+            book.replenishment_rate,
+            &mut ask_cursor,
+            ask_dirty_end,
+        );
 
         if !current_mark.is_finite() {
             return Err(AnalyticsError::NonFiniteResult(
