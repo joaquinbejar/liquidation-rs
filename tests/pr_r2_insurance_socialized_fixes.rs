@@ -836,7 +836,7 @@ mod serde_tests {
         fund.set_earmark(20, 200, 3).unwrap();
 
         let serialized = fund.serialize(ValSerializer).unwrap();
-        // Verify clean deterministic 3-field serialization (sorted earmarks, no total_earmarked).
+        // Verify clean deterministic 4-field serialization (sorted earmarks, hash_seed, no total_earmarked).
         assert_eq!(
             serialized,
             Val::Struct {
@@ -852,6 +852,7 @@ mod serde_tests {
                             Val::Seq(vec![Val::U64(30), Val::I128(300)]),
                         ])
                     ),
+                    ("hash_seed", Val::U64(0)),
                 ],
             }
         );
