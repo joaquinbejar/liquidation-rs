@@ -368,10 +368,10 @@ fn issue_76_c7_never_curing_levels_take_zero_evals_across_all_budgets() {
             assert_eq!(closed, 5_265_200);
             assert!(plan.evals_used <= 256, "evals={}", plan.evals_used);
         } else {
-            // Probe-first (k0 / k_cert) guarantees a near-minimal verified cure within <= 1.35x
-            // of the exact 5_265_200 reference even at small budgets (never whole-level 10_000_000).
+            // Budget-monotone reserved shrink bisection guarantees a near-minimal verified cure
+            // within <= 1.15x of the exact 5_265_200 reference even at small budgets.
             assert!(
-                (5_265_200..=((5_265_200 * 135) / 100)).contains(&closed) && closed < l_10m,
+                (5_265_200..=((5_265_200 * 115) / 100)).contains(&closed) && closed < l_10m,
                 "budget={budget} closed={closed}"
             );
         }
@@ -783,37 +783,39 @@ fn issue_76_c4_small_slope_large_window_jumps_and_cures_within_budget() {
         );
     }
 
-    let plan_b64 = plan_closeout_with_scratch(
-        2,
-        7,
-        1,
-        0,
-        &snap_1m,
-        None,
-        &[pos_1m],
-        &[],
-        &cfg_with(
-            CloseoutPolicy::SteppedBookSweep {
-                ordering: CloseoutOrdering::LargestMaintenance,
-                target: CloseoutTarget::Maintenance,
-            },
-            5,
-            100,
-            27,
-            10_000,
-            64,
-        ),
-        &model,
-        &book_1m,
-        &mut scratch,
-    )
-    .unwrap();
-    assert_eq!(plan_b64.outcome, CloseoutOutcome::TargetMet);
-    let closed_b64 = total_closed_lots(&scratch);
-    assert!(
-        (2_632_600..=((2_632_600 * 135) / 100)).contains(&closed_b64),
-        "c4 b64 closed={closed_b64}"
-    );
+    for budget in [32_u32, 64] {
+        let plan_b = plan_closeout_with_scratch(
+            2,
+            7,
+            1,
+            0,
+            &snap_1m,
+            None,
+            &[pos_1m],
+            &[],
+            &cfg_with(
+                CloseoutPolicy::SteppedBookSweep {
+                    ordering: CloseoutOrdering::LargestMaintenance,
+                    target: CloseoutTarget::Maintenance,
+                },
+                5,
+                100,
+                27,
+                10_000,
+                budget,
+            ),
+            &model,
+            &book_1m,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(plan_b.outcome, CloseoutOutcome::TargetMet);
+        let closed_b = total_closed_lots(&scratch);
+        assert!(
+            (2_632_600..=((2_632_600 * 115) / 100)).contains(&closed_b),
+            "c4 b{budget} closed={closed_b}"
+        );
+    }
 
     // c4 variant: 1/100_000, gap = 6 -> exact 789_780
     let pos_100k = make_pos(10, 1_500_000, 1_000_000, 1, 100_000, 1, 0, &model);
