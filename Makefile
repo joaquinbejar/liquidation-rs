@@ -5,9 +5,11 @@ fmt:
 
 clippy:
 	cargo clippy --all-targets -- -D warnings
+	cargo clippy --all-targets --all-features -- -D warnings
 
 test:
 	cargo test
+	cargo test --all-features
 
 alloc-test:
 	cargo test --manifest-path alloc-tests/Cargo.toml --release
@@ -23,3 +25,4 @@ throughput:
 
 pre-push: fmt clippy test alloc-test doc
 	cargo bench --no-run
+	cargo bench --all-features --no-run

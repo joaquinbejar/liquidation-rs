@@ -16,14 +16,14 @@ use liquidation_rs::analytics::{
 
 use liquidation_rs::{
     AccountHealth, AccountSnapshot, AdlInstrumentInput, AdlPolicy, Adr0014Ranking,
-    BookLiquidityView, CloseTimeInForce, CloseoutConfig, CloseoutOrdering, CloseoutPolicy,
-    CloseoutTarget, CounterpartyCandidate, InstrumentMarginProfile, InversePositionParams,
-    LinearInstrumentRates, LinearPositionParams, LiquidationError, LiquidationScratch,
-    LiquidityLevel, MarginModel, MonotonicityGuarantee, MonotonicityQuery, OptionLiqParams,
-    PerPositionLinearModel, PositionSnapshot, PredicateContext, ReferencePriceMode, assess_health,
-    compute_insurance_draw, inverse_liquidation_price, linear_liquidation_price,
-    option_liquidation_price, plan_adl_with_scratch, plan_batch_with_scratch,
-    plan_closeout_with_scratch,
+    BookLiquidityView, CloseTimeInForce, CloseoutConfig, CloseoutOrdering, CloseoutOutcome,
+    CloseoutPolicy, CloseoutTarget, CounterpartyCandidate, InstrumentMarginProfile,
+    InversePositionParams, LinearInstrumentRates, LinearPositionParams, LiquidationError,
+    LiquidationPriceResult, LiquidationScratch, LiquidityLevel, MarginModel, MonotonicityGuarantee,
+    MonotonicityQuery, OptionLiqParams, PerPositionLinearModel, PositionSnapshot, PredicateContext,
+    ReferencePriceMode, assess_health, compute_insurance_draw, inverse_liquidation_price,
+    linear_liquidation_price, option_liquidation_price, plan_adl_with_scratch,
+    plan_batch_with_scratch, plan_closeout_with_scratch,
 };
 
 const WARMUP_DURATION: Duration = Duration::from_millis(50);
@@ -308,6 +308,11 @@ fn main() {
         taker_fee_den: 1_000,
         max_search_evals: 32,
     };
+    let opt_res = option_liquidation_price(&opt_model, &opt_snap, &opt_pos, &opt_params, |idx| {
+        Ok(idx >= 543_210_987)
+    })
+    .unwrap();
+    assert_eq!(opt_res, LiquidationPriceResult::Found(543_210_987));
     let s_opt = measure("option_liquidation_price", 1, 256, 2_000, || {
         let _ = black_box(
             option_liquidation_price(
@@ -373,12 +378,34 @@ fn main() {
     let due_64 = shuffled_u64s(64);
     let due_4096 = shuffled_u64s(4_096);
 
+    assert_eq!(plan_batch_with_scratch(&due_64, 1, &mut scratch).len(), 64);
     let s8 = measure("plan_batch_64_accounts", 1, 256, 2_000, || {
         let _ = black_box(plan_batch_with_scratch(black_box(&due_64), 1, &mut scratch).len());
     });
+    assert_eq!(
+        plan_batch_with_scratch(&due_4096, 1, &mut scratch).len(),
+        4_096
+    );
     let s_batch_4096 = measure("plan_batch_4096_accounts", 1, 8, 1_000, || {
         let _ = black_box(plan_batch_with_scratch(black_box(&due_4096), 1, &mut scratch).len());
     });
+    let sweep_plan = plan_closeout_with_scratch(
+        1,
+        1,
+        1,
+        0,
+        &snap,
+        None,
+        &positions,
+        &[],
+        &cfg,
+        &model,
+        &book,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(sweep_plan.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(sweep_plan.intents_count, 7);
     let s9 = measure("stepped_book_sweep_5pos_10lvl", 1, 64, 2_000, || {
         let _ = black_box(
             plan_closeout_with_scratch(
@@ -406,11 +433,28 @@ fn main() {
         }),
     };
     let never_curing_snap =
-        AccountSnapshot::new(-1_000_000_000, -1_000_000_000, -1_000_000_000, 0, 0);
+        AccountSnapshot::new(1_000_000_000, -1_000_000_000, -1_000_000_000, 1_000, 500);
     let full_cfg = CloseoutConfig {
         max_search_evals: 1_024,
         ..cfg
     };
+    let full_plan = plan_closeout_with_scratch(
+        1,
+        1,
+        1,
+        0,
+        &never_curing_snap,
+        None,
+        &positions,
+        &[],
+        &full_cfg,
+        &model,
+        &full_book,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(full_plan.outcome, CloseoutOutcome::PartialCloseout);
+    assert_eq!(full_plan.intents_count, 50);
     let s9_full = measure("stepped_book_sweep_5pos_10lvl_full", 1, 16, 2_000, || {
         let _ = black_box(
             plan_closeout_with_scratch(
@@ -460,6 +504,22 @@ fn main() {
         max_shift_den: 2,
     };
     let mut adl_scratch = LiquidationScratch::with_capacity(16, 1_024, 1_024);
+    let adl_plan = plan_adl_with_scratch(
+        1,
+        1,
+        1,
+        0,
+        &[],
+        5_000,
+        &adl_inputs,
+        adl_policy,
+        &Adr0014Ranking,
+        &mut adl_scratch,
+    )
+    .unwrap();
+    assert_eq!(adl_plan.record.y_requested, 5_000);
+    assert_eq!(adl_plan.record.actual_assigned, 5_000);
+    assert_eq!(adl_plan.intents_count, 200);
     let s10 = measure(
         "adl_rank_and_allocate_1000_counterparties",
         1,
@@ -519,6 +579,22 @@ fn main() {
         is_option: false,
         candidates: &adl_all_needed_candidates,
     }];
+    let adl_all_plan = plan_adl_with_scratch(
+        1,
+        1,
+        1,
+        0,
+        &[],
+        5_000,
+        &adl_all_needed_inputs,
+        adl_policy,
+        &Adr0014Ranking,
+        &mut adl_scratch,
+    )
+    .unwrap();
+    assert_eq!(adl_all_plan.record.y_requested, 5_000);
+    assert_eq!(adl_all_plan.record.actual_assigned, 5_000);
+    assert_eq!(adl_all_plan.intents_count, 1_000);
     let s_adl_all = measure("plan_adl_1000_all_needed", 1, 4, 1_000, || {
         let _ = black_box(
             plan_adl_with_scratch(
@@ -555,11 +631,35 @@ fn main() {
         s_adl_all,
     ];
 
-    for (label, n_pos, partial) in [
-        ("flat_sweep_16pos_10lvl", 16_u64, false),
-        ("flat_sweep_64pos_10lvl", 64_u64, false),
-        ("flat_sweep_128pos_10lvl", 128_u64, false),
-        ("flat_sweep_64pos_partial", 64_u64, true),
+    for (label, n_pos, partial, expected_outcome, expected_intents) in [
+        (
+            "flat_sweep_16pos_10lvl",
+            16_u64,
+            false,
+            CloseoutOutcome::TargetMet,
+            64_usize,
+        ),
+        (
+            "flat_sweep_64pos_10lvl",
+            64_u64,
+            false,
+            CloseoutOutcome::TargetMet,
+            256_usize,
+        ),
+        (
+            "flat_sweep_128pos_10lvl",
+            128_u64,
+            false,
+            CloseoutOutcome::TargetMet,
+            512_usize,
+        ),
+        (
+            "flat_sweep_64pos_partial",
+            64_u64,
+            true,
+            CloseoutOutcome::PartialCloseout,
+            262_usize,
+        ),
     ] {
         let flat_positions: Vec<PositionSnapshot> = (1..=n_pos)
             .map(|id| PositionSnapshot {
@@ -587,7 +687,26 @@ fn main() {
         };
         let mut flat_scratch =
             LiquidationScratch::with_capacity(n_pos as usize, (n_pos * 10) as usize, 64);
-        let flat_snap = AccountSnapshot::new(100_000, 10_000, 10_000, 20_000, 10_000);
+        let flat_mm = i128::from(n_pos) * 100;
+        let flat_snap =
+            AccountSnapshot::new(100_000, flat_mm / 2, flat_mm / 2, flat_mm * 2, flat_mm);
+        let flat_plan = plan_closeout_with_scratch(
+            1,
+            1,
+            1,
+            0,
+            &flat_snap,
+            None,
+            &flat_positions,
+            &[],
+            &flat_cfg,
+            &model,
+            &book,
+            &mut flat_scratch,
+        )
+        .unwrap();
+        assert_eq!(flat_plan.outcome, expected_outcome, "{label}");
+        assert_eq!(flat_plan.intents_count, expected_intents, "{label}");
         rows.push(measure(label, 1, 4, 1_000, || {
             let _ = black_box(
                 plan_closeout_with_scratch(
