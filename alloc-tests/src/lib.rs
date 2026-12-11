@@ -883,6 +883,50 @@ mod tests {
                 }
             },
         );
+
+        // Consecutive-home 40k run fill + head set_earmark / release_earmark churn at seed=0
+        // (issue #44 / R6-P1, load ~0.61 -> 0.75 in 65,536-slot 2-choice 8-slot bucket table).
+        const CONSEC_CAP: usize = 49_152;
+        const CONSEC_RUN: usize = 40_000;
+        let consec_run_ids: Vec<u64> = (0..CONSEC_CAP)
+            .map(|i| invert_hash_zero_seed(i as u64))
+            .collect();
+        let consec_head_ids: Vec<u64> = (1..=1_024_u64)
+            .map(|k| invert_hash_zero_seed(k << 16))
+            .collect();
+        let mut consec_fund = InsuranceFund::with_capacity(1_000_000_000, CONSEC_CAP).unwrap();
+        assert_eq!(consec_fund.hash_seed(), 0);
+
+        assert_zero_allocs(
+            "InsuranceFund consecutive-home 40k fill + head set/release (seed=0, load 0.61-0.75)",
+            || {
+                for (i, &id) in consec_run_ids[..CONSEC_RUN].iter().enumerate() {
+                    let _ = consec_fund.set_earmark(id, 100, i as u64).unwrap();
+                }
+                for (step, &head_id) in consec_head_ids.iter().enumerate() {
+                    let _ = consec_fund
+                        .set_earmark(head_id, 250, 100_000 + step as u64)
+                        .unwrap();
+                    let rel = consec_fund.release_earmark(head_id, 200_000 + step as u64);
+                    assert!(rel.is_some());
+                }
+                for (i, &id) in consec_run_ids[CONSEC_RUN..CONSEC_CAP].iter().enumerate() {
+                    let _ = consec_fund
+                        .set_earmark(id, 100, 300_000 + i as u64)
+                        .unwrap();
+                }
+                let head0 = consec_run_ids[0];
+                for step in 0..1_024_u64 {
+                    let rel = consec_fund.release_earmark(head0, 400_000 + step);
+                    assert!(rel.is_some());
+                    let _ = consec_fund
+                        .set_earmark(head0, 100, 500_000 + step)
+                        .unwrap();
+                }
+            },
+        );
+        assert_eq!(consec_fund.earmark_of(consec_run_ids[0]), 100);
+        assert_eq!(consec_fund.hash_seed(), 0);
     }
 
     fn check_pure_helpers_and_option_bisection() {
