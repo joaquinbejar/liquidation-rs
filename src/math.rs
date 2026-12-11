@@ -155,6 +155,16 @@ impl U256 {
         }
     }
 
+    /// Number of leading zero bits in the 256-bit representation.
+    #[inline]
+    const fn leading_zeros(self) -> u32 {
+        if self.hi != 0 {
+            self.hi.leading_zeros()
+        } else {
+            128 + self.lo.leading_zeros()
+        }
+    }
+
     /// Exact 256-by-256 unsigned division with remainder (`n = q * d + r`, `0 <= r < d`).
     ///
     /// # Errors
@@ -163,27 +173,17 @@ impl U256 {
         if d.is_zero() {
             return Err(LiquidationError::DivisionByZero);
         }
-        if self.hi == 0 && d.hi == 0 {
-            if self.lo <= u64::MAX as u128 && d.lo <= u64::MAX as u128 {
-                let n64 = self.lo as u64;
-                let d64 = d.lo as u64;
-                return Ok((
-                    Self::from_u128(u128::from(n64 / d64)),
-                    Self::from_u128(u128::from(n64 % d64)),
-                ));
-            }
-            return Ok((
-                Self::from_u128(self.lo / d.lo),
-                Self::from_u128(self.lo % d.lo),
-            ));
-        }
         if self < d {
             return Ok((Self::ZERO, self));
+        }
+        if d.hi == 0 {
+            let (q, r) = self.div_rem_u128(d.lo)?;
+            return Ok((q, Self::from_u128(r)));
         }
 
         let mut q = Self::ZERO;
         let mut r = Self::ZERO;
-        let mut bit_idx = 256_u32;
+        let mut bit_idx = 256_u32 - self.leading_zeros();
         while bit_idx > 0 {
             bit_idx -= 1;
             let (shifted_r, carry) = r.shl1_with_carry();
@@ -210,7 +210,9 @@ impl U256 {
 
     /// Exact `U256 / u128` quotient and remainder (`n = q * d + r`, `0 <= r < d`).
     ///
-    /// Uses native `u128` fast path when `self.hi == 0`.
+    /// Uses native `u64`/`u128` fast paths when `self.hi == 0`, 4-by-1 limb division
+    /// when `d <= u64::MAX`, and normalized Knuth Algorithm D over 64-bit limbs
+    /// when `d > u64::MAX`.
     ///
     /// # Errors
     /// Returns [`LiquidationError::DivisionByZero`] if `d == 0`.
@@ -220,10 +222,128 @@ impl U256 {
             return Err(LiquidationError::DivisionByZero);
         }
         if self.hi == 0 {
-            return Ok((Self::from_u128(self.lo / d), self.lo % d));
+            if self.lo < d {
+                return Ok((Self::ZERO, self.lo));
+            }
+            if self.lo <= u64::MAX as u128 && d <= u64::MAX as u128 {
+                let n64 = self.lo as u64;
+                let d64 = d as u64;
+                let q64 = n64 / d64;
+                let r64 = n64 - q64 * d64;
+                return Ok((Self::from_u128(u128::from(q64)), u128::from(r64)));
+            }
+            let q = self.lo / d;
+            let r = self.lo - q * d;
+            return Ok((Self::from_u128(q), r));
         }
-        let (q, r) = self.div_rem_u256(Self::from_u128(d))?;
-        Ok((q, r.lo))
+
+        if d <= u64::MAX as u128 {
+            let n3 = u128::from((self.hi >> 64) as u64);
+            let n2 = u128::from(self.hi as u64);
+            let n1 = u128::from((self.lo >> 64) as u64);
+            let n0 = u128::from(self.lo as u64);
+
+            let q3 = n3 / d;
+            let mut rem = n3 - q3 * d;
+
+            let cur2 = (rem << 64) | n2;
+            let q2 = cur2 / d;
+            rem = cur2 - q2 * d;
+
+            let cur1 = (rem << 64) | n1;
+            let q1 = cur1 / d;
+            rem = cur1 - q1 * d;
+
+            let cur0 = (rem << 64) | n0;
+            let q0 = cur0 / d;
+            rem = cur0 - q0 * d;
+
+            return Ok((
+                Self {
+                    hi: (q3 << 64) | q2,
+                    lo: (q1 << 64) | q0,
+                },
+                rem,
+            ));
+        }
+
+        // Normalized Knuth Algorithm D: 4-limb dividend by 2-limb divisor in base 2^64.
+        const BASE64: u128 = 1_u128 << 64;
+        const MASK64: u128 = u64::MAX as u128;
+
+        let s = ((d >> 64) as u64).leading_zeros();
+        let vn = d << s;
+        let vn1 = (vn >> 64) as u64;
+        let vn0 = vn as u64;
+        let vn1_128 = u128::from(vn1);
+        let vn0_128 = u128::from(vn0);
+
+        let lo_shifted = self.lo << s;
+        let mut u = [0_u64; 5];
+        u[0] = lo_shifted as u64;
+        u[1] = (lo_shifted >> 64) as u64;
+        if s == 0 {
+            u[2] = self.hi as u64;
+            u[3] = (self.hi >> 64) as u64;
+        } else {
+            let hi_shifted = (self.hi << s) | (self.lo >> (128 - s));
+            u[2] = hi_shifted as u64;
+            u[3] = (hi_shifted >> 64) as u64;
+            u[4] = (self.hi >> (128 - s)) as u64;
+        }
+
+        let mut q = [0_u64; 3];
+        for j in (0..=2_usize).rev() {
+            let dividend_hi = (u128::from(u[j + 2]) << 64) | u128::from(u[j + 1]);
+            let mut qhat = dividend_hi / vn1_128;
+            let mut rhat = dividend_hi - qhat * vn1_128;
+            if qhat >= BASE64 {
+                qhat = BASE64 - 1;
+                rhat = dividend_hi - qhat * vn1_128;
+            }
+            while rhat < BASE64 && qhat * vn0_128 > ((rhat << 64) | u128::from(u[j])) {
+                qhat -= 1;
+                rhat += vn1_128;
+            }
+
+            let p0 = qhat * vn0_128;
+            let p1 = qhat * vn1_128;
+            let sub0 = p0 & MASK64;
+            let mid = (p0 >> 64) + (p1 & MASK64);
+            let sub1 = mid & MASK64;
+            let sub2 = ((p1 >> 64) + (mid >> 64)) as u64;
+
+            let sub_lo = (sub1 << 64) | sub0;
+            let cur_lo = (u128::from(u[j + 1]) << 64) | u128::from(u[j]);
+            let cur_hi = u[j + 2];
+
+            let (new_lo, borrow_lo) = cur_lo.overflowing_sub(sub_lo);
+            let (h1, b1) = cur_hi.overflowing_sub(sub2);
+            let (new_hi, b2) = h1.overflowing_sub(u64::from(borrow_lo));
+
+            if b1 || b2 {
+                qhat -= 1;
+                let (added_lo, c_lo) = new_lo.overflowing_add(vn);
+                let added_hi = new_hi.wrapping_add(u64::from(c_lo));
+                u[j] = added_lo as u64;
+                u[j + 1] = (added_lo >> 64) as u64;
+                u[j + 2] = added_hi;
+            } else {
+                u[j] = new_lo as u64;
+                u[j + 1] = (new_lo >> 64) as u64;
+                u[j + 2] = new_hi;
+            }
+            q[j] = qhat as u64;
+        }
+
+        let rem = ((u128::from(u[1]) << 64) | u128::from(u[0])) >> s;
+        Ok((
+            Self {
+                hi: u128::from(q[2]),
+                lo: (u128::from(q[1]) << 64) | u128::from(q[0]),
+            },
+            rem,
+        ))
     }
 
     /// Divides `self` by positive `d` using `mode`, returning a `u128` quotient.
@@ -525,13 +645,25 @@ pub fn mul_div_i128(
     if d == 0 {
         return Err(LiquidationError::DivisionByZero);
     }
+    if d == 1 {
+        return a.checked_mul(b).ok_or(LiquidationError::ArithmeticOverflow);
+    }
     if let Some(prod) = a.checked_mul(b)
         && prod != i128::MIN
     {
         let abs_d = d.unsigned_abs();
         let abs_prod = prod.unsigned_abs();
-        let q = abs_prod / abs_d;
-        let r = abs_prod % abs_d;
+        let (q, r) = if abs_d == 1 {
+            (abs_prod, 0)
+        } else if abs_prod <= u64::MAX as u128 && abs_d <= u64::MAX as u128 {
+            let p64 = abs_prod as u64;
+            let d64 = abs_d as u64;
+            let q64 = p64 / d64;
+            (u128::from(q64), u128::from(p64 - q64 * d64))
+        } else {
+            let q = abs_prod / abs_d;
+            (q, abs_prod - q * abs_d)
+        };
         let result_neg = (prod < 0) ^ (d < 0);
         let bump = if r == 0 {
             false

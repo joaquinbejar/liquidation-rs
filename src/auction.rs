@@ -37,8 +37,8 @@ impl DutchAuctionConfig {
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] when `duration_ns == 0`,
-    /// `tick_size == 0`, `start_discount_bps > max_discount_bps`, or
-    /// `max_discount_bps > 10_000`.
+    /// `tick_size == 0`, `start_discount_bps > max_discount_bps`,
+    /// `max_discount_bps > 10_000`, or `is_sell && max_discount_bps >= 10_000`.
     pub const fn validate(&self) -> Result<(), LiquidationError> {
         if self.duration_ns == 0 {
             return Err(LiquidationError::InvalidParameters(
@@ -53,6 +53,11 @@ impl DutchAuctionConfig {
         if self.start_discount_bps > self.max_discount_bps {
             return Err(LiquidationError::InvalidParameters(
                 "start_discount_bps must not exceed max_discount_bps",
+            ));
+        }
+        if self.is_sell && self.max_discount_bps >= BPS_SCALE {
+            return Err(LiquidationError::InvalidParameters(
+                "sell auction max_discount_bps must be strictly less than 10_000 bps",
             ));
         }
         if self.max_discount_bps > BPS_SCALE {
@@ -101,7 +106,9 @@ pub fn dutch_auction_discount_bps(
 ///   `ceil_to_tick(mark_price_ticks * (10_000 + discount_bps) / 10_000, tick_size)`.
 ///
 /// # Errors
-/// Propagates configuration, timestamp, or tick-rounding arithmetic errors.
+/// Propagates configuration, timestamp, or tick-rounding arithmetic errors,
+/// and returns [`LiquidationError::InvalidParameters`] if `mark_price_ticks == 0`
+/// or a sell auction clearing price floors to zero.
 pub fn dutch_auction_clearing_price(
     config: &DutchAuctionConfig,
     mark_price_ticks: u128,
@@ -117,7 +124,13 @@ pub fn dutch_auction_clearing_price(
     let den = U256::from_u128(BPS_SCALE_U128);
     if config.is_sell {
         let num = U256::mul_u128(mark_price_ticks, BPS_SCALE_U128 - discount_u128);
-        floor_to_tick(num, den, config.tick_size)
+        let price = floor_to_tick(num, den, config.tick_size)?;
+        if price == 0 {
+            return Err(LiquidationError::InvalidParameters(
+                "sell auction clearing price rounded to zero",
+            ));
+        }
+        Ok(price)
     } else {
         let num = U256::mul_u128(mark_price_ticks, BPS_SCALE_U128 + discount_u128);
         ceil_to_tick(num, den, config.tick_size)
@@ -128,7 +141,9 @@ pub fn dutch_auction_clearing_price(
 /// clearing price for `now_ts`.
 ///
 /// # Errors
-/// Propagates errors from [`dutch_auction_clearing_price`].
+/// Propagates errors from [`dutch_auction_clearing_price`], and returns
+/// [`LiquidationError::InvalidParameters`] if `now_ts` is strictly past
+/// `config.start_ts + config.duration_ns`.
 pub fn settle_auction_bid(
     config: &DutchAuctionConfig,
     intent_id: u64,
@@ -137,6 +152,12 @@ pub fn settle_auction_bid(
     now_ts: TimestampNs,
 ) -> Result<LiquidationIntent, LiquidationError> {
     let clearing_price_ticks = dutch_auction_clearing_price(config, mark_price_ticks, now_ts)?;
+    let end_ts = u128::from(config.start_ts.0) + u128::from(config.duration_ns);
+    if u128::from(now_ts.0) > end_ts {
+        return Err(LiquidationError::InvalidParameters(
+            "dutch auction has expired",
+        ));
+    }
     Ok(LiquidationIntent::SettleAuction {
         intent_id,
         account: config.account,
