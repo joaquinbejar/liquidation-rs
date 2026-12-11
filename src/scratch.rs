@@ -14,6 +14,25 @@ pub struct RankedCloseCandidate {
     pub sort_key: i128,
 }
 
+/// Precomputed compact ADR 0014 ranking key stored in [`LiquidationScratch::adl_keys_buf`].
+///
+/// Packs the 4-factor numerator/denominator cross-multiplication terms upfront so selection and
+/// sorting operate on contiguous 48-byte keys without recomputing products or indexing 160-byte
+/// [`ValidatedAdlCandidate`] structs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdlRankingKey {
+    /// Partition tier: `(in_liquidation << 1) | u8::from(u <= 0)` (`0` = healthy positive uPnL).
+    pub tier: u8,
+    /// Precomputed numerator (`u * n` for `u > 0`, `u * k` for `u <= 0`).
+    pub num: i128,
+    /// Precomputed positive denominator (`b * k` for `u > 0`, `b * n` for `u <= 0`).
+    pub den: i128,
+    /// Counterparty account identifier for deterministic ascending tie-breaking.
+    pub account_id: u64,
+    /// Original index into the instrument's candidate slice.
+    pub cand_idx: u32,
+}
+
 /// Reusable scratch buffers passed into batch, per-account, and ADL planners (`design/architecture.md` §4).
 ///
 /// Internal vectors are `.clear()`ed between accounts while retaining heap capacity, delivering
@@ -34,6 +53,8 @@ pub struct LiquidationScratch {
     pub adl_candidates: Vec<ValidatedAdlCandidate>,
     /// Compact 8-byte permutation indices referencing [`LiquidationScratch::adl_candidates`].
     pub adl_order_buf: Vec<usize>,
+    /// Precomputed compact ranking keys used by [`crate::adl::plan_adl_with_scratch`].
+    pub adl_keys_buf: Vec<AdlRankingKey>,
     /// Matched closeout pairs awaiting `N`/`N_all` shifted flow settlement in [`crate::adl::plan_adl_with_scratch`].
     pub adl_matches_buf: Vec<PlannedAdlMatch>,
 }
@@ -50,6 +71,7 @@ impl LiquidationScratch {
             saved_qty_buf: Vec::with_capacity(positions_cap),
             adl_candidates: Vec::with_capacity(accounts_cap),
             adl_order_buf: Vec::with_capacity(accounts_cap),
+            adl_keys_buf: Vec::with_capacity(accounts_cap),
             adl_matches_buf: Vec::with_capacity(accounts_cap),
         }
     }
@@ -64,6 +86,7 @@ impl LiquidationScratch {
         self.saved_qty_buf.clear();
         self.adl_candidates.clear();
         self.adl_order_buf.clear();
+        self.adl_keys_buf.clear();
         self.adl_matches_buf.clear();
     }
 }

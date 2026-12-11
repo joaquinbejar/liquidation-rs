@@ -266,7 +266,9 @@ proptest! {
         let sl = plan_socialized_loss(
             y_req, &winners, SocializedResidualPolicy::RemainUncovered, &mut next_id, &mut sort_buf, &mut scratch.intents_buf,
         ).unwrap();
+        let total_profit = (i128::from(q1) + i128::from(q2)) * 100;
         prop_assert!(sl.actual_collected <= y_req);
-        prop_assert_eq!(sl.actual_collected + sl.rounding_residual, y_req);
+        prop_assert_eq!(sl.actual_collected + sl.rounding_residual, y_req.min(total_profit));
+        prop_assert_eq!(sl.actual_collected + sl.remaining_uncovered, y_req);
     }
 }

@@ -1,6 +1,8 @@
 //! Insurance fund state, concurrent per-account earmarks, optional inflows, and
 //! pure post-closeout residual decision logic (`ADR 0005` §1–§2).
 
+use std::collections::{BTreeMap, btree_map::Entry};
+
 use crate::health::compute_insurance_draw;
 use crate::types::{
     AccountHealth, InsuranceDraw, InsuranceInflowSource, LiquidationError, LiquidationIntent,
@@ -121,13 +123,15 @@ pub struct InsuranceFundConfig {
 
 /// Deterministic insurance fund ledger supporting concurrent per-account earmarks (ADR 0005 §2).
 ///
-/// Stores earmarks in a sorted `Vec<(u64, i128)>` by `account_id` (zero `HashMap`).
+/// Stores earmarks in a deterministic `BTreeMap<u64, i128>` with a running `total_earmarked`
+/// balance (zero `HashMap`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InsuranceFund {
     balance: i128,
     config: InsuranceFundConfig,
-    earmarks: Vec<(u64, i128)>,
+    earmarks: BTreeMap<u64, i128>,
+    total_earmarked: i128,
 }
 
 impl InsuranceFund {
@@ -147,8 +151,21 @@ impl InsuranceFund {
         Ok(Self {
             balance: initial_balance,
             config,
-            earmarks: Vec::new(),
+            earmarks: BTreeMap::new(),
+            total_earmarked: 0,
         })
+    }
+
+    /// Initializes an insurance fund with `initial_balance >= 0` and default configuration,
+    /// accepting a capacity hint for earmark storage.
+    ///
+    /// # Errors
+    /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0`.
+    pub fn with_capacity(
+        initial_balance: i128,
+        _capacity: usize,
+    ) -> Result<Self, LiquidationError> {
+        Self::new(initial_balance, InsuranceFundConfig::default())
     }
 
     /// Total settled insurance fund balance in quote quanta.
@@ -162,25 +179,22 @@ impl InsuranceFund {
     #[inline]
     #[must_use]
     pub fn earmark_of(&self, account: u64) -> i128 {
-        match self.earmarks.binary_search_by_key(&account, |&(id, _)| id) {
-            Ok(idx) => self.earmarks[idx].1,
-            Err(_) => 0,
-        }
+        self.earmarks.get(&account).copied().unwrap_or(0)
     }
 
     /// Free balance available to `account`: `max(0, balance - sum_{a != account} earmark(a))`.
+    #[inline]
     #[must_use]
     pub fn free_balance_for(&self, account: u64) -> i128 {
-        let other_earmarks: i128 = self
-            .earmarks
-            .iter()
-            .filter(|&&(id, _)| id != account)
-            .fold(0_i128, |acc, &(_, amt)| acc.saturating_add(amt));
-        (self.balance - other_earmarks).max(0)
+        let own = self.earmark_of(account);
+        let other_earmarks = self.total_earmarked.saturating_sub(own);
+        self.balance.saturating_sub(other_earmarks).max(0)
     }
 
     /// Sets or updates `account`'s earmark (capped by `free_balance_for(account)`), returning
     /// [`LiquidationIntent::SetInsuranceEarmark`].
+    ///
+    /// Updates for already-present accounts mutate in place with zero heap allocations.
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `amount < 0`.
@@ -195,20 +209,31 @@ impl InsuranceFund {
                 "earmark amount must be non-negative",
             ));
         }
-        let capped = amount.min(self.free_balance_for(account));
-        match self.earmarks.binary_search_by_key(&account, |&(id, _)| id) {
-            Ok(idx) => {
+        let capped = match self.earmarks.entry(account) {
+            Entry::Occupied(mut occ) => {
+                let prev = *occ.get();
+                let other_earmarks = self.total_earmarked.saturating_sub(prev);
+                let free = self.balance.saturating_sub(other_earmarks).max(0);
+                let capped = amount.min(free);
                 if capped == 0 {
-                    self.earmarks.remove(idx);
+                    occ.remove();
+                    self.total_earmarked -= prev;
                 } else {
-                    self.earmarks[idx].1 = capped;
+                    *occ.get_mut() = capped;
+                    self.total_earmarked = other_earmarks + capped;
                 }
+                capped
             }
-            Err(idx) if capped > 0 => {
-                self.earmarks.insert(idx, (account, capped));
+            Entry::Vacant(vac) => {
+                let free = self.balance.saturating_sub(self.total_earmarked).max(0);
+                let capped = amount.min(free);
+                if capped > 0 {
+                    vac.insert(capped);
+                    self.total_earmarked += capped;
+                }
+                capped
             }
-            Err(_) => {}
-        }
+        };
         Ok(LiquidationIntent::SetInsuranceEarmark {
             intent_id,
             account,
@@ -218,13 +243,10 @@ impl InsuranceFund {
 
     /// Releases any active earmark belonging to `account`.
     pub fn release_earmark(&mut self, account: u64, intent_id: u64) -> Option<LiquidationIntent> {
-        match self.earmarks.binary_search_by_key(&account, |&(id, _)| id) {
-            Ok(idx) => {
-                self.earmarks.remove(idx);
-                Some(LiquidationIntent::ReleaseInsuranceEarmark { intent_id, account })
-            }
-            Err(_) => None,
-        }
+        self.earmarks.remove(&account).map(|prev| {
+            self.total_earmarked -= prev;
+            LiquidationIntent::ReleaseInsuranceEarmark { intent_id, account }
+        })
     }
 
     /// Executes a draw for `account` against `free_balance_for(account)`, releasing any prior
@@ -235,10 +257,10 @@ impl InsuranceFund {
         shortfall: i128,
         intent_id: u64,
     ) -> (InsuranceDraw, Option<LiquidationIntent>) {
-        if let Ok(idx) = self.earmarks.binary_search_by_key(&account, |&(id, _)| id) {
-            self.earmarks.remove(idx);
+        if let Some(prev) = self.earmarks.remove(&account) {
+            self.total_earmarked -= prev;
         }
-        let free = self.free_balance_for(account);
+        let free = self.balance.saturating_sub(self.total_earmarked).max(0);
         let draw = compute_insurance_draw(shortfall, free);
         self.balance -= draw.drawn;
         let intent = if draw.drawn > 0 {
