@@ -13,13 +13,15 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use liquidation_rs::{
     AccountHealth, AccountSnapshot, AdlInstrumentInput, AdlPolicy, Adr0014Ranking,
     BookLiquidityView, CloseTimeInForce, CloseoutConfig, CloseoutOrdering, CloseoutOutcome,
-    CloseoutPolicy, CloseoutTarget, CounterpartyCandidate, InstrumentMarginProfile,
-    InversePositionParams, LinearInstrumentRates, LinearPositionParams, LiquidationError,
-    LiquidationPriceResult, LiquidationScratch, LiquidityLevel, MarginModel, MonotonicityGuarantee,
-    MonotonicityQuery, OptionLiqParams, PerPositionLinearModel, PositionSnapshot, PredicateContext,
+    CloseoutPolicy, CloseoutTarget, CollateralPriority, CounterpartyCandidate,
+    InstrumentMarginProfile, InsuranceFund, InversePositionParams, LinearInstrumentRates,
+    LinearPositionParams, LiquidationError, LiquidationIntent, LiquidationPriceResult,
+    LiquidationScratch, LiquidityLevel, MarginModel, MonotonicityGuarantee, MonotonicityQuery,
+    OptionLiqParams, PerPositionLinearModel, PositionSnapshot, PredicateContext,
     ReferencePriceMode, assess_health, compute_insurance_draw, inverse_liquidation_price,
     linear_liquidation_price, option_liquidation_price, plan_adl_with_scratch,
-    plan_batch_with_scratch, plan_closeout_with_scratch,
+    plan_batch_with_scratch, plan_closeout_with_scratch, plan_collateral_waterfall,
+    waterfall::level_proceeds,
 };
 
 struct BenchBook {
@@ -638,12 +640,310 @@ fn bench_stepped_closeout_and_batch(c: &mut Criterion) {
     });
 
     #[cfg(feature = "analytics")]
-    bench_cascade_simulator_500_accounts(c);
+    bench_cascade_benches(c);
+}
+
+fn bench_gapped_closeout_insurance_and_waterfall(c: &mut Criterion) {
+    // 1. NotGuaranteed gapped-book SteppedBookSweep (issue #43 / N-1).
+    let gapped_model = PerPositionLinearModel::new(
+        [],
+        LinearInstrumentRates {
+            im_rate_num: 2,
+            mm_rate_num: 1,
+            rate_den: 100,
+        },
+    )
+    .unwrap();
+    let gapped_positions: Vec<PositionSnapshot> = (1..=5)
+        .map(|id| PositionSnapshot {
+            instrument_id: id,
+            quantity_lots: 20_000,
+            mark_price_ticks: 10_000,
+            index_price_ticks: 10_000,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            lot_size: 1,
+            initial_margin: 4_000_000,
+            maintenance_margin: 2_000_000,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: 200_000_000,
+            estimated_slippage_bps: 0,
+        })
+        .collect();
+    let (im0, mm0) = gapped_model.margin_for(&gapped_positions).unwrap();
+    let gapped_snap = AccountSnapshot::new(0, mm0 - 5_000_000, mm0 - 5_000_000, im0, mm0);
+    let gapped_book = BenchBook {
+        levels: core::array::from_fn(|i| LiquidityLevel {
+            price_ticks: 9_900 - (i as u128) * 10,
+            qty_lots: 2_000,
+        }),
+    };
+    let gapped_cfg = CloseoutConfig {
+        policy: CloseoutPolicy::SteppedBookSweep {
+            ordering: CloseoutOrdering::LargestMaintenance,
+            target: CloseoutTarget::Maintenance,
+        },
+        reference_mode: ReferencePriceMode::Index,
+        max_slippage_num: 5,
+        max_slippage_den: 100,
+        max_levels: 10,
+        taker_fee_num: 5,
+        taker_fee_den: 10_000,
+        max_search_evals: 32,
+        allow_non_monotone_fallback: true,
+        tif: CloseTimeInForce::Ioc,
+    };
+    let mut gapped_scratch = LiquidationScratch::with_capacity(16, 128, 16);
+    let gapped_plan = plan_closeout_with_scratch(
+        1,
+        42,
+        1,
+        0,
+        &gapped_snap,
+        None,
+        &gapped_positions,
+        &[],
+        &gapped_cfg,
+        &gapped_model,
+        &gapped_book,
+        &mut gapped_scratch,
+    )
+    .unwrap();
+    assert_eq!(gapped_plan.outcome, CloseoutOutcome::PartialCloseout);
+    assert_eq!(gapped_plan.intents_count, 50);
+    assert_eq!(gapped_plan.evals_used, 0);
+    c.bench_function("stepped_book_sweep_5pos_10lvl_gapped_not_guaranteed", |b| {
+        b.iter(|| {
+            black_box(
+                plan_closeout_with_scratch(
+                    1,
+                    42,
+                    1,
+                    0,
+                    black_box(&gapped_snap),
+                    None,
+                    black_box(&gapped_positions),
+                    &[],
+                    black_box(&gapped_cfg),
+                    &gapped_model,
+                    &gapped_book,
+                    &mut gapped_scratch,
+                )
+                .unwrap(),
+            )
+        });
+    });
+
+    // 2. InsuranceFund earmark update & rolling draw+insert at realistic E = 4,096.
+    const EARMARK_COUNT: usize = 4_096;
+    const LARGE_BALANCE: i128 = 1_000_000_000_000_000_000_000;
+    let mut earmark_fund = InsuranceFund::with_capacity(LARGE_BALANCE, EARMARK_COUNT).unwrap();
+    for acct in 1..=(EARMARK_COUNT as u64) {
+        earmark_fund.set_earmark(acct, 100, acct).unwrap();
+    }
+    assert_eq!(earmark_fund.earmark_of(1), 100);
+    assert_eq!(
+        earmark_fund.free_balance_for(1),
+        LARGE_BALANCE - ((EARMARK_COUNT as i128) - 1) * 100
+    );
+    let mut earmark_step = 0_u64;
+    c.bench_function("insurance_fund_set_earmark_4096", |b| {
+        b.iter(|| {
+            earmark_step = earmark_step.wrapping_add(1);
+            let acct = (earmark_step & 4_095) + 1;
+            let amt = 100 + ((earmark_step >> 12) & 1) as i128;
+            black_box(
+                earmark_fund
+                    .set_earmark(black_box(acct), black_box(amt), earmark_step)
+                    .unwrap(),
+            )
+        });
+    });
+
+    let mut draw_fund = InsuranceFund::with_capacity(LARGE_BALANCE, EARMARK_COUNT).unwrap();
+    let mut live_ids: Vec<u64> = (1..=(EARMARK_COUNT as u64)).collect();
+    for &id in &live_ids {
+        draw_fund.set_earmark(id, 100, id).unwrap();
+    }
+    let mut next_acct_id = (EARMARK_COUNT as u64) + 1;
+    let (pre_draw, pre_intent) = draw_fund.apply_draw(live_ids[0], 1, 1);
+    assert_eq!(pre_draw.drawn, 1);
+    assert_eq!(pre_draw.remaining_shortfall, 0);
+    assert!(pre_intent.is_some());
+    draw_fund.set_earmark(next_acct_id, 100, 1).unwrap();
+    live_ids[0] = next_acct_id;
+    let mut draw_step = 0_usize;
+    c.bench_function("insurance_fund_apply_draw_rolling_4096", |b| {
+        b.iter(|| {
+            draw_step = draw_step.wrapping_add(1);
+            let slot = draw_step & 4_095;
+            let old_id = live_ids[slot];
+            let (draw, draw_intent) = draw_fund.apply_draw(black_box(old_id), 1, draw_step as u64);
+            next_acct_id = next_acct_id.wrapping_add(1);
+            live_ids[slot] = next_acct_id;
+            let set_intent = draw_fund
+                .set_earmark(next_acct_id, 100, draw_step as u64)
+                .unwrap();
+            black_box((draw, draw_intent, set_intent))
+        });
+    });
+
+    // 3. Stage-2 collateral waterfall benches (positive credited collateral).
+    struct SingleBook {
+        levels: [LiquidityLevel; 1],
+    }
+    impl BookLiquidityView for SingleBook {
+        fn opposite_levels(&self, _instrument_id: u64, is_sell_close: bool) -> &[LiquidityLevel] {
+            if is_sell_close { &self.levels } else { &[] }
+        }
+    }
+
+    let wf_prio = [CollateralPriority {
+        asset_id: 1,
+        available_lots: 10_461_574,
+        min_lot: 1,
+        lot_size: 1,
+        contract_num: 75_173,
+        contract_den: 15_712,
+        index_price_ticks: 1,
+        mark_price_ticks: 1,
+        tick_size: 1,
+        credited_collateral_per_lot: 2,
+        max_slippage_num: 1,
+        max_slippage_den: 10,
+        reference_mode: ReferencePriceMode::Index,
+    }];
+    let wf_book = SingleBook {
+        levels: [LiquidityLevel {
+            price_ticks: 1,
+            qty_lots: 10_461_574,
+        }],
+    };
+    let mut wf_intents = Vec::with_capacity(16);
+    let mut wf_next_id = 1_u64;
+    let wf_check = plan_collateral_waterfall(
+        41,
+        &wf_prio,
+        &wf_book,
+        3,
+        0,
+        1,
+        3_720,
+        6_392,
+        &mut wf_next_id,
+        &mut wf_intents,
+    )
+    .unwrap();
+    assert_eq!(wf_check.intents_emitted, 1);
+    assert_eq!(wf_check.net_collateral_gain, 3);
+    assert_eq!(
+        wf_intents[0],
+        LiquidationIntent::SubmitSpotCollateralSale {
+            intent_id: 1,
+            account: 41,
+            asset: 1,
+            qty_lots: 6_279_674,
+            limit_ticks: 1,
+        }
+    );
+    c.bench_function("waterfall_long_interval_nonmonotone", |b| {
+        b.iter(|| {
+            wf_intents.clear();
+            let mut id = 1_u64;
+            black_box(
+                plan_collateral_waterfall(
+                    41,
+                    black_box(&wf_prio),
+                    &wf_book,
+                    3,
+                    0,
+                    1,
+                    3_720,
+                    6_392,
+                    &mut id,
+                    &mut wf_intents,
+                )
+                .unwrap(),
+            )
+        });
+    });
+
+    // Stage-2 credited collateral near break-even across 10 same-price thin levels (issue #45 / N-3).
+    const CDEN: i128 = 1_000_000_000_000;
+    const CREDITED: i128 = 1_000;
+    const WF_PRICE: u128 = 1_000_500_250_125_063 + 250_000_000;
+    const THIN_QTY: u64 = 4_998;
+    let (_, gain_at_thin) =
+        level_proceeds(THIN_QTY, WF_PRICE as i128, 1, CDEN, 5, 10_000, CREDITED).unwrap();
+    let (_, gain_at_next) =
+        level_proceeds(THIN_QTY + 1, WF_PRICE as i128, 1, CDEN, 5, 10_000, CREDITED).unwrap();
+    assert_eq!(gain_at_thin, 0);
+    assert_eq!(gain_at_next, 1);
+    let credited_prio = [CollateralPriority {
+        asset_id: 1,
+        available_lots: THIN_QTY * 10,
+        min_lot: 1,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: CDEN,
+        index_price_ticks: WF_PRICE,
+        mark_price_ticks: WF_PRICE,
+        tick_size: 1,
+        credited_collateral_per_lot: CREDITED,
+        max_slippage_num: 1,
+        max_slippage_den: 10,
+        reference_mode: ReferencePriceMode::Index,
+    }];
+    let credited_book = BenchBook {
+        levels: [LiquidityLevel {
+            price_ticks: WF_PRICE,
+            qty_lots: THIN_QTY,
+        }; 10],
+    };
+    wf_intents.clear();
+    let mut credited_next_id = 1_u64;
+    let credited_check = plan_collateral_waterfall(
+        42,
+        &credited_prio,
+        &credited_book,
+        CDEN,
+        0,
+        10,
+        5,
+        10_000,
+        &mut credited_next_id,
+        &mut wf_intents,
+    )
+    .unwrap();
+    assert_eq!(credited_check.intents_emitted, 0);
+    assert_eq!(credited_check.net_collateral_gain, 0);
+    c.bench_function("waterfall_credited_collateral_10lvl", |b| {
+        b.iter(|| {
+            wf_intents.clear();
+            let mut id = 1_u64;
+            black_box(
+                plan_collateral_waterfall(
+                    42,
+                    black_box(&credited_prio),
+                    &credited_book,
+                    CDEN,
+                    0,
+                    10,
+                    5,
+                    10_000,
+                    &mut id,
+                    &mut wf_intents,
+                )
+                .unwrap(),
+            )
+        });
+    });
 }
 
 #[cfg(feature = "analytics")]
 #[allow(clippy::float_arithmetic)]
-fn bench_cascade_simulator_500_accounts(c: &mut Criterion) {
+fn bench_cascade_benches(c: &mut Criterion) {
     let accounts: Vec<SimulatedAccount> = (0..500_u64)
         .map(|i| SimulatedAccount {
             account_id: i + 1,
@@ -678,10 +978,81 @@ fn bench_cascade_simulator_500_accounts(c: &mut Criterion) {
         initial_insurance_fund: 50_000.0,
         max_rounds: 16,
     };
+    let rep = simulate_cascade(&accounts, &book, &cfg).unwrap();
+    assert_eq!(rep.accounts_liquidated, 275);
+    assert_eq!(rep.rounds_to_converge, 3);
+    assert_eq!(rep.per_round_trace.len(), 3);
     c.bench_function("cascade_simulator_500_accounts", |b| {
         b.iter(|| {
             black_box(
                 simulate_cascade(black_box(&accounts), black_box(&book), black_box(&cfg)).unwrap(),
+            )
+        });
+    });
+
+    // Multi-round cascade (issue #33 / R3-P2): 500 sequential-trigger longs + 500 dust longs.
+    let chain_len = 500_usize;
+    let gamma = 0.02_f64;
+    let mut multi_accounts = Vec::with_capacity(chain_len * 2);
+    for k in 0..chain_len {
+        let p_k = 85.0 - gamma * (k as f64);
+        let threshold_cash = 100.0 - 0.95 * p_k;
+        multi_accounts.push(SimulatedAccount {
+            account_id: (k as u64) + 1,
+            initial_cash: threshold_cash - 0.005,
+            position_qty: 1.0,
+            entry_price: 100.0,
+            initial_margin_rate: 0.10,
+            maintenance_margin_rate: 0.05,
+        });
+    }
+    for d in 0..chain_len {
+        multi_accounts.push(SimulatedAccount {
+            account_id: (chain_len as u64) + (d as u64) + 1,
+            initial_cash: 0.0,
+            position_qty: 1.0e-9,
+            entry_price: 100.0,
+            initial_margin_rate: 0.10,
+            maintenance_margin_rate: 0.05,
+        });
+    }
+    let multi_book = BookDepthModel {
+        bid_levels: (0..20_u128)
+            .map(|lvl| LiquidityLevel {
+                price_ticks: 85 - lvl,
+                qty_lots: 500,
+            })
+            .collect(),
+        ask_levels: vec![LiquidityLevel {
+            price_ticks: 101,
+            qty_lots: 1_000,
+        }],
+        tick_scale: 1.0,
+        lot_scale: 1.0,
+        replenishment_rate: 0.25,
+    };
+    let multi_cfg = CascadeConfig {
+        initial_mark_price: 100.0,
+        initial_shock_pct: -0.15,
+        permanent_impact_gamma: gamma,
+        max_unfilled_slippage_pct: 0.25,
+        closeout_fee_rate: 0.0005,
+        initial_insurance_fund: 100_000.0,
+        max_rounds: 1_000,
+    };
+    let multi_rep = simulate_cascade(&multi_accounts, &multi_book, &multi_cfg).unwrap();
+    assert_eq!(multi_rep.accounts_liquidated, 500);
+    assert_eq!(multi_rep.rounds_to_converge, 501);
+    assert_eq!(multi_rep.per_round_trace.len(), 501);
+    c.bench_function("cascade_simulator_multi_round_1000_accounts", |b| {
+        b.iter(|| {
+            black_box(
+                simulate_cascade(
+                    black_box(&multi_accounts),
+                    black_box(&multi_book),
+                    black_box(&multi_cfg),
+                )
+                .unwrap(),
             )
         });
     });
@@ -696,5 +1067,6 @@ criterion_group!(
     bench_compute_insurance_draw_partial,
     bench_linear_and_inverse_liquidation_price,
     bench_stepped_closeout_and_batch,
+    bench_gapped_closeout_insurance_and_waterfall,
 );
 criterion_main!(benches);
