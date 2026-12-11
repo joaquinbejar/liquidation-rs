@@ -1,7 +1,7 @@
 //! Auto-deleveraging (`AdlEngine`) ranking, allocation, and zero-sum CCP settlement (`ADR 0005` §3).
 
 use crate::math::{I256, RoundingMode, U256, mul_div_i128};
-use crate::scratch::LiquidationScratch;
+use crate::scratch::{AdlRankingKey, LiquidationScratch};
 use crate::types::{
     LiquidationError, LiquidationIntent, PlanHeader, PositionSnapshot, position_digest,
 };
@@ -80,6 +80,13 @@ pub trait AdlRankingPolicy {
         a: &ValidatedAdlCandidate,
         b: &ValidatedAdlCandidate,
     ) -> core::cmp::Ordering;
+
+    /// Returns `true` when this ranking policy matches [`Adr0014Ranking`] and can rank using
+    /// precomputed [`AdlRankingKey`]s directly.
+    #[inline]
+    fn uses_adr0014_keys(&self) -> bool {
+        false
+    }
 }
 
 /// Exact Xynthex ADR 0014 §5 ADL ranking rule (`last_resort` partition, `u > 0` first, exact `I256`
@@ -88,6 +95,11 @@ pub trait AdlRankingPolicy {
 pub struct Adr0014Ranking;
 
 impl AdlRankingPolicy for Adr0014Ranking {
+    #[inline]
+    fn uses_adr0014_keys(&self) -> bool {
+        true
+    }
+
     #[inline]
     fn cmp_priority(
         &self,
@@ -290,6 +302,8 @@ pub fn plan_adl_with_scratch<R: AdlRankingPolicy + ?Sized>(
     let y_req = y_requested.max(0);
 
     scratch.adl_candidates.clear();
+    scratch.adl_order_buf.clear();
+    scratch.adl_keys_buf.clear();
     scratch.adl_matches_buf.clear();
     scratch.intents_buf.clear();
 
@@ -304,7 +318,7 @@ pub fn plan_adl_with_scratch<R: AdlRankingPolicy + ?Sized>(
     let mut n_all = 0_i128;
     let mut n_shifted = 0_i128;
 
-    // Pass 1: Match bankrupt positions against sorted ValidatedAdlCandidates per instrument.
+    // Pass 1: Match bankrupt positions against ranked opposite-side counterparties per instrument.
     for instr in instruments {
         if instr.contract_num <= 0 || instr.contract_den <= 0 || instr.lot_size == 0 {
             return Err(LiquidationError::InvalidParameters(
@@ -317,90 +331,67 @@ pub fn plan_adl_with_scratch<R: AdlRankingPolicy + ?Sized>(
         let s_i: i128 = if instr.bankrupt_qty_lots > 0 { 1 } else { -1 };
         let mut remaining_lots = instr.bankrupt_qty_lots.unsigned_abs();
 
-        // Snapshot eligible opposite-side candidates as the step starts, validating i64 factors upfront.
-        scratch.adl_candidates.clear();
-        scratch.adl_order_buf.clear();
-        for &c in instr.candidates {
-            let opposite = (instr.bankrupt_qty_lots > 0 && c.position_lots < 0)
-                || (instr.bankrupt_qty_lots < 0 && c.position_lots > 0);
-            if opposite && c.account_id != bankrupt_account {
-                let ord_idx = scratch.adl_candidates.len();
-                scratch
-                    .adl_candidates
-                    .push(ValidatedAdlCandidate::try_from_candidate(c)?);
-                scratch.adl_order_buf.push(ord_idx);
-            }
-        }
-        // Chunked incremental top-K selection over compact 8-byte indices (`adl_order_buf`),
-        // avoiding moving 160-byte structs during partitioning & sorting and stopping early once
-        // the selected prefix covers `remaining_lots`.
-        let total_cands = scratch.adl_order_buf.len();
-        let cands = scratch.adl_candidates.as_slice();
-        let mut cursor = 0_usize;
-        while cursor < total_cands && remaining_lots > 0 {
-            let chunk = 64_usize.min(total_cands - cursor);
-            if cursor + chunk < total_cands {
-                scratch.adl_order_buf[cursor..].select_nth_unstable_by(chunk - 1, |&ia, &ib| {
-                    ranking.cmp_priority(&cands[ia], &cands[ib])
-                });
-            }
-            scratch.adl_order_buf[cursor..cursor + chunk]
-                .sort_unstable_by(|&ia, &ib| ranking.cmp_priority(&cands[ia], &cands[ib]));
-
-            for &cand_idx in &scratch.adl_order_buf[cursor..cursor + chunk] {
-                if remaining_lots == 0 {
-                    break;
+        if ranking.uses_adr0014_keys()
+            && let Ok(_max_idx) = u32::try_from(instr.candidates.len())
+        {
+            scratch.adl_keys_buf.clear();
+            for (orig_idx, &c) in instr.candidates.iter().enumerate() {
+                if is_eligible_counterparty(instr.bankrupt_qty_lots, bankrupt_account, c) {
+                    scratch
+                        .adl_keys_buf
+                        .push(build_adr0014_key(c, orig_idx as u32)?);
                 }
-                let cand = cands[cand_idx];
-                let close_lots = remaining_lots.min(cand.raw.position_lots.unsigned_abs());
-                if close_lots == 0 {
-                    continue;
-                }
-                remaining_lots -= close_lots;
-
-                let units = u128::from(close_lots)
-                    .checked_mul(u128::from(instr.lot_size))
-                    .ok_or(LiquidationError::ArithmeticOverflow)?;
-                let scaled_units = U256::mul_u128(units, instr.contract_num as u128);
-                let value_num = scaled_units
-                    .mul_u256_u128(instr.mark_price_ticks)
-                    .ok_or(LiquidationError::ArithmeticOverflow)?;
-                let value_den = instr.contract_den as u128;
-                let mv = if value_den == 1 && value_num.hi == 0 {
-                    i128::try_from(value_num.lo)
-                        .map_err(|_| LiquidationError::ArithmeticOverflow)?
-                } else {
-                    I256::from_parts(false, value_num)
-                        .div_round_i128(instr.contract_den, RoundingMode::HalfToEven)?
-                };
-
-                // Counterparty bankruptcy (`shortfall_x_quanta > 0`) snapshotted as the step starts.
-                let at_mark = cand.raw.shortfall_x_quanta > 0;
-                n_all = n_all
-                    .checked_add(mv)
-                    .ok_or(LiquidationError::ArithmeticOverflow)?;
-                if !at_mark {
-                    n_shifted = n_shifted
-                        .checked_add(mv)
-                        .ok_or(LiquidationError::ArithmeticOverflow)?;
-                }
-
-                scratch.adl_matches_buf.push(PlannedAdlMatch {
-                    instrument_id: instr.instrument_id,
-                    sign: s_i,
-                    counterparty: cand.raw.account_id,
-                    qty_lots: close_lots,
-                    value_num,
-                    value_den,
-                    mark_value_quanta: mv,
-                    at_mark,
-                    is_option: instr.is_option,
-                    rem_for_distribution: 0,
-                    applied_shift: 0,
-                    shift_cap: 0,
-                });
             }
-            cursor += chunk;
+            if remaining_lots > 0 {
+                select_in_geometric_chunks(&mut scratch.adl_keys_buf, cmp_adr0014_key, |key| {
+                    let cand = instr.candidates[key.cand_idx as usize];
+                    append_adl_match(
+                        instr,
+                        s_i,
+                        cand,
+                        &mut remaining_lots,
+                        &mut n_all,
+                        &mut n_shifted,
+                        &mut scratch.adl_matches_buf,
+                    )?;
+                    Ok(remaining_lots > 0)
+                })?;
+            }
+        } else {
+            // Generic ranking policy fallback: snapshot ValidatedAdlCandidates and select over
+            // compact 8-byte indices with geometric chunk doubling.
+            scratch.adl_candidates.clear();
+            scratch.adl_order_buf.clear();
+            for &c in instr.candidates {
+                if is_eligible_counterparty(instr.bankrupt_qty_lots, bankrupt_account, c) {
+                    let ord_idx = scratch.adl_candidates.len();
+                    scratch
+                        .adl_candidates
+                        .push(ValidatedAdlCandidate::try_from_candidate(c)?);
+                    scratch.adl_order_buf.push(ord_idx);
+                }
+            }
+            if remaining_lots > 0 {
+                let cands = scratch.adl_candidates.as_slice();
+                let matches_buf = &mut scratch.adl_matches_buf;
+                select_in_geometric_chunks(
+                    &mut scratch.adl_order_buf,
+                    |&ia, &ib| ranking.cmp_priority(&cands[ia], &cands[ib]),
+                    |&cand_idx| {
+                        let cand = cands[cand_idx].raw;
+                        append_adl_match(
+                            instr,
+                            s_i,
+                            cand,
+                            &mut remaining_lots,
+                            &mut n_all,
+                            &mut n_shifted,
+                            matches_buf,
+                        )?;
+                        Ok(remaining_lots > 0)
+                    },
+                )?;
+            }
         }
     }
 
@@ -612,6 +603,8 @@ fn execute_generic_prorata(
 
     let mut assigned = 0_i128;
     if n_shifted > 0 && y_prime > 0 {
+        let n_shifted_u128 = n_shifted as u128;
+        let y_prime_u128 = y_prime as u128;
         for m in &mut scratch.adl_matches_buf {
             if m.at_mark {
                 continue;
@@ -622,10 +615,15 @@ fn execute_generic_prorata(
                 max_shift_den,
                 RoundingMode::Floor,
             )?;
-            let prod = I256::mul_i128(y_prime, m.mark_value_quanta);
-            let floor_share = prod.div_round_i128(n_shifted, RoundingMode::Floor)?;
+            let prod = U256::mul_u128(y_prime_u128, m.mark_value_quanta as u128);
+            let (q_u256, rem_u128) = prod.div_rem_u128(n_shifted_u128)?;
+            if q_u256.hi != 0 {
+                return Err(LiquidationError::ArithmeticOverflow);
+            }
+            let floor_share =
+                i128::try_from(q_u256.lo).map_err(|_| LiquidationError::ArithmeticOverflow)?;
             let applied = floor_share.min(cap);
-            let rem = y_prime.saturating_mul(m.mark_value_quanta) % n_shifted;
+            let rem = i128::try_from(rem_u128).map_err(|_| LiquidationError::ArithmeticOverflow)?;
             m.applied_shift = applied;
             m.shift_cap = cap;
             m.rem_for_distribution = rem;
@@ -642,9 +640,6 @@ fn execute_generic_prorata(
         LeftoverQuantaPolicy::RemainUncovered => {}
         LeftoverQuantaPolicy::CcpAbsorbs => {
             ccp_absorb = leftover;
-            assigned = assigned
-                .checked_add(leftover)
-                .ok_or(LiquidationError::ArithmeticOverflow)?;
         }
         LeftoverQuantaPolicy::LargestRemainderByAccountId if leftover > 0 => {
             // Collect non-bankrupt match indices in scratch.ranked_buf temporarily to rank by
@@ -672,7 +667,6 @@ fn execute_generic_prorata(
                 }
                 let m = &mut scratch.adl_matches_buf[cand.pos_index];
                 m.applied_shift += 1;
-                assigned += 1;
                 leftover -= 1;
             }
         }
@@ -680,10 +674,11 @@ fn execute_generic_prorata(
     }
 
     let mut clamped_any = false;
-    let mut ccp_residual = -ccp_absorb;
-    let mut own_shift_gain = ccp_absorb;
+    let mut next_intent_id = 1_u64;
+    let mut match_assigned = 0_i128;
+    let mut ccp_residual = 0_i128;
 
-    for (idx_u, m) in (1_u64..).zip(scratch.adl_matches_buf.iter().copied()) {
+    for m in &mut scratch.adl_matches_buf {
         let base = m
             .sign
             .checked_mul(m.mark_value_quanta)
@@ -698,17 +693,24 @@ fn execute_generic_prorata(
             other = 0;
             clamped_any = true;
         }
-        own_shift_gain = own_shift_gain
-            .checked_add(own - base)
+        let delivered_shift = own
+            .checked_sub(base)
+            .ok_or(LiquidationError::ArithmeticOverflow)?;
+        m.applied_shift = delivered_shift;
+        match_assigned = match_assigned
+            .checked_add(delivered_shift)
             .ok_or(LiquidationError::ArithmeticOverflow)?;
         ccp_residual = ccp_residual
-            .checked_sub(own + other)
+            .checked_sub(
+                own.checked_add(other)
+                    .ok_or(LiquidationError::ArithmeticOverflow)?,
+            )
             .ok_or(LiquidationError::ArithmeticOverflow)?;
 
         scratch
             .intents_buf
             .push(LiquidationIntent::ExecuteAdlClose {
-                intent_id: idx_u,
+                intent_id: next_intent_id,
                 bankrupt_account,
                 counterparty: m.counterparty,
                 instrument_id: m.instrument_id,
@@ -717,10 +719,27 @@ fn execute_generic_prorata(
                 counterparty_cash_quanta: other,
                 at_mark: m.at_mark,
             });
+        next_intent_id += 1;
     }
 
-    let remaining_uncovered = (y_req - assigned).max(0);
-    let expected_confirmed_residual = (y_req - own_shift_gain).max(0);
+    let mut ccp_top_up = 0_i128;
+    if ccp_absorb > 0 {
+        ccp_top_up = ccp_absorb;
+        ccp_residual = ccp_residual
+            .checked_sub(ccp_top_up)
+            .ok_or(LiquidationError::ArithmeticOverflow)?;
+        scratch.intents_buf.push(LiquidationIntent::CcpAdlTopUp {
+            intent_id: next_intent_id,
+            bankrupt_account,
+            amount: ccp_top_up,
+        });
+    }
+
+    let actual_assigned = match_assigned
+        .checked_add(ccp_top_up)
+        .ok_or(LiquidationError::ArithmeticOverflow)?;
+    let remaining_uncovered = (y_req - actual_assigned).max(0);
+    let expected_confirmed_residual = (y_req - actual_assigned).max(0);
     let record = AdlRecord {
         y_requested: y_req,
         y_s,
@@ -729,10 +748,10 @@ fn execute_generic_prorata(
         n_shifted,
         theoretical_unallocated: y_req - y_prime,
         expected_confirmed_residual,
-        actual_assigned: assigned,
+        actual_assigned,
         remaining_uncovered,
         ccp_rounding_residual: ccp_residual,
-        ccp_top_up: 0,
+        ccp_top_up,
         max_shift_clamped: Some(clamped_any),
     };
     Ok(AdlPlan {
@@ -768,4 +787,152 @@ const fn validate_adl_policy(policy: AdlPolicy) -> Result<(), LiquidationError> 
             Ok(())
         }
     }
+}
+
+#[inline]
+const fn is_eligible_counterparty(
+    bankrupt_qty_lots: i64,
+    bankrupt_account: u64,
+    c: CounterpartyCandidate,
+) -> bool {
+    let opposite = (bankrupt_qty_lots > 0 && c.position_lots < 0)
+        || (bankrupt_qty_lots < 0 && c.position_lots > 0);
+    opposite && c.account_id != bankrupt_account
+}
+
+#[inline]
+fn build_adr0014_key(
+    c: CounterpartyCandidate,
+    cand_idx: u32,
+) -> Result<AdlRankingKey, LiquidationError> {
+    let v = ValidatedAdlCandidate::try_from_candidate(c)?;
+    let pos = v.u > 0;
+    let (num, den) = if pos {
+        (
+            i128::from(v.u) * i128::from(v.n),
+            i128::from(v.b) * i128::from(v.k),
+        )
+    } else {
+        (
+            i128::from(v.u) * i128::from(v.k),
+            i128::from(v.b) * i128::from(v.n),
+        )
+    };
+    Ok(AdlRankingKey {
+        tier: (u8::from(v.raw.in_liquidation) << 1) | u8::from(!pos),
+        num,
+        den,
+        account_id: v.raw.account_id,
+        cand_idx,
+    })
+}
+
+#[inline]
+fn cmp_adr0014_key(a: &AdlRankingKey, b: &AdlRankingKey) -> core::cmp::Ordering {
+    if a.tier != b.tier {
+        return a.tier.cmp(&b.tier);
+    }
+    if let (Some(lhs128), Some(rhs128)) = (a.num.checked_mul(b.den), b.num.checked_mul(a.den)) {
+        return rhs128
+            .cmp(&lhs128)
+            .then_with(|| a.account_id.cmp(&b.account_id));
+    }
+    let lhs = I256::mul_i128(a.num, b.den);
+    let rhs = I256::mul_i128(b.num, a.den);
+    rhs.cmp(&lhs).then_with(|| a.account_id.cmp(&b.account_id))
+}
+
+fn select_in_geometric_chunks<T, F, G>(
+    items: &mut [T],
+    mut cmp: F,
+    mut on_item: G,
+) -> Result<(), LiquidationError>
+where
+    F: FnMut(&T, &T) -> core::cmp::Ordering,
+    G: FnMut(&T) -> Result<bool, LiquidationError>,
+{
+    let total = items.len();
+    let mut cursor = 0_usize;
+    let mut chunk = 64_usize;
+    while cursor < total {
+        let rem = total - cursor;
+        let slice = &mut items[cursor..];
+        if chunk >= rem / 2 {
+            slice.sort_unstable_by(&mut cmp);
+            for item in slice.iter() {
+                if !on_item(item)? {
+                    return Ok(());
+                }
+            }
+            return Ok(());
+        }
+        slice.select_nth_unstable_by(chunk - 1, &mut cmp);
+        slice[..chunk].sort_unstable_by(&mut cmp);
+        for item in &slice[..chunk] {
+            if !on_item(item)? {
+                return Ok(());
+            }
+        }
+        cursor += chunk;
+        chunk = chunk.saturating_mul(2);
+    }
+    Ok(())
+}
+
+fn append_adl_match(
+    instr: &AdlInstrumentInput<'_>,
+    sign: i128,
+    cand: CounterpartyCandidate,
+    remaining_lots: &mut u64,
+    n_all: &mut i128,
+    n_shifted: &mut i128,
+    matches_buf: &mut Vec<PlannedAdlMatch>,
+) -> Result<(), LiquidationError> {
+    let close_lots = (*remaining_lots).min(cand.position_lots.unsigned_abs());
+    if close_lots == 0 {
+        return Ok(());
+    }
+    *remaining_lots -= close_lots;
+
+    let units = u128::from(close_lots)
+        .checked_mul(u128::from(instr.lot_size))
+        .ok_or(LiquidationError::ArithmeticOverflow)?;
+    let scaled_units = U256::mul_u128(units, instr.contract_num as u128);
+    let value_num = scaled_units
+        .mul_u256_u128(instr.mark_price_ticks)
+        .ok_or(LiquidationError::ArithmeticOverflow)?;
+    let value_den = instr.contract_den as u128;
+    let mv = if value_den == 1 && value_num.hi == 0 {
+        i128::try_from(value_num.lo).map_err(|_| LiquidationError::ArithmeticOverflow)?
+    } else {
+        I256::from_parts(false, value_num)
+            .div_round_i128(instr.contract_den, RoundingMode::HalfToEven)?
+    };
+
+    // Counterparty bankruptcy (`shortfall_x_quanta > 0`) snapshotted as the step starts.
+    let at_mark = cand.shortfall_x_quanta > 0;
+    *n_all = n_all
+        .checked_add(mv)
+        .ok_or(LiquidationError::ArithmeticOverflow)?;
+    if !at_mark {
+        *n_shifted = n_shifted
+            .checked_add(mv)
+            .ok_or(LiquidationError::ArithmeticOverflow)?;
+    }
+
+    matches_buf.push(PlannedAdlMatch {
+        instrument_id: instr.instrument_id,
+        sign,
+        counterparty: cand.account_id,
+        qty_lots: close_lots,
+        value_num,
+        value_den,
+        mark_value_quanta: mv,
+        at_mark,
+        is_option: instr.is_option,
+        rem_for_distribution: 0,
+        applied_shift: 0,
+        shift_cap: 0,
+    });
+    Ok(())
 }

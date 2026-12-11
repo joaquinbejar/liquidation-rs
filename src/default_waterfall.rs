@@ -32,9 +32,9 @@ pub struct SocializedLossSummary {
     pub y_requested: i128,
     /// Sum of floored haircuts (`sum_k floor(Y * profit_k / total_profit) <= Y`).
     pub actual_collected: i128,
-    /// `Y - actual_collected` leftover due to per-account flooring.
+    /// `min(Y, total_profit) - actual_collected` leftover due to per-account flooring.
     pub rounding_residual: i128,
-    /// Quanta absorbed by the CCP under `SocializedResidualPolicy::CcpAbsorbs`.
+    /// Quanta absorbed by the CCP under `SocializedResidualPolicy::CcpAbsorbs` (bounded by `rounding_residual`).
     pub ccp_absorbed: i128,
     /// Quanta still uncovered after applying `residual_policy`.
     pub remaining_uncovered: i128,
@@ -96,6 +96,7 @@ pub fn plan_socialized_loss(
     sorted_scratch.sort_unstable_by_key(|a| a.account_id);
 
     let y_cap = y_deficit.min(total_profit);
+    let structural_uncovered = y_deficit - y_cap;
     let mut actual_collected = 0_i128;
     let first_intent_idx = intents_out.len();
 
@@ -120,10 +121,10 @@ pub fn plan_socialized_loss(
         }
     }
 
-    let rounding_residual = y_deficit - actual_collected;
+    let rounding_residual = y_cap - actual_collected;
     let (ccp_absorbed, remaining_uncovered) = match residual_policy {
-        SocializedResidualPolicy::CcpAbsorbs => (rounding_residual, 0),
-        SocializedResidualPolicy::RemainUncovered => (0, rounding_residual),
+        SocializedResidualPolicy::CcpAbsorbs => (rounding_residual, structural_uncovered),
+        SocializedResidualPolicy::RemainUncovered => (0, rounding_residual + structural_uncovered),
     };
     if ccp_absorbed > 0
         && let Some(LiquidationIntent::ApplySocializedHaircut { ccp_residual, .. }) =
