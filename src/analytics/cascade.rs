@@ -713,6 +713,7 @@ struct ConsumeDepthContext {
     rho: f64,
     current_round: u32,
     mark_price: f64,
+    fallback_price: Option<f64>,
     max_unfilled_slippage_pct: f64,
     is_sell: bool,
 }
@@ -751,10 +752,7 @@ fn consume_depth(
     }
 
     if rem > 0.0 {
-        let base_ref = match levels.last() {
-            Some(last) => last.price,
-            None => ctx.mark_price,
-        };
+        let base_ref = ctx.fallback_price.unwrap_or(ctx.mark_price);
         let fallback_px = if ctx.is_sell {
             base_ref * (1.0 - ctx.max_unfilled_slippage_pct)
         } else {
@@ -867,9 +865,22 @@ pub fn simulate_cascade(
             .then_with(|| a.idx.cmp(&b.idx))
     });
 
+    let bid_fallback_price = book
+        .bid_levels
+        .last()
+        .map(|lvl| (lvl.price_ticks as f64) * book.tick_scale);
+    let ask_fallback_price = book
+        .ask_levels
+        .last()
+        .map(|lvl| (lvl.price_ticks as f64) * book.tick_scale);
+
+    // Zero-quantity levels never fill, trade, or replenish; dropping them up front
+    // keeps `consume_depth` O(1) in any leading or interior zero runs while
+    // `*_fallback_price` preserves the exact unfiltered `last()` reference price.
     let mut bid_book: Vec<DepthCursor> = book
         .bid_levels
         .iter()
+        .filter(|lvl| lvl.qty_lots > 0)
         .map(|lvl| {
             let qty = (lvl.qty_lots as f64) * book.lot_scale;
             DepthCursor {
@@ -883,6 +894,7 @@ pub fn simulate_cascade(
     let mut ask_book: Vec<DepthCursor> = book
         .ask_levels
         .iter()
+        .filter(|lvl| lvl.qty_lots > 0)
         .map(|lvl| {
             let qty = (lvl.qty_lots as f64) * book.lot_scale;
             DepthCursor {
@@ -894,17 +906,8 @@ pub fn simulate_cascade(
         })
         .collect();
 
-    let bid_first_nonzero = bid_book
-        .iter()
-        .position(|l| l.initial_qty > 0.0)
-        .unwrap_or(bid_book.len());
-    let ask_first_nonzero = ask_book
-        .iter()
-        .position(|l| l.initial_qty > 0.0)
-        .unwrap_or(ask_book.len());
-
-    let mut bid_cursor = bid_first_nonzero;
-    let mut ask_cursor = ask_first_nonzero;
+    let mut bid_cursor = 0_usize;
+    let mut ask_cursor = 0_usize;
     let mut long_cursor = 0_usize;
     let mut short_cursor = 0_usize;
     let mut queues = WatchQueues::new(always_watch, accounts.len());
@@ -1139,10 +1142,16 @@ pub fn simulate_cascade(
                 -acct.position_qty
             };
             let is_sell = acct.position_qty > 0.0;
+            let fallback_price = if is_sell {
+                bid_fallback_price
+            } else {
+                ask_fallback_price
+            };
             let ctx = ConsumeDepthContext {
                 rho: book.replenishment_rate,
                 current_round,
                 mark_price: current_mark,
+                fallback_price,
                 max_unfilled_slippage_pct: config.max_unfilled_slippage_pct,
                 is_sell,
             };
@@ -1210,8 +1219,8 @@ pub fn simulate_cascade(
 
         current_mark = next_mark;
         if book.replenishment_rate > 0.0 {
-            bid_cursor = bid_first_nonzero;
-            ask_cursor = ask_first_nonzero;
+            bid_cursor = 0;
+            ask_cursor = 0;
         }
 
         if !current_mark.is_finite() {
@@ -1437,10 +1446,12 @@ mod tests {
 
         // Round 1: consume 1 unit -> only level 0 is visited & replenished (last_round=1).
         let mut cursor = 0_usize;
+        let fallback_price = levels.last().map(|l| l.price);
         let ctx_r1 = ConsumeDepthContext {
             rho: 0.5,
             current_round: 1,
             mark_price: 100.0,
+            fallback_price,
             max_unfilled_slippage_pct: 0.1,
             is_sell: true,
         };
@@ -1466,6 +1477,7 @@ mod tests {
             rho: 0.5,
             current_round: 50,
             mark_price: 100.0,
+            fallback_price,
             max_unfilled_slippage_pct: 0.1,
             is_sell: true,
         };
