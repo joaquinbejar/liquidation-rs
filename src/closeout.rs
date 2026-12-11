@@ -2693,6 +2693,44 @@ fn gcd_u256_u128(a: U256, b: u128) -> u128 {
     gcd_u128(b, r)
 }
 
+/// Computes the modular multiplicative inverse `a^{-1} mod m` (`0 <= x < m`) via the iterative
+/// extended Euclidean algorithm using `U256` products so `u128` cannot overflow.
+#[inline]
+fn mod_inv_u128(a: u128, m: u128) -> Option<u128> {
+    if m == 0 {
+        return None;
+    }
+    if m == 1 {
+        return Some(0);
+    }
+    let a_red = a % m;
+    if a_red == 0 {
+        return None;
+    }
+    let mut t = 0_u128;
+    let mut new_t = 1_u128;
+    let mut r = m;
+    let mut new_r = a_red;
+    while new_r != 0 {
+        let q = r / new_r;
+        let rem = r % new_r;
+        r = new_r;
+        new_r = rem;
+        let (_, q_nt_mod) = U256::mul_u128(q, new_t).div_rem_u128(m).ok()?;
+        let next_t = if t >= q_nt_mod {
+            t - q_nt_mod
+        } else {
+            m - (q_nt_mod - t)
+        };
+        t = new_t;
+        new_t = next_t;
+    }
+    if r != 1 {
+        return None;
+    }
+    Some(t)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PnlDirection {
     Favorable,
@@ -2940,10 +2978,10 @@ fn min_k_with_mod_in_range(
         (modulus - rem0 + target_lo, modulus - rem0 + target_hi)
     };
 
-    if frames.capacity() < 192 {
-        frames.reserve(192 - frames.capacity());
-    }
     frames.clear();
+    if frames.capacity() < 192 {
+        frames.reserve_exact(192);
+    }
     let mut m = modulus;
     let mut s = s_init;
     let mut l = l_init;
@@ -3394,9 +3432,14 @@ fn exact_next_cure_in_pnl_block_inner(
             let Some(period) = (p_m / g_p).checked_mul(p_f) else {
                 return EuclidBlockStep::Unsupported;
             };
+            const LINEAR_SCAN_PER_EVAL: u32 = 8;
             if period <= 64 {
                 let scan_hi = eff_block_end.min(k.saturating_add(period as u64));
+                let mut rejects = 0_u32;
                 for kp in k1..=scan_hi {
+                    if *evals_used >= eval_limit {
+                        return EuclidBlockStep::LowerBound(kp);
+                    }
                     let rem_kp = u128::from(q - kp);
                     let Some(req_num) = U256::mul_u128(rem_kp, e_q).mul_u256_u128(r_n) else {
                         return EuclidBlockStep::Unsupported;
@@ -3429,7 +3472,9 @@ fn exact_next_cure_in_pnl_block_inner(
                     if total <= target_u {
                         return EuclidBlockStep::Exact(Some(kp));
                     }
-                    if *evals_used < eval_limit {
+                    rejects += 1;
+                    if rejects >= LINEAR_SCAN_PER_EVAL {
+                        rejects = 0;
                         *evals_used += 1;
                         if *evals_used >= eval_limit {
                             return if kp >= scan_hi {
@@ -3438,12 +3483,6 @@ fn exact_next_cure_in_pnl_block_inner(
                                 EuclidBlockStep::LowerBound(kp + 1)
                             };
                         }
-                    } else {
-                        return if kp >= scan_hi {
-                            EuclidBlockStep::Exact(eff_k_pnl)
-                        } else {
-                            EuclidBlockStep::LowerBound(kp + 1)
-                        };
                     }
                 }
                 return EuclidBlockStep::Exact(eff_k_pnl);
@@ -3454,8 +3493,9 @@ fn exact_next_cure_in_pnl_block_inner(
     }
 
     // General fractional-mark case (`e_mod_cd != 0`).
-    let eg_off = eg_off_base;
     if lhs_rate == rhs_rate {
+        const EUCLID_OPS_PER_EVAL: u32 = 16;
+
         let g_r = gcd_u128(r_n, r_d);
         let rn_red = r_n / g_r;
         let d_raw = r_d / g_r;
@@ -3485,47 +3525,160 @@ fn exact_next_cure_in_pnl_block_inner(
             return EuclidBlockStep::Unsupported;
         };
 
-        let (q2, rem2) = if eg_off >= 0 {
-            let n2 = U256::mul_u128(eg_off as u128, rn_red);
-            let Ok((q2_u256, r2)) = n2.div_rem_u128(d_raw) else {
+        let (q1_hi, rem1_hi) = if r_q > 0 {
+            let Some(m_q_hi) = m_q.checked_add(1) else {
                 return EuclidBlockStep::Unsupported;
             };
-            if q2_u256.hi != 0 {
+            let n1_hi = U256::mul_u128(m_q_hi, rn_red);
+            let Ok((q1_hi_u256, rem1_hi)) = n1_hi.div_rem_u128(d_raw) else {
+                return EuclidBlockStep::Unsupported;
+            };
+            if q1_hi_u256.hi != 0 {
                 return EuclidBlockStep::Unsupported;
             }
-            let Ok(q2_i) = i128::try_from(q2_u256.lo) else {
+            let Ok(q1_hi) = i128::try_from(q1_hi_u256.lo) else {
                 return EuclidBlockStep::Unsupported;
             };
-            (q2_i, r2)
+            (q1_hi, rem1_hi)
         } else {
-            let abs_off = eg_off.unsigned_abs();
-            let n2_abs = U256::mul_u128(abs_off, rn_red);
-            let Ok((q_abs_u256, rem_abs)) = n2_abs.div_rem_u128(d_raw) else {
-                return EuclidBlockStep::Unsupported;
-            };
-            if q_abs_u256.hi != 0 {
-                return EuclidBlockStep::Unsupported;
-            }
-            let Ok(q_abs) = i128::try_from(q_abs_u256.lo) else {
-                return EuclidBlockStep::Unsupported;
-            };
-            if rem_abs == 0 {
-                (-q_abs, 0_u128)
+            (0_i128, 0_u128)
+        };
+
+        let compute_q2_rem2 = |off: i128| -> Option<(i128, u128)> {
+            if off >= 0 {
+                let n2 = U256::mul_u128(off as u128, rn_red);
+                let (q2_u256, r2) = n2.div_rem_u128(d_raw).ok()?;
+                if q2_u256.hi != 0 {
+                    return None;
+                }
+                Some((i128::try_from(q2_u256.lo).ok()?, r2))
             } else {
-                let Some(q_neg) = q_abs.checked_add(1) else {
-                    return EuclidBlockStep::Unsupported;
-                };
-                (-q_neg, d_raw - rem_abs)
+                let n2_abs = U256::mul_u128(off.unsigned_abs(), rn_red);
+                let (q_abs_u256, rem_abs) = n2_abs.div_rem_u128(d_raw).ok()?;
+                if q_abs_u256.hi != 0 {
+                    return None;
+                }
+                let q_abs = i128::try_from(q_abs_u256.lo).ok()?;
+                if rem_abs == 0 {
+                    Some((-q_abs, 0_u128))
+                } else {
+                    let q_neg = q_abs.checked_add(1)?;
+                    Some((-q_neg, d_raw - rem_abs))
+                }
             }
         };
 
-        let Some(need) = q1.checked_add(q2).and_then(|b| target_s.checked_sub(b)) else {
+        // Split exec_gross into `eg_off_main` (conservative upper bound, always a cure) and
+        // optional `eg_off_borrow` (1 unit smaller, conditional on `(r_k, r_a)` / `rem_neg`).
+        let (eg_off_main, eg_off_borrow, r_a_lo, r_a_hi, rem_neg_min, rem_neg_max) = match dir {
+            PnlDirection::AtMark => (0_i128, None, 0_u128, 0_u128, 0_u128, 0_u128),
+            PnlDirection::Favorable => {
+                let c_pnl_cd = U256::mul_u128(c_pnl, c_d);
+                let Some(r_a_lo_u) = U256::mul_u128(u128::from(k + 1), a).checked_sub(c_pnl_cd)
+                else {
+                    return EuclidBlockStep::Unsupported;
+                };
+                let Some(r_a_hi_u) = U256::mul_u128(u128::from(block_end), a).checked_sub(c_pnl_cd)
+                else {
+                    return EuclidBlockStep::Unsupported;
+                };
+                if r_a_lo_u.hi != 0 || r_a_lo_u.lo >= c_d || r_a_hi_u.hi != 0 || r_a_hi_u.lo >= c_d
+                {
+                    return EuclidBlockStep::Unsupported;
+                }
+                if is_sell {
+                    let Some(main_off) = pnl_vs_mark_i.checked_add(1) else {
+                        return EuclidBlockStep::Unsupported;
+                    };
+                    (
+                        main_off,
+                        Some(pnl_vs_mark_i),
+                        r_a_lo_u.lo,
+                        r_a_hi_u.lo,
+                        0,
+                        0,
+                    )
+                } else {
+                    let Some(main_off) = pnl_vs_mark_i.checked_neg() else {
+                        return EuclidBlockStep::Unsupported;
+                    };
+                    let Some(borrow_off) =
+                        pnl_vs_mark_i.checked_add(1).and_then(|v| v.checked_neg())
+                    else {
+                        return EuclidBlockStep::Unsupported;
+                    };
+                    (main_off, Some(borrow_off), r_a_lo_u.lo, r_a_hi_u.lo, 0, 0)
+                }
+            }
+            PnlDirection::Adverse => {
+                let c_adv_cd = U256::mul_u128(c_pnl, c_d);
+                let Some(rem_neg_max_u) =
+                    c_adv_cd.checked_sub(U256::mul_u128(u128::from(k + 1), a))
+                else {
+                    return EuclidBlockStep::Unsupported;
+                };
+                let Some(rem_neg_min_u) =
+                    c_adv_cd.checked_sub(U256::mul_u128(u128::from(block_end), a))
+                else {
+                    return EuclidBlockStep::Unsupported;
+                };
+                if rem_neg_max_u.hi != 0
+                    || rem_neg_max_u.lo >= c_d
+                    || rem_neg_min_u.hi != 0
+                    || rem_neg_min_u.lo >= c_d
+                {
+                    return EuclidBlockStep::Unsupported;
+                }
+                if is_sell {
+                    let Some(main_off) = pnl_vs_mark_i.checked_add(1) else {
+                        return EuclidBlockStep::Unsupported;
+                    };
+                    (
+                        main_off,
+                        Some(pnl_vs_mark_i),
+                        0,
+                        0,
+                        rem_neg_min_u.lo,
+                        rem_neg_max_u.lo,
+                    )
+                } else {
+                    let Some(main_off) = pnl_vs_mark_i.checked_neg() else {
+                        return EuclidBlockStep::Unsupported;
+                    };
+                    (
+                        main_off,
+                        Some(main_off - 1),
+                        0,
+                        0,
+                        rem_neg_min_u.lo,
+                        rem_neg_max_u.lo,
+                    )
+                }
+            }
+        };
+
+        let Some((q2_main, rem2_main)) = compute_q2_rem2(eg_off_main) else {
             return EuclidBlockStep::Unsupported;
         };
-        if need < 0 {
-            return EuclidBlockStep::Exact(exact_no_cure_k);
-        }
-        if need >= 5 {
+        let Some(need_main_a) = q1
+            .checked_add(q2_main)
+            .and_then(|b| target_s.checked_sub(b))
+        else {
+            return EuclidBlockStep::Unsupported;
+        };
+        let need_main_b = if r_q > 0 {
+            let Some(n) = q1_hi
+                .checked_add(q2_main)
+                .and_then(|b| target_s.checked_sub(b))
+            else {
+                return EuclidBlockStep::Unsupported;
+            };
+            n
+        } else {
+            -1
+        };
+
+        if (r_q == 0 && need_main_a >= 3) || (r_q > 0 && need_main_a >= 3 && need_main_b >= 3) {
             return EuclidBlockStep::Exact(Some(k + 1));
         }
 
@@ -3567,217 +3720,495 @@ fn exact_next_cure_in_pnl_block_inner(
             Some(total <= target_u)
         };
 
-        if need >= 3 {
-            let scan_hi = block_end.min(k.saturating_add(64));
-            for kp in (k + 1)..=scan_hi {
-                let Some(cures) = plateau_k_cures(kp) else {
+        #[derive(Clone, Copy)]
+        struct RegimeCaseSpec {
+            ivs: [(u128, u128); 2],
+            n_ivs: usize,
+            r_lo: u128,
+            r_hi: u128,
+            k_lo: u64,
+            k_hi: u64,
+            is_borrow: bool,
+        }
+        let mut specs = [RegimeCaseSpec {
+            ivs: [(0, 0); 2],
+            n_ivs: 0,
+            r_lo: 0,
+            r_hi: 0,
+            k_lo: 0,
+            k_hi: 0,
+            is_borrow: false,
+        }; 4];
+        let mut n_specs = 0_usize;
+
+        let b_main = if rem2_main == 0 {
+            d_raw
+        } else {
+            d_raw - rem2_main
+        };
+        let (ivs_ma, n_ma) = compute_mod_intervals(need_main_a, rem1, rem2_main, d_raw, b_main);
+        if n_ma > 0 {
+            specs[n_specs] = RegimeCaseSpec {
+                ivs: ivs_ma,
+                n_ivs: n_ma,
+                r_lo: r_q,
+                r_hi: c_d - 1,
+                k_lo: k + 1,
+                k_hi: block_end,
+                is_borrow: false,
+            };
+            n_specs += 1;
+        }
+        if r_q > 0 {
+            let (ivs_mb, n_mb) =
+                compute_mod_intervals(need_main_b, rem1_hi, rem2_main, d_raw, b_main);
+            if n_mb > 0 {
+                specs[n_specs] = RegimeCaseSpec {
+                    ivs: ivs_mb,
+                    n_ivs: n_mb,
+                    r_lo: 0,
+                    r_hi: r_q - 1,
+                    k_lo: k + 1,
+                    k_hi: block_end,
+                    is_borrow: false,
+                };
+                n_specs += 1;
+            }
+        }
+
+        if let Some(off_b) = eg_off_borrow {
+            let Some((q2_borrow, rem2_borrow)) = compute_q2_rem2(off_b) else {
+                return EuclidBlockStep::Unsupported;
+            };
+            let b_borrow = if rem2_borrow == 0 {
+                d_raw
+            } else {
+                d_raw - rem2_borrow
+            };
+            let intersect_borrow =
+                |base_r_lo: u128, base_r_hi: u128| -> Option<(u128, u128, u64, u64)> {
+                    match (dir, is_sell) {
+                        (PnlDirection::AtMark, _) => None,
+                        (PnlDirection::Favorable, false) => {
+                            if r_a_hi == 0 {
+                                return None;
+                            }
+                            let eff_r_lo = base_r_lo;
+                            let eff_r_hi = base_r_hi.min(r_a_hi - 1);
+                            if eff_r_lo > eff_r_hi {
+                                return None;
+                            }
+                            let k_lo_b = if eff_r_lo > 0 {
+                                let num = U256::mul_u128(c_pnl, c_d)
+                                    .checked_add(U256::from_u128(eff_r_lo))?
+                                    .checked_add(U256::ONE)?;
+                                let min_kp = num.div_round_u128(a, RoundingMode::Up).ok()?;
+                                u64::try_from(min_kp).ok()?.max(k + 1)
+                            } else {
+                                k + 1
+                            };
+                            (k_lo_b <= block_end).then_some((eff_r_lo, eff_r_hi, k_lo_b, block_end))
+                        }
+                        (PnlDirection::Favorable, true) => {
+                            let eff_r_lo = base_r_lo;
+                            let eff_r_hi = base_r_hi.min(c_d - 1 - r_a_lo);
+                            if eff_r_lo > eff_r_hi {
+                                return None;
+                            }
+                            let num = U256::mul_u128(c_pnl, c_d)
+                                .checked_add(U256::from_u128(c_d))?
+                                .checked_sub(U256::from_u128(eff_r_lo))?
+                                .checked_sub(U256::ONE)?;
+                            let (max_kp_u, _) = num.div_rem_u128(a).ok()?;
+                            let k_hi_b = if max_kp_u.hi == 0 {
+                                u64::try_from(max_kp_u.lo).map_or(block_end, |v| v.min(block_end))
+                            } else {
+                                block_end
+                            };
+                            (k < k_hi_b).then_some((eff_r_lo, eff_r_hi, k + 1, k_hi_b))
+                        }
+                        (PnlDirection::Adverse, false) => {
+                            if rem_neg_max == 0 {
+                                return None;
+                            }
+                            let eff_r_lo = base_r_lo;
+                            let eff_r_hi = base_r_hi.min(rem_neg_max - 1);
+                            if eff_r_lo > eff_r_hi {
+                                return None;
+                            }
+                            let num = U256::mul_u128(c_pnl, c_d)
+                                .checked_sub(U256::from_u128(eff_r_lo))?
+                                .checked_sub(U256::ONE)?;
+                            let (max_kp_u, _) = num.div_rem_u128(a).ok()?;
+                            let k_hi_b = if max_kp_u.hi == 0 {
+                                u64::try_from(max_kp_u.lo).map_or(block_end, |v| v.min(block_end))
+                            } else {
+                                block_end
+                            };
+                            (k < k_hi_b).then_some((eff_r_lo, eff_r_hi, k + 1, k_hi_b))
+                        }
+                        (PnlDirection::Adverse, true) => {
+                            let eff_r_lo = base_r_lo;
+                            let eff_r_hi = base_r_hi.min(c_d - 1 - rem_neg_min);
+                            if eff_r_lo > eff_r_hi {
+                                return None;
+                            }
+                            let k_lo_b = if eff_r_lo > 0 {
+                                let num = U256::mul_u128(c_pnl - 1, c_d)
+                                    .checked_add(U256::from_u128(eff_r_lo))?
+                                    .checked_add(U256::ONE)?;
+                                let min_kp = num.div_round_u128(a, RoundingMode::Up).ok()?;
+                                u64::try_from(min_kp).ok()?.max(k + 1)
+                            } else {
+                                k + 1
+                            };
+                            (k_lo_b <= block_end).then_some((eff_r_lo, eff_r_hi, k_lo_b, block_end))
+                        }
+                    }
+                };
+
+            let Some(need_borrow_a) = q1
+                .checked_add(q2_borrow)
+                .and_then(|b| target_s.checked_sub(b))
+            else {
+                return EuclidBlockStep::Unsupported;
+            };
+            let (ivs_ba, n_ba) =
+                compute_mod_intervals(need_borrow_a, rem1, rem2_borrow, d_raw, b_borrow);
+            if n_ba > 0
+                && let Some((eff_r_lo, eff_r_hi, k_lo_b, k_hi_b)) = intersect_borrow(r_q, c_d - 1)
+            {
+                specs[n_specs] = RegimeCaseSpec {
+                    ivs: ivs_ba,
+                    n_ivs: n_ba,
+                    r_lo: eff_r_lo,
+                    r_hi: eff_r_hi,
+                    k_lo: k_lo_b,
+                    k_hi: k_hi_b,
+                    is_borrow: true,
+                };
+                n_specs += 1;
+            }
+            if r_q > 0 {
+                let Some(need_borrow_b) = q1_hi
+                    .checked_add(q2_borrow)
+                    .and_then(|b| target_s.checked_sub(b))
+                else {
                     return EuclidBlockStep::Unsupported;
                 };
-                if cures {
-                    return EuclidBlockStep::Exact(Some(kp));
-                }
-                if *evals_used < eval_limit {
-                    *evals_used += 1;
-                    if *evals_used >= eval_limit {
-                        return if kp >= block_end {
-                            EuclidBlockStep::Exact(k_pnl)
-                        } else {
-                            EuclidBlockStep::LowerBound(kp + 1)
-                        };
-                    }
-                } else {
-                    return if kp >= block_end {
-                        EuclidBlockStep::Exact(k_pnl)
-                    } else {
-                        EuclidBlockStep::LowerBound(kp + 1)
+                let (ivs_bb, n_bb) =
+                    compute_mod_intervals(need_borrow_b, rem1_hi, rem2_borrow, d_raw, b_borrow);
+                if n_bb > 0
+                    && let Some((eff_r_lo, eff_r_hi, k_lo_b, k_hi_b)) = intersect_borrow(0, r_q - 1)
+                {
+                    specs[n_specs] = RegimeCaseSpec {
+                        ivs: ivs_bb,
+                        n_ivs: n_bb,
+                        r_lo: eff_r_lo,
+                        r_hi: eff_r_hi,
+                        k_lo: k_lo_b,
+                        k_hi: k_hi_b,
+                        is_borrow: true,
                     };
+                    n_specs += 1;
                 }
             }
-            return if scan_hi >= block_end {
-                EuclidBlockStep::Exact(k_pnl)
-            } else {
-                EuclidBlockStep::LowerBound(scan_hi + 1)
-            };
         }
 
-        let b = if rem2 == 0 { d_raw } else { d_raw - rem2 };
-        let (intervals_a, n_a) = compute_mod_intervals(need, rem1, rem2, d_raw, b);
-        let (intervals_b, n_b) = if r_q > 0 {
-            let Some(m_q_hi) = m_q.checked_add(1) else {
-                return EuclidBlockStep::Unsupported;
-            };
-            let n1_hi = U256::mul_u128(m_q_hi, rn_red);
-            let Ok((q1_hi_u256, rem1_hi)) = n1_hi.div_rem_u128(d_raw) else {
-                return EuclidBlockStep::Unsupported;
-            };
-            if q1_hi_u256.hi != 0 {
-                return EuclidBlockStep::Unsupported;
+        if n_specs == 0 {
+            return EuclidBlockStep::Exact(exact_no_cure_k);
+        }
+
+        let mut n_full_cd = 0_usize;
+        let mut expanded_x_total = 0_u128;
+        for spec in &specs[..n_specs] {
+            for &(lx, rx) in &spec.ivs[..spec.n_ivs] {
+                if lx == 0 && rx == d_raw - 1 {
+                    n_full_cd += 1;
+                } else {
+                    expanded_x_total = expanded_x_total.saturating_add(rx - lx + 1);
+                }
             }
-            let Ok(q1_hi) = i128::try_from(q1_hi_u256.lo) else {
-                return EuclidBlockStep::Unsupported;
-            };
-            let Some(need_hi) = q1_hi.checked_add(q2).and_then(|v| target_s.checked_sub(v)) else {
-                return EuclidBlockStep::Unsupported;
-            };
-            compute_mod_intervals(need_hi, rem1_hi, rem2, d_raw, b)
-        } else {
-            ([(0_u128, 0_u128); 2], 0_usize)
-        };
-
-        if n_a == 0 && n_b == 0 {
-            return EuclidBlockStep::Exact(k_pnl);
         }
 
-        if r_q == 0 && n_a == 1 && intervals_a[0] == (0, d_raw - 1) {
-            let scan_hi = block_end.min(k.saturating_add(64));
-            for kp in (k + 1)..=scan_hi {
-                let Some(cures) = plateau_k_cures(kp) else {
+        #[derive(Clone, Copy)]
+        struct QueryEntry {
+            modulus: u128,
+            step: u128,
+            lo_mod: u128,
+            hi_mod: u128,
+            k_lo: u64,
+            k_hi: u64,
+            is_borrow: bool,
+            cached_hit: Option<u64>,
+            solved_from: u64,
+        }
+        let mut queries = [QueryEntry {
+            modulus: 1,
+            step: 0,
+            lo_mod: 0,
+            hi_mod: 0,
+            k_lo: 0,
+            k_hi: 0,
+            is_borrow: false,
+            cached_hit: None,
+            solved_from: 0,
+        }; 96];
+        let mut n_queries = 0_usize;
+
+        if (n_full_cd as u128).saturating_add(expanded_x_total) <= 96 {
+            let (m_mod, step_w, inv_rn) = if expanded_x_total > 0 {
+                let Some(m_mod) = c_d.checked_mul(d_raw) else {
                     return EuclidBlockStep::Unsupported;
                 };
-                if cures {
-                    return EuclidBlockStep::Exact(Some(kp));
-                }
-                if *evals_used < eval_limit {
-                    *evals_used += 1;
-                    if *evals_used >= eval_limit {
-                        return if kp >= block_end {
-                            EuclidBlockStep::Exact(k_pnl)
-                        } else {
-                            EuclidBlockStep::LowerBound(kp + 1)
+                let Ok((_, step_w)) = e_u256.div_rem_u128(m_mod) else {
+                    return EuclidBlockStep::Unsupported;
+                };
+                let Some(inv_rn) = mod_inv_u128(rn_red, d_raw) else {
+                    return EuclidBlockStep::Unsupported;
+                };
+                (m_mod, step_w, inv_rn)
+            } else {
+                (0_u128, 0_u128, 0_u128)
+            };
+            for spec in &specs[..n_specs] {
+                for &(lx, rx) in &spec.ivs[..spec.n_ivs] {
+                    if lx == 0 && rx == d_raw - 1 {
+                        if n_queries >= 96 {
+                            return EuclidBlockStep::Unsupported;
+                        }
+                        queries[n_queries] = QueryEntry {
+                            modulus: c_d,
+                            step: e_mod_cd,
+                            lo_mod: spec.r_lo,
+                            hi_mod: spec.r_hi,
+                            k_lo: spec.k_lo,
+                            k_hi: spec.k_hi,
+                            is_borrow: spec.is_borrow,
+                            cached_hit: None,
+                            solved_from: 0,
                         };
-                    }
-                } else {
-                    return if kp >= block_end {
-                        EuclidBlockStep::Exact(k_pnl)
+                        n_queries += 1;
                     } else {
-                        EuclidBlockStep::LowerBound(kp + 1)
-                    };
+                        for x in lx..=rx {
+                            if n_queries >= 96 {
+                                return EuclidBlockStep::Unsupported;
+                            }
+                            let Ok((_, y)) = U256::mul_u128(x, inv_rn).div_rem_u128(d_raw) else {
+                                return EuclidBlockStep::Unsupported;
+                            };
+                            let lo_w = y * c_d + spec.r_lo;
+                            let hi_w = y * c_d + spec.r_hi;
+                            queries[n_queries] = QueryEntry {
+                                modulus: m_mod,
+                                step: step_w,
+                                lo_mod: lo_w,
+                                hi_mod: hi_w,
+                                k_lo: spec.k_lo,
+                                k_hi: spec.k_hi,
+                                is_borrow: spec.is_borrow,
+                                cached_hit: None,
+                                solved_from: 0,
+                            };
+                            n_queries += 1;
+                        }
+                    }
                 }
             }
-            return if scan_hi >= block_end {
-                EuclidBlockStep::Exact(k_pnl)
-            } else {
-                EuclidBlockStep::LowerBound(scan_hi + 1)
-            };
-        }
-
-        let Some(m_mod) = c_d.checked_mul(d_raw) else {
-            return EuclidBlockStep::Unsupported;
-        };
-        let Some(e_rn) = e_u256.mul_u256_u128(rn_red) else {
-            return EuclidBlockStep::Unsupported;
-        };
-        let Ok((_, step_z)) = e_rn.div_rem_u128(m_mod) else {
-            return EuclidBlockStep::Unsupported;
-        };
-        let Some(off_lo_a) = r_q.checked_mul(rn_red) else {
-            return EuclidBlockStep::Unsupported;
-        };
-        let Some(off_hi_a) = (c_d - 1).checked_mul(rn_red) else {
-            return EuclidBlockStep::Unsupported;
-        };
-        let off_lo_b = 0_u128;
-        let off_hi_b = if r_q > 0 {
-            let Some(v) = (r_q - 1).checked_mul(rn_red) else {
+        } else {
+            let Some(m_mod) = c_d.checked_mul(d_raw) else {
                 return EuclidBlockStep::Unsupported;
             };
-            v
-        } else {
-            0_u128
-        };
+            let Some(e_rn) = e_u256.mul_u256_u128(rn_red) else {
+                return EuclidBlockStep::Unsupported;
+            };
+            let Ok((_, step_z)) = e_rn.div_rem_u128(m_mod) else {
+                return EuclidBlockStep::Unsupported;
+            };
+            for spec in &specs[..n_specs] {
+                for &(lx, rx) in &spec.ivs[..spec.n_ivs] {
+                    if lx == 0 && rx == d_raw - 1 {
+                        if n_queries >= 16 {
+                            return EuclidBlockStep::Unsupported;
+                        }
+                        queries[n_queries] = QueryEntry {
+                            modulus: c_d,
+                            step: e_mod_cd,
+                            lo_mod: spec.r_lo,
+                            hi_mod: spec.r_hi,
+                            k_lo: spec.k_lo,
+                            k_hi: spec.k_hi,
+                            is_borrow: spec.is_borrow,
+                            cached_hit: None,
+                            solved_from: 0,
+                        };
+                        n_queries += 1;
+                    } else {
+                        let lo_z = lx
+                            .checked_mul(c_d)
+                            .and_then(|v| v.checked_add(spec.r_lo.checked_mul(rn_red)?));
+                        let hi_z = rx
+                            .checked_mul(c_d)
+                            .and_then(|v| v.checked_add(spec.r_hi.checked_mul(rn_red)?));
+                        let use_z = if let (Some(lz), Some(hz)) = (lo_z, hi_z) {
+                            let z_span = hz - lz;
+                            let cd_span = (spec.r_hi - spec.r_lo).saturating_mul(d_raw);
+                            z_span < m_mod - 1 && z_span <= cd_span
+                        } else {
+                            false
+                        };
+                        if use_z {
+                            let lo_mod = lo_z.unwrap() % m_mod;
+                            let hi_mod = hi_z.unwrap() % m_mod;
+                            if lo_mod <= hi_mod {
+                                if n_queries >= 16 {
+                                    return EuclidBlockStep::Unsupported;
+                                }
+                                queries[n_queries] = QueryEntry {
+                                    modulus: m_mod,
+                                    step: step_z,
+                                    lo_mod,
+                                    hi_mod,
+                                    k_lo: spec.k_lo,
+                                    k_hi: spec.k_hi,
+                                    is_borrow: spec.is_borrow,
+                                    cached_hit: None,
+                                    solved_from: 0,
+                                };
+                                n_queries += 1;
+                            } else {
+                                if n_queries + 2 > 16 {
+                                    return EuclidBlockStep::Unsupported;
+                                }
+                                queries[n_queries] = QueryEntry {
+                                    modulus: m_mod,
+                                    step: step_z,
+                                    lo_mod,
+                                    hi_mod: m_mod - 1,
+                                    k_lo: spec.k_lo,
+                                    k_hi: spec.k_hi,
+                                    is_borrow: spec.is_borrow,
+                                    cached_hit: None,
+                                    solved_from: 0,
+                                };
+                                queries[n_queries + 1] = QueryEntry {
+                                    modulus: m_mod,
+                                    step: step_z,
+                                    lo_mod: 0,
+                                    hi_mod,
+                                    k_lo: spec.k_lo,
+                                    k_hi: spec.k_hi,
+                                    is_borrow: spec.is_borrow,
+                                    cached_hit: None,
+                                    solved_from: 0,
+                                };
+                                n_queries += 2;
+                            }
+                        } else {
+                            if n_queries >= 16 {
+                                return EuclidBlockStep::Unsupported;
+                            }
+                            queries[n_queries] = QueryEntry {
+                                modulus: c_d,
+                                step: e_mod_cd,
+                                lo_mod: spec.r_lo,
+                                hi_mod: spec.r_hi,
+                                k_lo: spec.k_lo,
+                                k_hi: spec.k_hi,
+                                is_borrow: spec.is_borrow,
+                                cached_hit: None,
+                                solved_from: 0,
+                            };
+                            n_queries += 1;
+                        }
+                    }
+                }
+            }
+        }
 
+        if n_queries == 0 {
+            return EuclidBlockStep::Exact(exact_no_cure_k);
+        }
+
+        let has_main = queries[..n_queries]
+            .iter()
+            .any(|q_entry| !q_entry.is_borrow);
         let mut cur_lo = k + 1;
-        for _ in 0..256 {
+        let mut borrow_lo = k + 1;
+        let mut euclid_ops = 0_u32;
+
+        for _ in 0..512 {
             if cur_lo > block_end {
                 return EuclidBlockStep::Exact(k_pnl);
             }
             let mut best: Option<u64> = None;
-            struct CaseSlice<'a> {
-                ivs: &'a [(u128, u128)],
-                off_lo: u128,
-                off_hi: u128,
-            }
-            let case_slices = [
-                CaseSlice {
-                    ivs: &intervals_a[..n_a],
-                    off_lo: off_lo_a,
-                    off_hi: off_hi_a,
-                },
-                CaseSlice {
-                    ivs: &intervals_b[..n_b],
-                    off_lo: off_lo_b,
-                    off_hi: off_hi_b,
-                },
-            ];
-            for case in &case_slices {
-                let (ivs, off_lo, off_hi) = (case.ivs, case.off_lo, case.off_hi);
-                if best == Some(cur_lo) {
-                    break;
+            let mut any_main_alive = false;
+            let mut idx = 0_usize;
+            while idx < n_queries {
+                let q_entry = &mut queries[idx];
+                let eff_lo = if q_entry.is_borrow {
+                    cur_lo.max(borrow_lo).max(q_entry.k_lo)
+                } else {
+                    cur_lo.max(q_entry.k_lo)
+                };
+                if eff_lo > q_entry.k_hi {
+                    idx += 1;
+                    continue;
                 }
-                let split_single_x = off_hi.saturating_sub(off_lo) < c_d;
-                let mut query_range =
-                    |lx_s: u128, rx_s: u128, best: &mut Option<u64>| -> Option<()> {
-                        let search_hi = best.unwrap_or(block_end);
-                        let lo_z = lx_s.checked_mul(c_d).and_then(|v| v.checked_add(off_lo))?;
-                        let hi_z = rx_s.checked_mul(c_d).and_then(|v| v.checked_add(off_hi))?;
-                        if hi_z - lo_z >= m_mod - 1 {
-                            *best = Some(cur_lo);
-                            return Some(());
+                if let Some(b) = best
+                    && eff_lo >= b
+                {
+                    if !q_entry.is_borrow {
+                        any_main_alive = true;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                let hit = if q_entry.solved_from != 0
+                    && q_entry.solved_from <= eff_lo
+                    && q_entry.cached_hit.is_none_or(|h| h >= eff_lo)
+                {
+                    q_entry.cached_hit.filter(|&h| h <= q_entry.k_hi)
+                } else {
+                    if *evals_used >= eval_limit {
+                        return EuclidBlockStep::LowerBound(cur_lo);
+                    }
+                    let h = min_k_with_mod_in_range(
+                        eff_lo,
+                        q_entry.k_hi,
+                        q_entry.step,
+                        q_entry.modulus,
+                        q_entry.lo_mod,
+                        q_entry.hi_mod,
+                        euclid_frames,
+                    );
+                    q_entry.solved_from = eff_lo;
+                    q_entry.cached_hit = h;
+                    euclid_ops += 1;
+                    if euclid_ops >= EUCLID_OPS_PER_EVAL {
+                        euclid_ops = 0;
+                        *evals_used += 1;
+                        if *evals_used >= eval_limit {
+                            return EuclidBlockStep::LowerBound(cur_lo);
                         }
-                        let lo_mod = lo_z % m_mod;
-                        let hi_mod = hi_z % m_mod;
-                        if lo_mod <= hi_mod {
-                            if let Some(hit) = min_k_with_mod_in_range(
-                                cur_lo,
-                                search_hi,
-                                step_z,
-                                m_mod,
-                                lo_mod,
-                                hi_mod,
-                                euclid_frames,
-                            ) {
-                                *best = Some(best.map_or(hit, |p| p.min(hit)));
-                            }
-                        } else {
-                            if let Some(hit) = min_k_with_mod_in_range(
-                                cur_lo,
-                                search_hi,
-                                step_z,
-                                m_mod,
-                                lo_mod,
-                                m_mod - 1,
-                                euclid_frames,
-                            ) {
-                                *best = Some(best.map_or(hit, |p| p.min(hit)));
-                            }
-                            if let Some(hit) = min_k_with_mod_in_range(
-                                cur_lo,
-                                search_hi,
-                                step_z,
-                                m_mod,
-                                0,
-                                hi_mod,
-                                euclid_frames,
-                            ) {
-                                *best = Some(best.map_or(hit, |p| p.min(hit)));
-                            }
+                    }
+                    h
+                };
+                if let Some(h) = hit {
+                    if !q_entry.is_borrow {
+                        any_main_alive = true;
+                    }
+                    best = Some(best.map_or(h, |p| p.min(h)));
+                    if best == Some(cur_lo) {
+                        if !q_entry.is_borrow
+                            || queries[(idx + 1)..n_queries].iter().any(|q| !q.is_borrow)
+                        {
+                            any_main_alive = true;
                         }
-                        Some(())
-                    };
-                for &(lx, rx) in ivs {
-                    if split_single_x && rx > lx && (rx - lx) <= 32 {
-                        for x in lx..=rx {
-                            if best == Some(cur_lo) {
-                                break;
-                            }
-                            if query_range(x, x, &mut best).is_none() {
-                                return EuclidBlockStep::Unsupported;
-                            }
-                        }
-                    } else if query_range(lx, rx, &mut best).is_none() {
-                        return EuclidBlockStep::Unsupported;
+                        break;
                     }
                 }
+                idx += 1;
             }
             let Some(cand) = best else {
                 return EuclidBlockStep::Exact(k_pnl);
@@ -3788,17 +4219,45 @@ fn exact_next_cure_in_pnl_block_inner(
             if cures {
                 return EuclidBlockStep::Exact(Some(cand));
             }
-            cur_lo = cand + 1;
-            if *evals_used < eval_limit {
+            euclid_ops += 1;
+            if euclid_ops >= EUCLID_OPS_PER_EVAL {
+                euclid_ops = 0;
                 *evals_used += 1;
-                if *evals_used >= eval_limit {
-                    return if cur_lo > block_end {
-                        EuclidBlockStep::Exact(k_pnl)
-                    } else {
-                        EuclidBlockStep::LowerBound(cur_lo)
-                    };
+            }
+            if dir == PnlDirection::Favorable
+                && let Ok((_, r_k_c)) = U256::mul_u128(u128::from(cand), e_mod_cd).div_rem_u128(c_d)
+                && let Some(r_a_c_u) =
+                    U256::mul_u128(u128::from(cand), a).checked_sub(U256::mul_u128(c_pnl, c_d))
+                && r_a_c_u.hi == 0
+                && r_a_c_u.lo < c_d
+            {
+                let r_a_c = r_a_c_u.lo;
+                if !is_sell && r_k_c >= r_a_c {
+                    if e_mod_cd >= a && e_mod_cd > 0 {
+                        let dt = (c_d - r_k_c).div_ceil(e_mod_cd);
+                        borrow_lo = borrow_lo
+                            .max(cand.saturating_add(u64::try_from(dt).unwrap_or(u64::MAX)));
+                    } else if e_mod_cd < a {
+                        let dt1 = (r_k_c - r_a_c) / (a - e_mod_cd) + 1;
+                        let dt = if e_mod_cd > 0 {
+                            dt1.min((c_d - r_k_c).div_ceil(e_mod_cd))
+                        } else {
+                            dt1
+                        };
+                        borrow_lo = borrow_lo
+                            .max(cand.saturating_add(u64::try_from(dt).unwrap_or(u64::MAX)));
+                    }
+                } else if is_sell && r_k_c + r_a_c >= c_d && e_mod_cd > 0 {
+                    let dt = (c_d - r_k_c).div_ceil(e_mod_cd);
+                    borrow_lo =
+                        borrow_lo.max(cand.saturating_add(u64::try_from(dt).unwrap_or(u64::MAX)));
                 }
-            } else {
+            }
+            cur_lo = cand + 1;
+            if !has_main || !any_main_alive {
+                cur_lo = cur_lo.max(borrow_lo);
+            }
+            if *evals_used >= eval_limit {
                 return if cur_lo > block_end {
                     EuclidBlockStep::Exact(k_pnl)
                 } else {
@@ -3814,6 +4273,7 @@ fn exact_next_cure_in_pnl_block_inner(
     }
 
     if lhs_rate < rhs_rate {
+        let eg_off = eg_off_base;
         let k1 = k + 1;
         let rem_k1 = u128::from(q - k1);
         let Some(term_m) = e_u256
@@ -3935,6 +4395,7 @@ fn advance_or_prune_affine_k<M: MarginModel + ?Sized>(
     ev: &SingleLevelEval,
     k: u64,
     bound_hi: u64,
+    price_ticks: u128,
     proj_cash: i128,
     proj_collateral: i128,
     base_other_req: i128,
@@ -4102,13 +4563,127 @@ fn advance_or_prune_affine_k<M: MarginModel + ?Sized>(
 
             if handled_by_euclid {
                 Some(euclid_next?)
-            } else if ctx
-                .linear_margin
-                .is_some_and(|lm| lm.mm_drop_per_lot_ge_one)
+            } else if let Some(lm) = ctx.linear_margin
+                && lm.mm_drop_per_lot_ge_one
             {
-                Some(k + 1)
+                const LINEAR_SCAN_PER_EVAL: u32 = 8;
+                let scan_next = if *evals_used >= eval_limit {
+                    Some(k + 1)
+                } else if let Ok(f_n) = u128::try_from(taker_fee_num)
+                    && let Ok(f_d) = u128::try_from(taker_fee_den)
+                    && f_d > 0
+                    && let Ok(c_n) = u128::try_from(pos.contract_num)
+                    && c_n > 0
+                    && pos.lot_size > 0
+                    && let Some(lot_cn) = u128::from(pos.lot_size).checked_mul(c_n)
+                {
+                    let exec_per_lot = U256::mul_u128(lot_cn, price_ticks);
+                    let q = pos.quantity_lots.unsigned_abs();
+                    let is_sell = pos.quantity_lots > 0;
+                    let diff = price_ticks.abs_diff(pos.mark_price_ticks);
+                    let favorable = (is_sell && price_ticks > pos.mark_price_ticks)
+                        || (!is_sell && price_ticks < pos.mark_price_ticks);
+                    let a_u256 = U256::mul_u128(lot_cn, diff);
+                    let scan_hi = bound_hi.min(k.saturating_add(64));
+                    let mut rejects = 0_u32;
+                    let mut found: Option<u64> = None;
+                    let mut stop_at: Option<u64> = None;
+                    for kp in (k + 1)..=scan_hi {
+                        let eval_opt = (|| -> Option<bool> {
+                            let kp_i = i128::from(kp);
+                            let units_kp = kp_i.checked_mul(i128::from(pos.lot_size))?;
+                            let _units_cn = units_kp.checked_mul(pos.contract_num)?;
+                            let rem_kp = u128::from(q - kp);
+                            if rem_kp > 0 {
+                                let rem_i = i128::try_from(rem_kp).ok()?;
+                                let qty_units = rem_i.checked_mul(i128::from(pos.lot_size))?;
+                                let mark_i = i128::try_from(pos.mark_price_ticks).ok()?;
+                                let _qty_mark = qty_units.checked_mul(mark_i)?;
+                            }
+                            let notional_kp = lm
+                                .e_u256
+                                .mul_u256_u128(rem_kp)?
+                                .div_round_u128(lm.c_d, RoundingMode::Up)
+                                .ok()?;
+                            let pos_req_kp = U256::mul_u128(notional_kp, lm.r_n)
+                                .div_round_u128(lm.r_d, RoundingMode::Up)
+                                .ok()?;
+                            let tot_req =
+                                base_other_req.checked_add(i128::try_from(pos_req_kp).ok()?)?;
+
+                            let (eg_u256, _) = exec_per_lot
+                                .mul_u256_u128(u128::from(kp))?
+                                .div_rem_u128(lm.c_d)
+                                .ok()?;
+                            if eg_u256.hi != 0 || i128::try_from(eg_u256.lo).is_err() {
+                                return None;
+                            }
+                            let fee_kp = eg_u256
+                                .mul_u256_u128(f_n)?
+                                .div_round_u128(f_d, RoundingMode::Up)
+                                .ok()?;
+                            let fee_i = i128::try_from(fee_kp).ok()?;
+                            let pnl_vs_mark = if diff == 0 {
+                                0_i128
+                            } else if favorable {
+                                let (q_pnl, _) = a_u256
+                                    .mul_u256_u128(u128::from(kp))?
+                                    .div_rem_u128(lm.c_d)
+                                    .ok()?;
+                                if q_pnl.hi != 0 {
+                                    return None;
+                                }
+                                i128::try_from(q_pnl.lo).ok()?
+                            } else {
+                                let q_pnl = a_u256
+                                    .mul_u256_u128(u128::from(kp))?
+                                    .div_round_u128(lm.c_d, RoundingMode::Up)
+                                    .ok()?;
+                                i128::try_from(q_pnl).ok()?.checked_neg()?
+                            };
+                            let col_delta = pnl_vs_mark.checked_sub(fee_i)?;
+                            let cand_col = proj_collateral.checked_add(col_delta)?;
+                            let margin_ok = cand_col >= tot_req;
+                            let released_cash =
+                                kp_i.checked_mul(pos.estimated_cash_release_per_lot)?;
+                            let cash_delta = released_cash.checked_add(col_delta)?;
+                            let cand_cash = proj_cash.checked_add(cash_delta)?;
+                            let cash_ok = cand_cash >= 0;
+                            Some(margin_ok && cash_ok)
+                        })();
+                        match eval_opt {
+                            Some(true) | None => {
+                                found = Some(kp);
+                                break;
+                            }
+                            Some(false) => {
+                                rejects += 1;
+                                if rejects >= LINEAR_SCAN_PER_EVAL {
+                                    rejects = 0;
+                                    *evals_used += 1;
+                                    if *evals_used >= eval_limit {
+                                        stop_at = (kp < bound_hi).then_some(kp + 1);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(hit) = found {
+                        Some(hit)
+                    } else if *evals_used >= eval_limit {
+                        stop_at
+                    } else {
+                        (scan_hi < bound_hi).then_some(scan_hi + 1)
+                    }
+                } else {
+                    Some(k + 1)
+                };
+                Some(scan_next?)
             } else {
-                let k_mm = model.next_margin_drop_k(pos, target, k, bound_hi);
+                let k_mm = model
+                    .next_margin_drop_k(pos, target, k, bound_hi)
+                    .map(|km| km.max(k + 1));
                 let k_pnl = next_pnl_increase_k_ctx(&mut ctx.pnl_step, k, bound_hi);
                 Some(min_some(k_mm, k_pnl)?)
             }
@@ -4319,6 +4894,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
         &ev_lo,
         lo,
         upper,
+        price_ticks,
         proj_cash,
         proj_collateral,
         base_other_req,
@@ -4390,6 +4966,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
                         &ev1,
                         k,
                         upper,
+                        price_ticks,
                         proj_cash,
                         proj_collateral,
                         base_other_req,
@@ -4441,6 +5018,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
                                 &ev2,
                                 k,
                                 upper,
+                                price_ticks,
                                 proj_cash,
                                 proj_collateral,
                                 base_other_req,
@@ -4533,6 +5111,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
                 &ev,
                 k,
                 upper,
+                price_ticks,
                 proj_cash,
                 proj_collateral,
                 base_other_req,
@@ -4568,7 +5147,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
             } else {
                 raw_mid
             };
-            if mid >= bk {
+            if mid < raw_mid || mid >= bk {
                 mid = raw_mid;
             }
             if mid <= k_reached {
@@ -4630,6 +5209,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
                     &ev,
                     k,
                     walk_hi,
+                    price_ticks,
                     proj_cash,
                     proj_collateral,
                     base_other_req,
@@ -4683,8 +5263,13 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
         for &(num, den) in &SAMPLE_FRACS {
             let raw = k_start + ((u128::from(span) * num) / den) as u64;
             let mut s = raw.clamp(k_start + 1, hi);
-            if snap_adverse && s < hi {
-                s = model.next_margin_drop_k(&pos, target, s, hi).unwrap_or(s);
+            if snap_adverse
+                && s < hi
+                && let Some(next_s) = model.next_margin_drop_k(&pos, target, s, hi)
+                && next_s > s
+                && next_s <= hi
+            {
+                s = next_s;
             }
             if !grid[..grid_len].contains(&s) {
                 grid[grid_len] = s;
@@ -4725,6 +5310,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
             &ev,
             k,
             upper,
+            price_ticks,
             proj_cash,
             proj_collateral,
             base_other_req,
@@ -4795,7 +5381,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
         } else {
             raw_mid
         };
-        if mid >= bk {
+        if mid < raw_mid || mid >= bk {
             mid = raw_mid;
         }
         if mid <= k_reached {
@@ -4858,6 +5444,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
                 &ev,
                 k,
                 walk_hi,
+                price_ticks,
                 proj_cash,
                 proj_collateral,
                 base_other_req,
@@ -6069,6 +6656,48 @@ mod tests {
         assert!(
             checked_by_dir[0] >= 3_000 && checked_by_dir[1] >= 3_000 && checked_by_dir[2] >= 3_000,
             "checked_by_dir={checked_by_dir:?}"
+        );
+    }
+
+    #[test]
+    fn mod_inv_u128_exhaustive_and_large_modulus() {
+        assert_eq!(mod_inv_u128(1, 0), None);
+        assert_eq!(mod_inv_u128(5, 1), Some(0));
+        assert_eq!(mod_inv_u128(6, 9), None);
+        for m in 2_u128..=40 {
+            for a in 0..=m * 2 {
+                let g = gcd_u128(a, m);
+                let inv = mod_inv_u128(a, m);
+                if g == 1 {
+                    let x = inv.expect("coprime must have inverse");
+                    assert!(x < m);
+                    assert_eq!((a * x) % m, 1, "a={a} m={m} x={x}");
+                } else {
+                    assert_eq!(inv, None, "non-coprime a={a} m={m}");
+                }
+            }
+        }
+        // Large u128 modulus (> 2^66) without overflow.
+        let m_big = 1_000_000_000_000_000_000_007_u128;
+        let a_big = 27_000_000_000_000_000_001_u128;
+        let inv = mod_inv_u128(a_big, m_big).unwrap();
+        let (_, check) = U256::mul_u128(a_big, inv).div_rem_u128(m_big).unwrap();
+        assert_eq!(check, 1);
+    }
+
+    #[test]
+    fn issue_112_default_scratch_and_small_frame_buffer_capacity() {
+        let default_scratch = LiquidationScratch::default();
+        assert!(default_scratch.euclid_frames_buf.capacity() >= 192);
+
+        let mut small_frames = Vec::with_capacity(4);
+        assert_eq!(small_frames.capacity(), 4);
+        let hit = min_k_with_mod_in_range(1, 500_000, 7, 1_000_003, 1, 2, &mut small_frames);
+        assert_eq!(hit, Some(428_573));
+        assert!(
+            small_frames.capacity() >= 192,
+            "cap={}",
+            small_frames.capacity()
         );
     }
 }

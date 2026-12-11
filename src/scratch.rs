@@ -89,7 +89,7 @@ pub(crate) struct EuclidModFrame {
 ///
 /// Internal vectors are `.clear()`ed between accounts while retaining heap capacity, delivering
 /// `0` heap allocations after warm-up on native `MarginModel`s.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct LiquidationScratch {
     /// Scratch working copy of the account's open positions.
     pub positions_buf: Vec<PositionSnapshot>,
@@ -172,5 +172,28 @@ impl LiquidationScratch {
     #[must_use]
     pub fn pro_rata_levels_capacity(&self) -> usize {
         self.pro_rata_levels_buf.capacity()
+    }
+}
+
+impl Default for LiquidationScratch {
+    /// Allocates an empty workspace with the Euclid frame buffer pre-reserved for zero-allocation
+    /// cold Euclid calls (`#112`).
+    fn default() -> Self {
+        Self {
+            positions_buf: Vec::new(),
+            ranked_buf: Vec::new(),
+            intents_buf: Vec::new(),
+            due_accounts_buf: Vec::new(),
+            saved_qty_buf: Vec::new(),
+            adl_candidates: Vec::new(),
+            adl_order_buf: Vec::new(),
+            adl_keys_buf: Vec::new(),
+            adl_matches_buf: Vec::new(),
+            pro_rata_legs_buf: Vec::new(),
+            pro_rata_levels_buf: Vec::new(),
+            pro_rata_contexts_buf: Vec::new(),
+            depth_cursors_buf: Vec::new(),
+            euclid_frames_buf: Vec::with_capacity(192),
+        }
     }
 }
