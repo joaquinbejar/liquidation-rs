@@ -196,6 +196,8 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
 
         let mut remaining_asset_lots = entry.available_lots;
         let levels = book.opposite_levels(entry.asset_id, true);
+        let k_min = entry.min_lot.div_ceil(entry.lot_size);
+        let mut repeat_price_cache: Option<RepeatPriceCache> = None;
 
         for level in levels.iter().take(max_levels) {
             let rem_mm = mm_balance.max(0);
@@ -217,10 +219,20 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
                 continue;
             }
 
-            let k_min = entry.min_lot.div_ceil(entry.lot_size);
             let k_max = grid_max / entry.lot_size;
             let price_i = i128::try_from(level.price_ticks)
                 .map_err(|_| LiquidationError::ArithmeticOverflow)?;
+
+            // O(1) fast-skip for consecutive same-price thin levels when cash is already covered
+            // and this price has already been proven infeasible for collateral gain up to `k_max`.
+            if rem_cash == 0
+                && entry.credited_collateral_per_lot > 0
+                && let Some(ref cache) = repeat_price_cache
+                && cache.price_ticks == level.price_ticks
+                && k_max <= cache.max_infeasible_k
+            {
+                continue;
+            }
 
             let ctx = LevelCtx {
                 lot_size: entry.lot_size,
@@ -242,29 +254,57 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
             } else if entry.credited_collateral_per_lot <= 0 {
                 max_col_gain > 0
             } else {
-                let s = compute_col_slope(
-                    price_i,
-                    entry.contract_num,
-                    entry.contract_den,
-                    taker_fee_num,
-                    taker_fee_den,
-                    entry.credited_collateral_per_lot,
-                );
-                if max_col_gain > 0 {
-                    slope = Some(s);
-                    true
-                } else if !s.positive {
-                    false
-                } else {
-                    k_pos = match s.first_k_at_least(1, k_min, k_max, entry.lot_size)? {
-                        Some(k_pos_lo) => find_k_col_gain_at_least(&ctx, 1, k_pos_lo, k_max)?,
-                        None => None,
-                    };
-                    let found = k_pos.is_some();
-                    if found {
-                        slope = Some(s);
+                let cache = match repeat_price_cache {
+                    Some(ref mut cache) if cache.price_ticks == level.price_ticks => cache,
+                    _ => {
+                        let s = compute_col_slope(
+                            price_i,
+                            entry.contract_num,
+                            entry.contract_den,
+                            taker_fee_num,
+                            taker_fee_den,
+                            entry.credited_collateral_per_lot,
+                        );
+                        repeat_price_cache.insert(RepeatPriceCache {
+                            price_ticks: level.price_ticks,
+                            max_infeasible_k: k_min.saturating_sub(1),
+                            slope: s,
+                            first_pos_k: None,
+                        })
                     }
-                    found
+                };
+
+                if !cache.slope.positive {
+                    cache.max_infeasible_k = cache.max_infeasible_k.max(k_max);
+                    false
+                } else if k_max <= cache.max_infeasible_k {
+                    false
+                } else if max_col_gain > 0 {
+                    slope = Some(cache.slope);
+                    true
+                } else if let Some(kp) = cache.first_pos_k {
+                    k_pos = Some(kp);
+                    slope = Some(cache.slope);
+                    true
+                } else {
+                    let search_min = k_min.max(cache.max_infeasible_k.saturating_add(1));
+                    k_pos =
+                        match cache
+                            .slope
+                            .first_k_at_least(1, search_min, k_max, entry.lot_size)?
+                        {
+                            Some(k_pos_lo) => find_k_col_gain_at_least(&ctx, 1, k_pos_lo, k_max)?,
+                            None => None,
+                        };
+                    if let Some(kp) = k_pos {
+                        cache.first_pos_k = Some(kp);
+                        cache.max_infeasible_k = kp.saturating_sub(1);
+                        slope = Some(cache.slope);
+                        true
+                    } else {
+                        cache.max_infeasible_k = k_max;
+                        false
+                    }
                 }
             };
 
@@ -692,10 +732,19 @@ fn find_k_col_gain_at_least_with_budget(
     }
 }
 
+#[derive(Clone, Copy)]
 struct ColSlope {
     positive: bool,
     num: [u128; 4],
     den: [u128; 4],
+}
+
+#[derive(Clone, Copy)]
+struct RepeatPriceCache {
+    price_ticks: u128,
+    max_infeasible_k: u64,
+    slope: ColSlope,
+    first_pos_k: Option<u64>,
 }
 
 fn compute_col_slope(
