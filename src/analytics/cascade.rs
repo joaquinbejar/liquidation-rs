@@ -894,8 +894,17 @@ pub fn simulate_cascade(
         })
         .collect();
 
-    let mut bid_cursor = 0_usize;
-    let mut ask_cursor = 0_usize;
+    let bid_first_nonzero = bid_book
+        .iter()
+        .position(|l| l.initial_qty > 0.0)
+        .unwrap_or(bid_book.len());
+    let ask_first_nonzero = ask_book
+        .iter()
+        .position(|l| l.initial_qty > 0.0)
+        .unwrap_or(ask_book.len());
+
+    let mut bid_cursor = bid_first_nonzero;
+    let mut ask_cursor = ask_first_nonzero;
     let mut long_cursor = 0_usize;
     let mut short_cursor = 0_usize;
     let mut queues = WatchQueues::new(always_watch, accounts.len());
@@ -1201,8 +1210,8 @@ pub fn simulate_cascade(
 
         current_mark = next_mark;
         if book.replenishment_rate > 0.0 {
-            bid_cursor = 0;
-            ask_cursor = 0;
+            bid_cursor = bid_first_nonzero;
+            ask_cursor = ask_first_nonzero;
         }
 
         if !current_mark.is_finite() {
