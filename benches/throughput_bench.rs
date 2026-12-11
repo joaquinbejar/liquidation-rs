@@ -1891,7 +1891,7 @@ fn main() {
         }
     ));
     assert!(
-        adv_plan.evals_used >= 1_000,
+        adv_plan.evals_used <= 2_000,
         "adv hoisted evals={}",
         adv_plan.evals_used
     );
@@ -1915,6 +1915,92 @@ fn main() {
                     black_box(&c8_cfg),
                     &adv_model,
                     &adv_book,
+                    &mut affine_scratch,
+                )
+                .unwrap(),
+            );
+        },
+    ));
+
+    let mut p1_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: 111_142_857,
+        mark_price_ticks: 1_000_000_007,
+        index_price_ticks: 1_000_000_007,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 1_000_000,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (p1_im, p1_mm) = c8_model.position_margin(&p1_pos).unwrap();
+    p1_pos.initial_margin = p1_im;
+    p1_pos.maintenance_margin = p1_mm;
+    let p1_snap = AccountSnapshot::new(1_000_000_000_000, p1_mm - 1, p1_mm - 1, p1_im, p1_mm);
+    let p1_levels = [LiquidityLevel {
+        price_ticks: 1_000_000_008,
+        qty_lots: 3_000_000,
+    }];
+    let p1_book = SliceBook { levels: &p1_levels };
+    let p1_positions = [p1_pos];
+    let p1_cfg = CloseoutConfig {
+        max_search_evals: 1_000,
+        ..c8_cfg
+    };
+    let p1_plan = plan_closeout_with_scratch(
+        12,
+        7,
+        1,
+        0,
+        &p1_snap,
+        None,
+        &p1_positions,
+        &[],
+        &p1_cfg,
+        &c8_model,
+        &p1_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(p1_plan.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(p1_plan.intents_count, 1);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 1_000_000,
+            limit_ticks: 1_000_000_008,
+            ..
+        }
+    ));
+    assert!(
+        p1_plan.evals_used <= 1_000,
+        "p1 gap1 evals={}",
+        p1_plan.evals_used
+    );
+    let p1_evals_used = p1_plan.evals_used;
+    rows.push(measure(
+        "stepped_book_sweep_affine_band_r10_1_p1_gap1_budget1k",
+        1,
+        64,
+        2_000,
+        || {
+            let _ = black_box(
+                plan_closeout_with_scratch(
+                    12,
+                    7,
+                    1,
+                    0,
+                    black_box(&p1_snap),
+                    None,
+                    black_box(&p1_positions),
+                    &[],
+                    black_box(&p1_cfg),
+                    &c8_model,
+                    &p1_book,
                     &mut affine_scratch,
                 )
                 .unwrap(),
@@ -2917,6 +3003,6 @@ fn main() {
     }
     println!();
     println!(
-        "c4_b32_lots = {c4_b32_lots}, C8 evals_used = {c8_evals_used}, C11 evals_used = {c11_evals_used}, N8-1 evals_used = {n8_evals_used}, R9-1 evals_used = {r9_evals_used}, hoisted_adverse evals_used = {adv_evals_used}"
+        "c4_b32_lots = {c4_b32_lots}, C8 evals_used = {c8_evals_used}, C11 evals_used = {c11_evals_used}, N8-1 evals_used = {n8_evals_used}, R9-1 evals_used = {r9_evals_used}, hoisted_adverse evals_used = {adv_evals_used}, R10-1 P1 gap1 evals_used = {p1_evals_used}"
     );
 }

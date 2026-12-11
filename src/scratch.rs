@@ -76,6 +76,15 @@ pub struct AdlRankingKey {
     pub cand_idx: u32,
 }
 
+/// Reusable stack frame for the `O(log modulus)` modular-range Euclid solver
+/// stored in [`LiquidationScratch::euclid_frames_buf`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EuclidModFrame {
+    pub(crate) m: u128,
+    pub(crate) s: u128,
+    pub(crate) l: u128,
+}
+
 /// Reusable scratch buffers passed into batch, per-account, and ADL planners (`design/architecture.md` §4).
 ///
 /// Internal vectors are `.clear()`ed between accounts while retaining heap capacity, delivering
@@ -108,6 +117,8 @@ pub struct LiquidationScratch {
     pub(crate) pro_rata_contexts_buf: Vec<ProRataLegContext<'static>>,
     /// Reusable per-`(instrument_id, CloseSide)` book depth cursors sharing liquidity across duplicate rows.
     pub(crate) depth_cursors_buf: Vec<BookDepthCursor>,
+    /// Reusable frame buffer for `min_k_with_mod_in_range` (`O(log modulus)` Euclid solver).
+    pub(crate) euclid_frames_buf: Vec<EuclidModFrame>,
 }
 
 impl LiquidationScratch {
@@ -128,6 +139,7 @@ impl LiquidationScratch {
             pro_rata_levels_buf: Vec::with_capacity(positions_cap.saturating_mul(4)),
             pro_rata_contexts_buf: Vec::with_capacity(positions_cap),
             depth_cursors_buf: Vec::with_capacity(positions_cap),
+            euclid_frames_buf: Vec::with_capacity(192),
         }
     }
 
@@ -147,6 +159,7 @@ impl LiquidationScratch {
         self.pro_rata_levels_buf.clear();
         self.pro_rata_contexts_buf.clear();
         self.depth_cursors_buf.clear();
+        self.euclid_frames_buf.clear();
     }
 
     /// Returns the number of book depth levels currently cached in the `ProRataPortfolio` scratch buffer.

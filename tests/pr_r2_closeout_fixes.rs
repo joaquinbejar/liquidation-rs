@@ -445,7 +445,7 @@ fn issue_4_n1_stage3_progress_preserved_and_stage2_survives_budget_exhausted() {
         &[p_big],
         &wf,
         &cfg(sweep(CloseoutTarget::Maintenance), 2, true, 0),
-        &inner,
+        &non_mono,
         &progress_book,
         &mut scratch,
     )

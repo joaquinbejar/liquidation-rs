@@ -1108,7 +1108,7 @@ fn issue_8_endpoint_checks_uncounted_fallback_at_cap_and_truncate_on_budget_exha
         &[p_big],
         &wf,
         &c_trunc,
-        &m,
+        &non_mono,
         &lvl_book_lvl0_exhaust,
         &mut scratch,
     )
@@ -1161,7 +1161,7 @@ fn issue_8_endpoint_checks_uncounted_fallback_at_cap_and_truncate_on_budget_exha
         &[p_big],
         &wf,
         &c_trunc,
-        &m,
+        &non_mono,
         &lvl_book_small,
         &mut scratch,
     )
