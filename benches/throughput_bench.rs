@@ -1499,6 +1499,104 @@ fn main() {
         },
     ));
 
+    // Favourable-price AffineBand SteppedBookSweep (issue #96 / C8, 1/1M, budget 1e6).
+    let c8_model = PerPositionLinearModel::new(
+        [],
+        LinearInstrumentRates {
+            im_rate_num: 54,
+            mm_rate_num: 27,
+            rate_den: 10_000,
+        },
+    )
+    .unwrap();
+    let mut c8_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: 20_000_000,
+        mark_price_ticks: 1_000_000,
+        index_price_ticks: 1_000_000,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 1_000_000,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (c8_im, c8_mm) = c8_model.position_margin(&c8_pos).unwrap();
+    c8_pos.initial_margin = c8_im;
+    c8_pos.maintenance_margin = c8_mm;
+    let c8_snap = AccountSnapshot::new(1_000_000_000_000, c8_mm - 3, c8_mm - 3, c8_im, c8_mm);
+    let c8_levels = [LiquidityLevel {
+        price_ticks: 1_000_001,
+        qty_lots: 20_000_000,
+    }];
+    let c8_book = SliceBook { levels: &c8_levels };
+    let c8_positions = [c8_pos];
+    let c8_cfg = CloseoutConfig {
+        taker_fee_num: 27,
+        taker_fee_den: 10_000,
+        max_search_evals: 1_000_000,
+        ..affine_r5_p3_cfg
+    };
+    let c8_plan = plan_closeout_with_scratch(
+        7,
+        7,
+        1,
+        0,
+        &c8_snap,
+        None,
+        &c8_positions,
+        &[],
+        &c8_cfg,
+        &c8_model,
+        &c8_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(c8_plan.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(c8_plan.intents_count, 1);
+    assert!(
+        c8_plan.evals_used <= 3_000,
+        "C8 evals={}",
+        c8_plan.evals_used
+    );
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 4_000_000,
+            limit_ticks: 1_000_001,
+            ..
+        }
+    ));
+    let c8_evals_used = c8_plan.evals_used;
+    rows.push(measure(
+        "stepped_book_sweep_affine_band_c8_favorable_1m_budget1e6",
+        1,
+        4,
+        1_000,
+        || {
+            let _ = black_box(
+                plan_closeout_with_scratch(
+                    7,
+                    7,
+                    1,
+                    0,
+                    black_box(&c8_snap),
+                    None,
+                    black_box(&c8_positions),
+                    &[],
+                    black_box(&c8_cfg),
+                    &c8_model,
+                    &c8_book,
+                    &mut affine_scratch,
+                )
+                .unwrap(),
+            );
+        },
+    ));
+
     // InsuranceFund earmark update & rolling draw+insert across load 0.50 and load 0.75
     // (8,192 / 65,536 / 1,048,576 primary slots under 2-choice 8-slot buckets + overflow_count + AVL overflow tree #44/#88).
     const LARGE_BALANCE: i128 = 1_000_000_000_000_000_000_000;
@@ -2350,6 +2448,122 @@ fn main() {
         },
     ));
 
+    // Prefix lookup scaling: all_equal vs alternating vs distinct slippage limits (#93).
+    for (level_count, labels) in [
+        (
+            64_usize,
+            [
+                "pro_rata_portfolio_flat_r128_l64_all_equal",
+                "pro_rata_portfolio_flat_r128_l64_alternating",
+                "pro_rata_portfolio_flat_r128_l64_distinct",
+            ],
+        ),
+        (
+            256_usize,
+            [
+                "pro_rata_portfolio_flat_r128_l256_all_equal",
+                "pro_rata_portfolio_flat_r128_l256_alternating",
+                "pro_rata_portfolio_flat_r128_l256_distinct",
+            ],
+        ),
+    ] {
+        let levels: Vec<LiquidityLevel> = (0..level_count as u128)
+            .map(|i| LiquidityLevel {
+                price_ticks: 10_000 - i,
+                qty_lots: 10,
+            })
+            .collect();
+        let pr_book = SliceBook { levels: &levels };
+        let prefix_cfg = CloseoutConfig {
+            policy: CloseoutPolicy::ProRataPortfolio {
+                target: CloseoutTarget::Flat,
+                non_monotone_grid_steps: 16,
+            },
+            reference_mode: ReferencePriceMode::Index,
+            max_slippage_num: 0,
+            max_slippage_den: 100,
+            max_levels: 512,
+            taker_fee_num: 0,
+            taker_fee_den: 1,
+            max_search_evals: 64,
+            allow_non_monotone_fallback: true,
+            tif: CloseTimeInForce::Ioc,
+        };
+        let prefix_snap = AccountSnapshot::new(0, 100, 100, 128 * 2_000, 128 * 1_000);
+        for (mode, label) in labels.iter().enumerate() {
+            let positions: Vec<PositionSnapshot> = (0..128_usize)
+                .map(|i| {
+                    let px = match mode {
+                        0 => 9_950,
+                        1 => 9_940 + ((i % 4) as u128) * 10,
+                        _ => 9_850 + (i as u128),
+                    };
+                    PositionSnapshot {
+                        instrument_id: 1,
+                        quantity_lots: 1,
+                        mark_price_ticks: px,
+                        index_price_ticks: px,
+                        tick_size: 1,
+                        contract_num: 1,
+                        contract_den: 1,
+                        lot_size: 1,
+                        initial_margin: 2_000,
+                        maintenance_margin: 1_000,
+                        estimated_cash_release_per_lot: 0,
+                        delta_notional: 10_000,
+                        estimated_slippage_bps: 0,
+                    }
+                })
+                .collect();
+            let mut prefix_scratch = LiquidationScratch::with_capacity(128, 256, 8);
+            let plan = plan_closeout_with_scratch(
+                3,
+                7,
+                1,
+                0,
+                &prefix_snap,
+                None,
+                &positions,
+                &[],
+                &prefix_cfg,
+                &pr_model,
+                &pr_book,
+                &mut prefix_scratch,
+            )
+            .unwrap();
+            assert_eq!(plan.outcome, CloseoutOutcome::TargetMet, "{label}");
+            assert_eq!(plan.intents_count, 128, "{label}");
+            assert_eq!(prefix_scratch.pro_rata_levels_len(), level_count, "{label}");
+            pr_scratch_stats.push((
+                label,
+                128,
+                level_count,
+                prefix_scratch.pro_rata_levels_len(),
+                prefix_scratch.pro_rata_levels_capacity(),
+                prefix_scratch.pro_rata_levels_len() * core::mem::size_of::<LiquidityLevel>(),
+            ));
+            rows.push(measure(label, 1, 4, 1_000, || {
+                let _ = black_box(
+                    plan_closeout_with_scratch(
+                        3,
+                        7,
+                        1,
+                        0,
+                        black_box(&prefix_snap),
+                        None,
+                        black_box(&positions),
+                        &[],
+                        black_box(&prefix_cfg),
+                        &pr_model,
+                        &pr_book,
+                        &mut prefix_scratch,
+                    )
+                    .unwrap(),
+                );
+            }));
+        }
+    }
+
     println!(
         "| Benchmark | Batch | Batch p50 (ns) | Batch p95 (ns) | Batch p99 (ns) | Batch p99.9 (ns) | Mean (ns) | Throughput |"
     );
@@ -2376,4 +2590,6 @@ fn main() {
     for (name, r, l, len, cap, bytes) in pr_scratch_stats {
         println!("| {name} | {r} | {l} | {len} | {cap} | {bytes} |");
     }
+    println!();
+    println!("C8 favorable 1/1M evals_used = {c8_evals_used}");
 }

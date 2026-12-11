@@ -28,7 +28,10 @@ pub(crate) struct BookDepthCursor {
     pub(crate) used_lots_at_level: u64,
     pub(crate) level_start: usize,
     pub(crate) level_len: usize,
-    pub(crate) last_limit: Option<(u128, usize)>,
+    pub(crate) is_price_ordered: bool,
+    pub(crate) limit_cache: [(u128, usize); 4],
+    pub(crate) limit_cache_len: u8,
+    pub(crate) limit_cache_next: u8,
 }
 
 /// Precomputed per-position metadata and slice indices into [`LiquidationScratch::pro_rata_levels_buf`]

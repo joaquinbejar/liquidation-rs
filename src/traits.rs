@@ -168,9 +168,10 @@ pub enum SingleLegStepCertificate {
 ///
 /// Custom wrapper types that delegate to an inner `MarginModel` must forward all optional hooks
 /// (`single_leg_monotone_for_position`, `single_leg_margin_only_monotone`,
-/// `single_leg_step_certificate`, `is_additive_per_position`, `position_margin`, and
-/// `position_maintenance_margin`) — or use `&M` / `Box<M>` directly — to preserve `O(1)`
-/// additive and position-indexed fast paths.
+/// `single_leg_step_certificate`, `is_additive_per_position`, `position_margin`,
+/// `position_maintenance_margin`, `exact_single_leg_cure_bounds`, `supports_next_margin_drop`,
+/// and `next_margin_drop_k`) — or use `&M` / `Box<M>` directly — to preserve `O(1)`
+/// additive, exact-bounds, and position-indexed fast paths.
 pub trait MarginModel {
     /// Computes `(initial_margin, maintenance_margin)` in quote quanta across `positions`.
     ///
@@ -295,6 +296,13 @@ pub trait MarginModel {
         None
     }
 
+    /// Returns `true` when [`Self::next_margin_drop_k`] is genuinely implemented and returning
+    /// `None` mathematically proves no strict target-margin drop exists within `(k, close_cap]`.
+    #[inline]
+    fn supports_next_margin_drop(&self) -> bool {
+        false
+    }
+
     /// Given current close lot count `k < close_cap` for `pos`, returns the smallest
     /// `k_next` in `(k + 1)..=close_cap` at which the position's target margin requirement
     /// (`Initial` or `Maintenance`) strictly drops by at least 1 quote quantum relative to
@@ -395,6 +403,11 @@ impl<M: MarginModel + ?Sized> MarginModel for &M {
         base_other_req: i128,
     ) -> Option<Option<(u64, u64, Option<u64>)>> {
         (*self).exact_single_leg_cure_bounds(ctx, pos_index, price_ticks, close_cap, base_other_req)
+    }
+
+    #[inline]
+    fn supports_next_margin_drop(&self) -> bool {
+        (*self).supports_next_margin_drop()
     }
 
     #[inline]
@@ -499,6 +512,11 @@ impl<M: MarginModel + ?Sized> MarginModel for Box<M> {
             close_cap,
             base_other_req,
         )
+    }
+
+    #[inline]
+    fn supports_next_margin_drop(&self) -> bool {
+        (**self).supports_next_margin_drop()
     }
 
     #[inline]
@@ -1394,6 +1412,11 @@ impl MarginModel for PerPositionLinearModel {
             _ => None,
         };
         Some(Some((lo, upper, k_cert)))
+    }
+
+    #[inline]
+    fn supports_next_margin_drop(&self) -> bool {
+        true
     }
 
     fn next_margin_drop_k(

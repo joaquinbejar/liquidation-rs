@@ -812,7 +812,10 @@ fn init_depth_cursors(scratch: &mut LiquidationScratch) {
                 used_lots_at_level: 0,
                 level_start: 0,
                 level_len: 0,
-                last_limit: None,
+                is_price_ordered: false,
+                limit_cache: [(0, 0); 4],
+                limit_cache_len: 0,
+                limit_cache_next: 0,
             });
         }
     }
@@ -2524,6 +2527,98 @@ fn analytic_cure_estimate_k(
     k_est.clamp(lo, upper)
 }
 
+#[derive(Clone, Copy)]
+enum PnlStep {
+    FlatOrAdverse,
+    Favorable { a: U256, c_d: u128 },
+    FavorableOverflow,
+}
+
+#[inline]
+fn favorable_pnl_step(pos: &PositionSnapshot, price_ticks: u128) -> PnlStep {
+    let is_sell = pos.quantity_lots > 0;
+    let favorable = (is_sell && price_ticks > pos.mark_price_ticks)
+        || (!is_sell && price_ticks < pos.mark_price_ticks);
+    if !favorable {
+        return PnlStep::FlatOrAdverse;
+    }
+    let price_diff = price_ticks.abs_diff(pos.mark_price_ticks);
+    let Ok(c_n) = u128::try_from(pos.contract_num) else {
+        return PnlStep::FavorableOverflow;
+    };
+    let Ok(c_d) = u128::try_from(pos.contract_den) else {
+        return PnlStep::FavorableOverflow;
+    };
+    if pos.lot_size == 0 || c_n == 0 || c_d == 0 {
+        return PnlStep::FavorableOverflow;
+    }
+    let Some(a) = U256::mul_u128(u128::from(pos.lot_size), c_n).mul_u256_u128(price_diff) else {
+        return PnlStep::FavorableOverflow;
+    };
+    PnlStep::Favorable { a, c_d }
+}
+
+#[inline]
+fn pnl_k_rem(k: u64, a: U256, c_d: u128) -> Option<u128> {
+    let (_, a_mod) = a.div_rem_u128(c_d).ok()?;
+    let (_, rem) = U256::mul_u128(u128::from(k), a_mod)
+        .div_rem_u128(c_d)
+        .ok()?;
+    Some(rem)
+}
+
+#[inline]
+fn next_pnl_increase_k(pnl_step: &PnlStep, k: u64, bound_hi: u64) -> Option<u64> {
+    if k >= bound_hi {
+        return None;
+    }
+    match *pnl_step {
+        PnlStep::FlatOrAdverse => None,
+        PnlStep::FavorableOverflow => Some(k + 1),
+        PnlStep::Favorable { a, c_d } => {
+            if a >= U256::from_u128(c_d) {
+                return Some(k + 1);
+            }
+            let Some(rem) = pnl_k_rem(k, a, c_d) else {
+                return Some(k + 1);
+            };
+            let need = c_d - rem;
+            let delta_k = need.div_ceil(a.lo);
+            let rem_span = u128::from(bound_hi - k);
+            (delta_k <= rem_span).then_some(k + delta_k as u64)
+        }
+    }
+}
+
+#[inline]
+const fn min_some(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x < y { x } else { y }),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+#[inline]
+fn u256_ceil_div_delta_k(num: U256, den: U256, max_delta: u64) -> Option<u64> {
+    if den.is_zero() || num.is_zero() {
+        return Some(1);
+    }
+    let Ok((q, r)) = num.div_rem_u256(den) else {
+        return Some(1);
+    };
+    let q_ceil = if !r.is_zero() {
+        q.checked_add(U256::ONE)?
+    } else {
+        q
+    };
+    if q_ceil.hi != 0 {
+        return None;
+    }
+    let dk = u64::try_from(q_ceil.lo).ok()?;
+    (dk <= max_delta).then_some(dk.max(1))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn advance_or_prune_affine_k<M: MarginModel + ?Sized>(
@@ -2531,7 +2626,7 @@ fn advance_or_prune_affine_k<M: MarginModel + ?Sized>(
     k: u64,
     bound_hi: u64,
     proj_cash: i128,
-    adverse_or_flat_slip: bool,
+    price_ticks: u128,
     target: CloseoutTarget,
     pos: &PositionSnapshot,
     model: &M,
@@ -2539,267 +2634,64 @@ fn advance_or_prune_affine_k<M: MarginModel + ?Sized>(
     if k >= bound_hi {
         return None;
     }
-    if adverse_or_flat_slip {
-        if pos.estimated_cash_release_per_lot <= 0 && proj_cash.saturating_add(ev.cash_delta) < 0 {
-            return None;
-        }
-        if !ev.margin_ok {
-            let cur_pos_tm = match target {
-                CloseoutTarget::Maintenance => ev.new_pos_mm,
-                CloseoutTarget::Initial => ev.new_pos_im,
-                CloseoutTarget::Flat => 0,
-            };
-            if cur_pos_tm <= 0 {
-                return None;
-            }
-            if let Some(k_next) = model.next_margin_drop_k(pos, target, k, bound_hi) {
-                return Some(k_next);
-            }
-            // Distinguish "implemented and no drop in (k..=bound_hi]" from "hook not implemented".
-            let pos_q = pos.quantity_lots.unsigned_abs();
-            if bound_hi >= pos_q || model.next_margin_drop_k(pos, target, k, pos_q).is_some() {
-                return None;
-            }
-        }
-    }
-    Some(k + 1)
-}
+    let pnl_step = favorable_pnl_step(pos, price_ticks);
 
-#[allow(clippy::too_many_arguments)]
-fn bisect_verified_affine_cure<M: MarginModel + ?Sized>(
-    mut left: u64,
-    mut bk: u64,
-    pos_idx: usize,
-    price_ticks: u128,
-    proj_cash: i128,
-    proj_collateral: i128,
-    marks_known: bool,
-    target: CloseoutTarget,
-    additive: bool,
-    base_other_im: i128,
-    base_other_mm: i128,
-    adverse_or_flat_slip: bool,
-    pos: &PositionSnapshot,
-    config: &CloseoutConfig,
-    model: &M,
-    scratch: &mut LiquidationScratch,
-    evals_used: &mut u32,
-) -> Result<u64, LiquidationError> {
-    while left < bk {
-        let rem = config.max_search_evals.saturating_sub(*evals_used);
-        if rem == 0 {
-            break;
+    let k_margin_req = if !ev.margin_ok {
+        if model.supports_next_margin_drop() {
+            let k_mm = model.next_margin_drop_k(pos, target, k, bound_hi);
+            let k_pnl = next_pnl_increase_k(&pnl_step, k, bound_hi);
+            Some(min_some(k_mm, k_pnl)?)
+        } else {
+            Some(k + 1)
         }
-        if bk - left <= u64::from(rem) {
-            let mut scan_k = left;
-            while scan_k < bk {
-                let Some(ev) = eval_single_level_k_counted(
-                    pos_idx,
-                    scan_k,
-                    price_ticks,
-                    proj_cash,
-                    proj_collateral,
-                    marks_known,
-                    target,
-                    additive,
-                    base_other_im,
-                    base_other_mm,
-                    config,
-                    model,
-                    scratch,
-                    evals_used,
-                )?
-                else {
-                    return Ok(bk);
-                };
-                if ev.cures {
-                    return Ok(scan_k);
+    } else {
+        None
+    };
+
+    let k_cash_req = match proj_cash.checked_add(ev.cash_delta) {
+        Some(cash_after) if cash_after < 0 => {
+            let def = cash_after.unsigned_abs();
+            let rel = pos.estimated_cash_release_per_lot;
+            let max_delta = bound_hi - k;
+            match pnl_step {
+                PnlStep::FlatOrAdverse => {
+                    if rel <= 0 {
+                        return None;
+                    }
+                    let rel_u = rel as u128;
+                    let dk = def.div_ceil(rel_u);
+                    if dk > u128::from(max_delta) {
+                        return None;
+                    }
+                    Some(k + (dk as u64).max(1))
                 }
-                let Some(next_k) = advance_or_prune_affine_k(
-                    &ev,
-                    scan_k,
-                    bk - 1,
-                    proj_cash,
-                    adverse_or_flat_slip,
-                    target,
-                    pos,
-                    model,
-                ) else {
-                    return Ok(bk);
-                };
-                scan_k = next_k;
+                PnlStep::FavorableOverflow => Some(k + 1),
+                PnlStep::Favorable { a, c_d } => {
+                    let rel_u = if rel > 0 { rel as u128 } else { 0_u128 };
+                    let Some(rem) = pnl_k_rem(k, a, c_d) else {
+                        return Some(k_margin_req.unwrap_or(k + 1));
+                    };
+                    let Some(need) = U256::mul_u128(def, c_d).checked_sub(U256::from_u128(rem))
+                    else {
+                        return Some(k_margin_req.unwrap_or(k + 1));
+                    };
+                    let Some(slope_den) = a.checked_add(U256::mul_u128(rel_u, c_d)) else {
+                        return Some(k_margin_req.unwrap_or(k + 1));
+                    };
+                    let dk = u256_ceil_div_delta_k(need, slope_den, max_delta)?;
+                    Some(k + dk)
+                }
             }
-            return Ok(bk);
         }
-        let raw_mid = left + (bk - left) / 2;
-        let mid = if adverse_or_flat_slip && raw_mid < bk - 1 {
-            model
-                .next_margin_drop_k(pos, target, raw_mid, bk - 1)
-                .unwrap_or(raw_mid)
-        } else {
-            raw_mid
-        };
-        let Some(ev) = eval_single_level_k_counted(
-            pos_idx,
-            mid,
-            price_ticks,
-            proj_cash,
-            proj_collateral,
-            marks_known,
-            target,
-            additive,
-            base_other_im,
-            base_other_mm,
-            config,
-            model,
-            scratch,
-            evals_used,
-        )?
-        else {
-            break;
-        };
-        if ev.cures {
-            bk = mid;
-        } else if let Some(next_k) = advance_or_prune_affine_k(
-            &ev,
-            mid,
-            bk - 1,
-            proj_cash,
-            adverse_or_flat_slip,
-            target,
-            pos,
-            model,
-        ) {
-            left = next_k;
-        } else {
-            return Ok(bk);
-        }
-    }
-    Ok(bk)
-}
+        _ => None,
+    };
 
-#[allow(clippy::too_many_arguments)]
-fn probe_affine_probes<M: MarginModel + ?Sized>(
-    scan_left: &mut u64,
-    upper: u64,
-    close_cap: u64,
-    k0: u64,
-    k_cert: Option<u64>,
-    best_verified_k: &mut Option<u64>,
-    pos_idx: usize,
-    price_ticks: u128,
-    proj_cash: i128,
-    proj_collateral: i128,
-    marks_known: bool,
-    target: CloseoutTarget,
-    additive: bool,
-    base_other_im: i128,
-    base_other_mm: i128,
-    adverse_or_flat_slip: bool,
-    pos: &PositionSnapshot,
-    config: &CloseoutConfig,
-    model: &M,
-    scratch: &mut LiquidationScratch,
-    evals_used: &mut u32,
-) -> Result<Option<u64>, LiquidationError> {
-    if k0 >= *scan_left
-        && k0 <= upper
-        && k0 < close_cap
-        && *evals_used < config.max_search_evals
-        && let Some(ev0) = eval_single_level_k_counted(
-            pos_idx,
-            k0,
-            price_ticks,
-            proj_cash,
-            proj_collateral,
-            marks_known,
-            target,
-            additive,
-            base_other_im,
-            base_other_mm,
-            config,
-            model,
-            scratch,
-            evals_used,
-        )?
-    {
-        if ev0.cures {
-            if k0 == *scan_left {
-                return Ok(Some(k0));
-            }
-            *best_verified_k = Some(best_verified_k.map_or(k0, |b| b.min(k0)));
-        } else if let Some(next_k0) = advance_or_prune_affine_k(
-            &ev0,
-            k0,
-            upper,
-            proj_cash,
-            adverse_or_flat_slip,
-            target,
-            pos,
-            model,
-        ) {
-            if k0 == *scan_left {
-                *scan_left = next_k0;
-            } else if adverse_or_flat_slip
-                && !ev0.margin_ok
-                && next_k0 < close_cap
-                && *evals_used < config.max_search_evals
-                && let Some(ev0d) = eval_single_level_k_counted(
-                    pos_idx,
-                    next_k0,
-                    price_ticks,
-                    proj_cash,
-                    proj_collateral,
-                    marks_known,
-                    target,
-                    additive,
-                    base_other_im,
-                    base_other_mm,
-                    config,
-                    model,
-                    scratch,
-                    evals_used,
-                )?
-                && ev0d.cures
-            {
-                *best_verified_k = Some(best_verified_k.map_or(next_k0, |b| b.min(next_k0)));
-            }
-        } else if k0 == *scan_left {
-            return Ok(Some(u64::MAX));
-        }
+    match (k_margin_req, k_cash_req) {
+        (Some(km), Some(kc)) => Some(km.max(kc)),
+        (Some(km), None) => Some(km),
+        (None, Some(kc)) => Some(kc),
+        (None, None) => Some(k + 1),
     }
-
-    if best_verified_k.is_none_or(|b| b == close_cap)
-        && let Some(kc) = k_cert
-        && kc >= *scan_left
-        && kc <= upper
-        && kc < close_cap
-        && *evals_used < config.max_search_evals
-        && let Some(evc) = eval_single_level_k_counted(
-            pos_idx,
-            kc,
-            price_ticks,
-            proj_cash,
-            proj_collateral,
-            marks_known,
-            target,
-            additive,
-            base_other_im,
-            base_other_mm,
-            config,
-            model,
-            scratch,
-            evals_used,
-        )?
-        && evc.cures
-    {
-        if kc == *scan_left {
-            return Ok(Some(kc));
-        }
-        *best_verified_k = Some(best_verified_k.map_or(kc, |b| b.min(kc)));
-    }
-
-    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2897,13 +2789,6 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
     };
 
     let pos = scratch.positions_buf[pos_idx];
-    let adverse_or_flat_slip = if pos.quantity_lots > 0 {
-        price_ticks <= pos.mark_price_ticks
-    } else {
-        price_ticks >= pos.mark_price_ticks
-    };
-    let start_budget = config.max_search_evals.saturating_sub(*evals_used);
-    let window_fits_budget = (upper - lo + 1) <= u64::from(start_budget);
     let k0 = analytic_cure_estimate_k(
         cur_target_margin,
         proj_collateral,
@@ -2920,61 +2805,6 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
     let mut k = lo;
     let mut fallback_probed = false;
 
-    if !window_fits_budget && !adverse_or_flat_slip && start_budget > 0 {
-        fallback_probed = true;
-        if let Some(done_k) = probe_affine_probes(
-            &mut k,
-            upper,
-            close_cap,
-            k0,
-            k_cert,
-            &mut best_verified_k,
-            pos_idx,
-            price_ticks,
-            proj_cash,
-            proj_collateral,
-            marks_known,
-            target,
-            additive,
-            base_other_im,
-            base_other_mm,
-            adverse_or_flat_slip,
-            &pos,
-            config,
-            model,
-            scratch,
-            evals_used,
-        )? {
-            return Ok(BandSearchOutcome::Found(if done_k == u64::MAX {
-                best_verified_k
-            } else {
-                Some(done_k)
-            }));
-        }
-        if let Some(bk) = best_verified_k {
-            let final_bk = bisect_verified_affine_cure(
-                k,
-                bk,
-                pos_idx,
-                price_ticks,
-                proj_cash,
-                proj_collateral,
-                marks_known,
-                target,
-                additive,
-                base_other_im,
-                base_other_mm,
-                adverse_or_flat_slip,
-                &pos,
-                config,
-                model,
-                scratch,
-                evals_used,
-            )?;
-            return Ok(BandSearchOutcome::Found(Some(final_bk)));
-        }
-    }
-
     while k <= upper {
         if k == close_cap {
             return Ok(BandSearchOutcome::Found(best_verified_k));
@@ -2986,35 +2816,16 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
                 None => BandSearchOutcome::BudgetHitNoCure,
             });
         }
-        if !fallback_probed && !window_fits_budget && (upper - k + 1) > u64::from(rem_budget) {
-            let target_hi = if let Some(kc) = k_cert
-                && kc >= k
-                && kc <= upper
+        if !fallback_probed && rem_budget <= 2 && best_verified_k.is_none() && k < upper {
+            fallback_probed = true;
+            if let Some(kc) = k_cert
+                && kc > k
                 && kc < close_cap
-            {
-                kc
-            } else if let Some(bk) = best_verified_k {
-                bk.min(upper)
-            } else {
-                0
-            };
-            let reserve = if target_hi > k {
-                let span = target_hi - k;
-                let bisect_evals = 64 - span.leading_zeros();
-                (bisect_evals + 2).min((start_budget / 2).max(2))
-            } else {
-                2
-            };
-            if rem_budget <= reserve {
-                fallback_probed = true;
-                if let Some(done_k) = probe_affine_probes(
-                    &mut k,
-                    upper,
-                    close_cap,
-                    k0,
-                    k_cert,
-                    &mut best_verified_k,
+                && kc <= upper
+                && *evals_used < config.max_search_evals
+                && let Some(evc) = eval_single_level_k_counted(
                     pos_idx,
+                    kc,
                     price_ticks,
                     proj_cash,
                     proj_collateral,
@@ -3023,43 +2834,42 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
                     additive,
                     base_other_im,
                     base_other_mm,
-                    adverse_or_flat_slip,
-                    &pos,
                     config,
                     model,
                     scratch,
                     evals_used,
-                )? {
-                    return Ok(BandSearchOutcome::Found(if done_k == u64::MAX {
-                        best_verified_k
-                    } else {
-                        Some(done_k)
-                    }));
-                }
-                if let Some(bk) = best_verified_k {
-                    let final_bk = bisect_verified_affine_cure(
-                        k,
-                        bk,
-                        pos_idx,
-                        price_ticks,
-                        proj_cash,
-                        proj_collateral,
-                        marks_known,
-                        target,
-                        additive,
-                        base_other_im,
-                        base_other_mm,
-                        adverse_or_flat_slip,
-                        &pos,
-                        config,
-                        model,
-                        scratch,
-                        evals_used,
-                    )?;
-                    return Ok(BandSearchOutcome::Found(Some(final_bk)));
-                }
-                continue;
+                )?
+                && evc.cures
+            {
+                best_verified_k = Some(kc);
             }
+            if k0 > k
+                && k0 < close_cap
+                && k0 <= upper
+                && Some(k0) != k_cert
+                && best_verified_k.is_none_or(|bk| k0 < bk)
+                && *evals_used < config.max_search_evals
+                && let Some(ev0) = eval_single_level_k_counted(
+                    pos_idx,
+                    k0,
+                    price_ticks,
+                    proj_cash,
+                    proj_collateral,
+                    marks_known,
+                    target,
+                    additive,
+                    base_other_im,
+                    base_other_mm,
+                    config,
+                    model,
+                    scratch,
+                    evals_used,
+                )?
+                && ev0.cures
+            {
+                best_verified_k = Some(best_verified_k.map_or(k0, |b| b.min(k0)));
+            }
+            continue;
         }
 
         let Some(ev) = eval_single_level_k_counted(
@@ -3087,16 +2897,9 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
         if ev.cures {
             return Ok(BandSearchOutcome::Found(Some(k)));
         }
-        let Some(next_k) = advance_or_prune_affine_k(
-            &ev,
-            k,
-            upper,
-            proj_cash,
-            adverse_or_flat_slip,
-            target,
-            &pos,
-            model,
-        ) else {
+        let Some(next_k) =
+            advance_or_prune_affine_k(&ev, k, upper, proj_cash, price_ticks, target, &pos, model)
+        else {
             return Ok(BandSearchOutcome::Found(best_verified_k));
         };
         k = next_k;
@@ -3276,8 +3079,17 @@ where
             scratch
                 .pro_rata_levels_buf
                 .extend(levels.iter().take(config.max_levels).copied());
+            let level_len = scratch.pro_rata_levels_buf.len() - level_start;
+            let copied = &scratch.pro_rata_levels_buf[level_start..level_start + level_len];
             cursor.level_start = level_start;
-            cursor.level_len = scratch.pro_rata_levels_buf.len() - level_start;
+            cursor.level_len = level_len;
+            cursor.is_price_ordered = copied.windows(2).all(|w| {
+                if is_sell {
+                    w[0].price_ticks >= w[1].price_ticks
+                } else {
+                    w[0].price_ticks <= w[1].price_ticks
+                }
+            });
         }
     }
 
@@ -3295,17 +3107,33 @@ where
         };
         let cursor = &mut scratch.depth_cursors_buf[cursor_idx];
         let level_start = cursor.level_start;
-        let level_len = if let Some((cached_limit, cached_len)) = cursor.last_limit
-            && cached_limit == limit_ticks
+        let cache_len = cursor.limit_cache_len as usize;
+        let level_len = if let Some((_, cached_len)) = cursor.limit_cache[..cache_len]
+            .iter()
+            .find(|&&(cached_limit, _)| cached_limit == limit_ticks)
         {
-            cached_len
+            *cached_len
         } else {
-            let computed_len = scratch.pro_rata_levels_buf
-                [level_start..level_start + cursor.level_len]
-                .iter()
-                .take_while(|lvl| level_within_limit(is_sell, lvl.price_ticks, limit_ticks))
-                .count();
-            cursor.last_limit = Some((limit_ticks, computed_len));
+            let shared_slice =
+                &scratch.pro_rata_levels_buf[level_start..level_start + cursor.level_len];
+            let computed_len = if cursor.is_price_ordered {
+                shared_slice.partition_point(|lvl| {
+                    level_within_limit(is_sell, lvl.price_ticks, limit_ticks)
+                })
+            } else {
+                shared_slice
+                    .iter()
+                    .take_while(|lvl| level_within_limit(is_sell, lvl.price_ticks, limit_ticks))
+                    .count()
+            };
+            if cache_len < cursor.limit_cache.len() {
+                cursor.limit_cache[cache_len] = (limit_ticks, computed_len);
+                cursor.limit_cache_len += 1;
+            } else {
+                let slot = (cursor.limit_cache_next as usize) & 3;
+                cursor.limit_cache[slot] = (limit_ticks, computed_len);
+                cursor.limit_cache_next = (cursor.limit_cache_next + 1) & 3;
+            }
             computed_len
         };
         scratch.pro_rata_legs_buf.push(CachedProRataLeg {
