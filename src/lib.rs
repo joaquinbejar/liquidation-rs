@@ -42,7 +42,7 @@ pub use auction::{
 };
 pub use closeout::{
     CloseoutConfig, CloseoutPlan, CloseoutPolicy, plan_batch_with_scratch,
-    plan_closeout_with_scratch,
+    plan_closeout_for_phase_with_scratch, plan_closeout_with_scratch,
 };
 pub use default_waterfall::{
     CcpWaterfallResult, CcpWaterfallStage, ProfitableAccount, SocializedLossSummary,

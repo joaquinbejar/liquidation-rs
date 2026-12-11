@@ -232,6 +232,11 @@ impl LiquidationStateTracker {
         }
 
         let hard_breach = self.is_hard_breach(snapshot, health)?;
+        let stale_marks_only = health == AccountHealth::ReduceOnly
+            && !snapshot.marks_known
+            && snapshot.cash >= 0
+            && snapshot.equity >= 0
+            && snapshot.collateral >= snapshot.maintenance_margin;
         self.phase = match self.phase {
             LiquidationPhase::AuctionPending {
                 auction_id,
@@ -247,8 +252,10 @@ impl LiquidationStateTracker {
             LiquidationPhase::Closed(CloseOutcome::Uncovered) => {
                 LiquidationPhase::Closed(CloseOutcome::Uncovered)
             }
-            LiquidationPhase::MarginCall { deadline, .. } => {
-                if hard_breach || now >= deadline {
+            LiquidationPhase::MarginCall { since, deadline } => {
+                if stale_marks_only {
+                    LiquidationPhase::MarginCall { since, deadline }
+                } else if hard_breach || now >= deadline {
                     LiquidationPhase::Active
                 } else {
                     self.phase
@@ -258,12 +265,7 @@ impl LiquidationStateTracker {
             | LiquidationPhase::Closed(
                 CloseOutcome::Recovered | CloseOutcome::FlatCovered | CloseOutcome::FlatByAdl,
             ) => {
-                if health == AccountHealth::ReduceOnly
-                    && !snapshot.marks_known
-                    && snapshot.cash >= 0
-                    && snapshot.equity >= 0
-                    && snapshot.collateral >= snapshot.maintenance_margin
-                {
+                if stale_marks_only {
                     LiquidationPhase::Inactive
                 } else if hard_breach {
                     LiquidationPhase::Active
@@ -326,7 +328,7 @@ impl LiquidationStateTracker {
                     && !self.last_cure_satisfied
                     && has_open_positions_or_sellable =>
             {
-                XynthexOutcome::Open
+                XynthexOutcome::PlanUnavailable
             }
             CloseoutOutcome::Recovered => {
                 self.phase = LiquidationPhase::Inactive;

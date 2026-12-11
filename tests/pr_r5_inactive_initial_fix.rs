@@ -2,14 +2,14 @@
 
 use std::cell::Cell;
 
-use liquidation_rs::closeout::plan_closeout_for_phase_with_scratch;
 use liquidation_rs::{
     AccountHealth, AccountSnapshot, BookLiquidityView, CloseOutcome, CloseTimeInForce,
     CloseoutConfig, CloseoutOrdering, CloseoutOutcome, CloseoutPolicy, CloseoutTarget,
     InstrumentMarginProfile, LinearInstrumentRates, LiquidationError, LiquidationIntent,
     LiquidationPhase, LiquidationScratch, LiquidationStateTracker, LiquidityLevel,
     MarginCallConfig, MarginModel, MonotonicityGuarantee, PerPositionLinearModel, PositionSnapshot,
-    PredicateContext, ReferencePriceMode, TimestampNs, assess_health, plan_closeout_with_scratch,
+    PredicateContext, ReferencePriceMode, TimestampNs, assess_health,
+    plan_closeout_for_phase_with_scratch, plan_closeout_with_scratch,
 };
 
 struct TestBook {
@@ -373,7 +373,7 @@ fn issue_61_active_phase_after_breach_sizes_to_initial_margin() {
 }
 
 #[test]
-fn issue_61_phase_free_entrypoint_preserves_issue_51_recovery_semantics() {
+fn issue_61_and_29_phase_free_behaves_like_inactive_while_active_continues_to_im() {
     let model = CountingModel::new(5, 10, 100);
     let positions = [long_pos(1, 1_000, 100)];
     let between_mm_im = AccountSnapshot::new(1_000, 6_000, 6_000, 10_000, 5_000);
@@ -382,71 +382,13 @@ fn issue_61_phase_free_entrypoint_preserves_issue_51_recovery_semantics() {
     let cfg_initial = sweep_initial_cfg();
     let mut scratch = LiquidationScratch::default();
 
-    // Phase-free plan_closeout_with_scratch continues closing Healthy below IM for Initial (#51).
-    let phase_free_initial = plan_closeout_with_scratch(
-        1,
-        7,
-        1,
-        0,
-        &between_mm_im,
-        Some(AccountHealth::Healthy),
-        &positions,
-        &[],
-        &cfg_initial,
-        &model,
-        &book,
-        &mut scratch,
-    )
-    .unwrap();
-    assert_eq!(phase_free_initial.outcome, CloseoutOutcome::TargetMet);
-    assert_eq!(phase_free_initial.intents_count, 1);
-    assert_eq!(close_orders(&scratch), vec![(1, true, 400, 100)]);
-
-    // At or above IM, phase-free returns Recovered without calling model.margin_for.
-    model.margin_for_calls.set(0);
-    let fast_recovered = plan_closeout_with_scratch(
-        2,
-        7,
-        2,
-        0,
-        &at_im,
-        None,
-        &positions,
-        &[],
-        &cfg_initial,
-        &model,
-        &book,
-        &mut scratch,
-    )
-    .unwrap();
-    assert_eq!(fast_recovered.outcome, CloseoutOutcome::Recovered);
-    assert_eq!(fast_recovered.intents_count, 0);
-    assert_eq!(model.margin_for_calls.get(), 0);
-
-    // If snapshot.initial_margin is stale (> collateral) but model.margin_for <= collateral,
-    // phase-free returns Recovered after checking model.margin_for.
-    let guard_model = CountingModel::with_override_im(5, 10, 100, 5_500);
-    let model_recovered = plan_closeout_with_scratch(
-        3,
-        7,
-        3,
-        0,
-        &between_mm_im,
-        None,
-        &positions,
-        &[],
-        &cfg_initial,
-        &guard_model,
-        &book,
-        &mut scratch,
-    )
-    .unwrap();
-    assert_eq!(model_recovered.outcome, CloseoutOutcome::Recovered);
-    assert_eq!(model_recovered.intents_count, 0);
-    assert_eq!(guard_model.margin_for_calls.get(), 1);
-
-    // Maintenance and Flat targets return Recovered immediately for Healthy below IM on phase-free.
-    for target in [CloseoutTarget::Maintenance, CloseoutTarget::Flat] {
+    // Phase-free plan_closeout_with_scratch treats phase=None like Inactive:
+    // Healthy accounts return Recovered with 0 intents and 0 margin_for calls for ALL targets (#29).
+    for target in [
+        CloseoutTarget::Maintenance,
+        CloseoutTarget::Initial,
+        CloseoutTarget::Flat,
+    ] {
         model.margin_for_calls.set(0);
         let cfg = CloseoutConfig {
             policy: CloseoutPolicy::SteppedBookSweep {
@@ -456,12 +398,12 @@ fn issue_61_phase_free_entrypoint_preserves_issue_51_recovery_semantics() {
             ..cfg_initial
         };
         let plan = plan_closeout_with_scratch(
-            4,
+            1,
             7,
-            4,
+            1,
             0,
             &between_mm_im,
-            None,
+            Some(AccountHealth::Healthy),
             &positions,
             &[],
             &cfg,
@@ -474,4 +416,70 @@ fn issue_61_phase_free_entrypoint_preserves_issue_51_recovery_semantics() {
         assert_eq!(plan.intents_count, 0);
         assert_eq!(model.margin_for_calls.get(), 0);
     }
+
+    // Active episode continuation via plan_closeout_for_phase_with_scratch sizes to IM.
+    let active_initial = plan_closeout_for_phase_with_scratch(
+        2,
+        7,
+        1,
+        0,
+        &between_mm_im,
+        Some(AccountHealth::Healthy),
+        LiquidationPhase::Active,
+        &positions,
+        &[],
+        &cfg_initial,
+        &model,
+        &book,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(active_initial.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(active_initial.intents_count, 1);
+    assert_eq!(close_orders(&scratch), vec![(1, true, 400, 100)]);
+
+    // At or above IM, Active returns Recovered without calling model.margin_for.
+    model.margin_for_calls.set(0);
+    let fast_recovered = plan_closeout_for_phase_with_scratch(
+        3,
+        7,
+        2,
+        0,
+        &at_im,
+        None,
+        LiquidationPhase::Active,
+        &positions,
+        &[],
+        &cfg_initial,
+        &model,
+        &book,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(fast_recovered.outcome, CloseoutOutcome::Recovered);
+    assert_eq!(fast_recovered.intents_count, 0);
+    assert_eq!(model.margin_for_calls.get(), 0);
+
+    // In Active, if snapshot.initial_margin is stale (> collateral) but model.margin_for <= collateral,
+    // returns Recovered after checking model.margin_for.
+    let guard_model = CountingModel::with_override_im(5, 10, 100, 5_500);
+    let model_recovered = plan_closeout_for_phase_with_scratch(
+        4,
+        7,
+        3,
+        0,
+        &between_mm_im,
+        None,
+        LiquidationPhase::Active,
+        &positions,
+        &[],
+        &cfg_initial,
+        &guard_model,
+        &book,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(model_recovered.outcome, CloseoutOutcome::Recovered);
+    assert_eq!(model_recovered.intents_count, 0);
+    assert_eq!(guard_model.margin_for_calls.get(), 1);
 }

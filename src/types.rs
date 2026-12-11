@@ -568,10 +568,10 @@ pub fn position_digest(positions: &[PositionSnapshot]) -> u64 {
 
     let mut hash = OFFSET_BASIS;
     for pos in positions {
-        hash ^= pos.instrument_id;
-        hash = hash.wrapping_mul(PRIME);
-        hash ^= pos.quantity_lots as u64;
-        hash = hash.wrapping_mul(PRIME);
+        hash = (hash.rotate_left(5) ^ pos.instrument_id).wrapping_mul(PRIME);
+        hash ^= hash >> 32;
+        hash = (hash.rotate_left(5) ^ (pos.quantity_lots as u64)).wrapping_mul(PRIME);
+        hash ^= hash >> 32;
     }
     // Avalanche upper bits across the full 64-bit word.
     hash ^= hash >> 33;

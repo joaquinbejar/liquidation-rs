@@ -142,15 +142,15 @@ pub fn plan_batch_with_scratch<'a>(
 /// confirmed ledger snapshot and real opposite-side book liquidity, reusing `scratch` with zero heap
 /// allocations after warm-up on native [`MarginModel`]s.
 ///
-/// This phase-free entry point treats the account as not bound to an episode phase (`phase = None`):
-/// - For [`CloseoutTarget::Maintenance`] and [`CloseoutTarget::Flat`], an [`AccountHealth::Healthy`]
-///   account with non-negative equity returns [`CloseoutOutcome::Recovered`] immediately.
-/// - For [`CloseoutTarget::Initial`], an [`AccountHealth::Healthy`] account with non-negative equity
-///   continues planning closeout to initial margin whenever collateral is below initial margin (preserving
-///   episode-continuation semantics for hosts tracking cure externally). Hosts that track
-///   [`LiquidationPhase`] explicitly and must not initiate closeouts on an
-///   [`LiquidationPhase::Inactive`] (or non-[`LiquidationPhase::Active`]) account below initial margin
-///   should call [`plan_closeout_for_phase_with_scratch`].
+/// This phase-free entry point treats the account as not bound to an episode phase (`phase = None`),
+/// which behaves identically to [`LiquidationPhase::Inactive`]:
+/// - Any [`AccountHealth::Healthy`] account with non-negative equity immediately returns
+///   [`CloseoutOutcome::Recovered`] with zero intents and zero [`MarginModel::margin_for`] calls for
+///   **every** target ([`CloseoutTarget::Maintenance`], [`CloseoutTarget::Initial`], and
+///   [`CloseoutTarget::Flat`]).
+/// - Hosts continuing an active liquidation episode down to [`CloseoutTarget::Initial`] or
+///   [`CloseoutTarget::Flat`] after an account becomes [`AccountHealth::Healthy`] must call
+///   [`plan_closeout_for_phase_with_scratch`] with [`LiquidationPhase::Active`].
 ///
 /// Stage-2 spot collateral sale intents (if any) are committed before Stage 3 begins. Consequently, if
 /// Stage 3 later returns [`CloseoutOutcome::UnsupportedNonMonotone`] or [`CloseoutOutcome::BudgetExhausted`]
@@ -203,16 +203,20 @@ where
 }
 
 /// Phase-aware variant of [`plan_closeout_with_scratch`] that honors [`LiquidationPhase`] when
-/// evaluating [`AccountHealth::Healthy`] accounts with non-negative equity:
+/// evaluating [`AccountHealth::Healthy`] accounts with non-negative equity and stale-mark snapshots:
 /// - In [`LiquidationPhase::Active`] with [`CloseoutTarget::Flat`], open positions continue to be
 ///   flattened even after the account becomes [`AccountHealth::Healthy`].
 /// - In [`LiquidationPhase::Active`] with [`CloseoutTarget::Initial`], closeout continues sizing to
 ///   initial margin whenever collateral is below initial margin.
-/// - In [`LiquidationPhase::Inactive`] (or any non-[`LiquidationPhase::Active`] phase), an
-///   [`AccountHealth::Healthy`] account with non-negative equity immediately returns
-///   [`CloseoutOutcome::Recovered`] with zero intents—even for [`CloseoutTarget::Initial`] when
-///   collateral is below initial margin or for [`CloseoutTarget::Flat`] with open positions—so an
-///   account above maintenance that is not in an active liquidation episode does not start closing.
+/// - In [`LiquidationPhase::Inactive`] (or any non-[`LiquidationPhase::Active`] phase, matching `None`
+///   in [`plan_closeout_with_scratch`]), an [`AccountHealth::Healthy`] account with non-negative equity
+///   immediately returns [`CloseoutOutcome::Recovered`] with zero intents—even for
+///   [`CloseoutTarget::Initial`] when collateral is below initial margin or for [`CloseoutTarget::Flat`]
+///   with open positions—so an account above maintenance that is not in an active liquidation episode
+///   does not start closing.
+/// - When `!snapshot.marks_known` while `cash >= 0 && equity >= 0 && collateral >= maintenance_margin`
+///   and phase is not [`LiquidationPhase::Active`], returns [`CloseoutOutcome::MarksUnknown`] with zero
+///   intents across all policies/targets.
 ///
 /// # Errors
 /// Returns [`LiquidationError::InvalidParameters`] on invalid `CloseoutConfig` (including `duration_ns == 0`,
@@ -304,7 +308,7 @@ where
         && open_count > 0;
     let initial_needs_closeout = target == CloseoutTarget::Initial
         && snapshot.collateral < snapshot.initial_margin
-        && matches!(phase, None | Some(LiquidationPhase::Active));
+        && matches!(phase, Some(LiquidationPhase::Active));
     if health == AccountHealth::Healthy
         && snapshot.equity >= 0
         && !active_flat_needs_closeout
@@ -322,10 +326,10 @@ where
         });
     }
     if !snapshot.marks_known
-        && matches!(
-            target,
-            CloseoutTarget::Maintenance | CloseoutTarget::Initial
-        )
+        && snapshot.cash >= 0
+        && snapshot.equity >= 0
+        && snapshot.collateral >= snapshot.maintenance_margin
+        && !matches!(phase, Some(LiquidationPhase::Active))
     {
         return Ok(CloseoutPlan {
             header,
@@ -333,7 +337,7 @@ where
             intents_count: 0,
             projected_cash: snapshot.cash,
             projected_collateral: snapshot.collateral,
-            projected_deficit: snapshot.equity.saturating_neg().max(0),
+            projected_deficit: 0,
             projected_remaining_positions: open_count,
             evals_used: 0,
         });
@@ -390,7 +394,11 @@ where
     // Stage 2: Collateral Waterfall (spot/non-credited collateral before derivative closeouts).
     if !collateral_priorities.is_empty() && config.max_levels > 0 {
         let target_req = margin_for_target(init_im, init_mm, target);
-        let mm_gap = target_req.saturating_sub(proj_collateral).max(0);
+        let mm_gap = if snapshot.marks_known {
+            target_req.saturating_sub(proj_collateral).max(0)
+        } else {
+            0
+        };
         let cash_gap = proj_cash.saturating_neg().max(0);
         let wf = plan_collateral_waterfall(
             account_id,
@@ -448,28 +456,52 @@ where
             reserve_price_ticks,
             duration_ns,
         } => {
-            if remaining_open > 0 {
-                scratch.intents_buf.push(LiquidationIntent::StartAuction {
-                    intent_id: next_intent_id,
-                    account: account_id,
-                    auction_id,
-                    reserve_price_ticks,
-                    duration_ns,
-                });
-            }
-            CloseoutOutcome::PartialCloseout
-        }
-        CloseoutPolicy::TransferToBackstop { backstop_pool_id } => {
-            if remaining_open > 0 {
-                scratch
-                    .intents_buf
-                    .push(LiquidationIntent::TransferToBackstop {
+            if !snapshot.marks_known
+                && !(proj_cash < 0
+                    || proj_equity < 0
+                    || matches!(phase, Some(LiquidationPhase::Active)))
+            {
+                if scratch.intents_buf.is_empty() {
+                    CloseoutOutcome::MarksUnknown
+                } else {
+                    CloseoutOutcome::PartialCloseout
+                }
+            } else {
+                if remaining_open > 0 {
+                    scratch.intents_buf.push(LiquidationIntent::StartAuction {
                         intent_id: next_intent_id,
                         account: account_id,
-                        backstop_pool_id,
+                        auction_id,
+                        reserve_price_ticks,
+                        duration_ns,
                     });
+                }
+                CloseoutOutcome::PartialCloseout
             }
-            CloseoutOutcome::PartialCloseout
+        }
+        CloseoutPolicy::TransferToBackstop { backstop_pool_id } => {
+            if !snapshot.marks_known
+                && !(proj_cash < 0
+                    || proj_equity < 0
+                    || matches!(phase, Some(LiquidationPhase::Active)))
+            {
+                if scratch.intents_buf.is_empty() {
+                    CloseoutOutcome::MarksUnknown
+                } else {
+                    CloseoutOutcome::PartialCloseout
+                }
+            } else {
+                if remaining_open > 0 {
+                    scratch
+                        .intents_buf
+                        .push(LiquidationIntent::TransferToBackstop {
+                            intent_id: next_intent_id,
+                            account: account_id,
+                            backstop_pool_id,
+                        });
+                }
+                CloseoutOutcome::PartialCloseout
+            }
         }
         CloseoutPolicy::FullFlatten => run_full_flatten(
             account_id,
@@ -481,41 +513,61 @@ where
             &mut next_intent_id,
             scratch,
         )?,
-        CloseoutPolicy::SteppedBookSweep { ordering, target } => run_stepped_sweep(
-            account_id,
-            ordering,
-            target,
-            init_im,
-            init_mm,
-            &base_snap,
-            config,
-            model,
-            book,
-            &mut proj_cash,
-            &mut proj_collateral,
-            &mut proj_equity,
-            &mut next_intent_id,
-            &mut evals_used,
-            scratch,
-        )?,
+        CloseoutPolicy::SteppedBookSweep { ordering, target } => {
+            if !snapshot.marks_known && target != CloseoutTarget::Flat {
+                if scratch.intents_buf.is_empty() {
+                    CloseoutOutcome::MarksUnknown
+                } else {
+                    CloseoutOutcome::PartialCloseout
+                }
+            } else {
+                run_stepped_sweep(
+                    account_id,
+                    ordering,
+                    target,
+                    init_im,
+                    init_mm,
+                    &base_snap,
+                    config,
+                    model,
+                    book,
+                    &mut proj_cash,
+                    &mut proj_collateral,
+                    &mut proj_equity,
+                    &mut next_intent_id,
+                    &mut evals_used,
+                    scratch,
+                )?
+            }
+        }
         CloseoutPolicy::ProRataPortfolio {
             target,
             non_monotone_grid_steps,
-        } => run_pro_rata_portfolio(
-            account_id,
-            target,
-            non_monotone_grid_steps,
-            &base_snap,
-            config,
-            model,
-            book,
-            &mut proj_cash,
-            &mut proj_collateral,
-            &mut proj_equity,
-            &mut next_intent_id,
-            &mut evals_used,
-            scratch,
-        )?,
+        } => {
+            if !snapshot.marks_known && target != CloseoutTarget::Flat {
+                if scratch.intents_buf.is_empty() {
+                    CloseoutOutcome::MarksUnknown
+                } else {
+                    CloseoutOutcome::PartialCloseout
+                }
+            } else {
+                run_pro_rata_portfolio(
+                    account_id,
+                    target,
+                    non_monotone_grid_steps,
+                    &base_snap,
+                    config,
+                    model,
+                    book,
+                    &mut proj_cash,
+                    &mut proj_collateral,
+                    &mut proj_equity,
+                    &mut next_intent_id,
+                    &mut evals_used,
+                    scratch,
+                )?
+            }
+        }
     };
 
     Ok(CloseoutPlan {
@@ -817,6 +869,28 @@ struct SingleLevelEval {
     new_pos_mm: i128,
 }
 
+enum LevelStepCert {
+    PredicateMonotone,
+    MarginOnlyMonotone,
+    BoundedStep {
+        max_net_margin_step: i128,
+        max_cash_delta_per_lot: i128,
+    },
+    AffineBand {
+        slope_num: i128,
+        slope_den: u128,
+        slack_quanta: i128,
+        max_cash_delta_per_lot: i128,
+        cash_monotone: bool,
+    },
+    NotGuaranteed,
+}
+
+enum BandSearchOutcome {
+    Found(Option<u64>),
+    BudgetHitNoCure,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn restore_stage3_on_abort(
     stage3_intent_start: usize,
@@ -1083,7 +1157,8 @@ where
             let mut refined_best_px = best_px;
             if matches!(
                 cert,
-                SingleLegStepCertificate::BoundedStep { .. }
+                SingleLegStepCertificate::MarginOnlyMonotone
+                    | SingleLegStepCertificate::BoundedStep { .. }
                     | SingleLegStepCertificate::NotGuaranteed
             ) && levels.len().min(config.max_levels) <= 64
             {
@@ -1191,137 +1266,187 @@ where
             } else {
                 lvl.price_ticks <= cert_worst_px && lvl.price_ticks >= cert_best_px
             };
-            let (guarantee, margin_only_monotone, bounded_step_opt) =
-                if pos_cert == SingleLegStepCertificate::Unknown {
-                    let mut cur_snap = *base_snap;
-                    cur_snap.cash = *proj_cash;
-                    cur_snap.collateral = *proj_collateral;
-                    cur_snap.equity = *proj_equity;
-                    let ctx = PredicateContext {
-                        snapshot: &cur_snap,
-                        positions: &scratch.positions_buf,
-                        target,
-                        taker_fee_num: config.taker_fee_num,
-                        taker_fee_den: config.taker_fee_den,
-                        query: MonotonicityQuery::SingleLegCloseAtIndex {
-                            instrument_id: orig.instrument_id,
-                            position_index: pos_idx,
-                            price_ticks: lvl.price_ticks,
-                            level_lots: close_cap,
-                        },
-                    };
-                    let g = model.single_leg_monotone_for_position(
+            let level_cert = if pos_cert == SingleLegStepCertificate::Unknown {
+                let mut cur_snap = *base_snap;
+                cur_snap.cash = *proj_cash;
+                cur_snap.collateral = *proj_collateral;
+                cur_snap.equity = *proj_equity;
+                let ctx = PredicateContext {
+                    snapshot: &cur_snap,
+                    positions: &scratch.positions_buf,
+                    target,
+                    taker_fee_num: config.taker_fee_num,
+                    taker_fee_den: config.taker_fee_den,
+                    query: MonotonicityQuery::SingleLegCloseAtIndex {
+                        instrument_id: orig.instrument_id,
+                        position_index: pos_idx,
+                        price_ticks: lvl.price_ticks,
+                        level_lots: close_cap,
+                    },
+                };
+                let g = model.single_leg_monotone_for_position(
+                    &ctx,
+                    pos_idx,
+                    lvl.price_ticks,
+                    close_cap,
+                );
+                if g == MonotonicityGuarantee::PredicateMonotone {
+                    LevelStepCert::PredicateMonotone
+                } else if config.allow_non_monotone_fallback
+                    && model.single_leg_margin_only_monotone(
                         &ctx,
                         pos_idx,
                         lvl.price_ticks,
                         close_cap,
-                    );
-                    let mo = g == MonotonicityGuarantee::NotGuaranteed
-                        && config.allow_non_monotone_fallback
-                        && model.single_leg_margin_only_monotone(
+                    )
+                {
+                    LevelStepCert::MarginOnlyMonotone
+                } else {
+                    LevelStepCert::NotGuaranteed
+                }
+            } else if in_cert_band && pos_cert == SingleLegStepCertificate::PredicateMonotone {
+                LevelStepCert::PredicateMonotone
+            } else if in_cert_band
+                && config.allow_non_monotone_fallback
+                && pos_cert == SingleLegStepCertificate::MarginOnlyMonotone
+            {
+                LevelStepCert::MarginOnlyMonotone
+            } else if let (
+                true,
+                true,
+                SingleLegStepCertificate::AffineBand {
+                    slope_num,
+                    slope_den,
+                    slack_quanta,
+                    max_cash_delta_per_lot,
+                    cash_monotone,
+                },
+            ) = (in_cert_band, config.allow_non_monotone_fallback, pos_cert)
+                && (cert_worst_px == cert_best_px
+                    || (slope_num <= 0
+                        && affine_band_cannot_cure(
+                            additive,
+                            target,
+                            base_snap.marks_known,
+                            running_im,
+                            running_mm,
+                            *proj_collateral,
+                            *proj_cash,
+                            close_cap,
+                            slope_num,
+                            slope_den,
+                            slack_quanta,
+                            max_cash_delta_per_lot,
+                        )))
+            {
+                LevelStepCert::AffineBand {
+                    slope_num,
+                    slope_den,
+                    slack_quanta,
+                    max_cash_delta_per_lot,
+                    cash_monotone,
+                }
+            } else if let (
+                true,
+                true,
+                SingleLegStepCertificate::BoundedStep {
+                    max_net_margin_step,
+                    max_cash_delta_per_lot,
+                },
+            ) = (in_cert_band, config.allow_non_monotone_fallback, pos_cert)
+                && bounded_step_cannot_cure(
+                    additive,
+                    target,
+                    base_snap.marks_known,
+                    running_im,
+                    running_mm,
+                    *proj_collateral,
+                    *proj_cash,
+                    close_cap,
+                    max_net_margin_step,
+                    max_cash_delta_per_lot,
+                )
+            {
+                LevelStepCert::BoundedStep {
+                    max_net_margin_step,
+                    max_cash_delta_per_lot,
+                }
+            } else {
+                let mut cur_snap = *base_snap;
+                cur_snap.cash = *proj_cash;
+                cur_snap.collateral = *proj_collateral;
+                cur_snap.equity = *proj_equity;
+                let ctx = PredicateContext {
+                    snapshot: &cur_snap,
+                    positions: &scratch.positions_buf,
+                    target,
+                    taker_fee_num: config.taker_fee_num,
+                    taker_fee_den: config.taker_fee_den,
+                    query: MonotonicityQuery::SingleLegCloseAtIndex {
+                        instrument_id: orig.instrument_id,
+                        position_index: pos_idx,
+                        price_ticks: lvl.price_ticks,
+                        level_lots: close_cap,
+                    },
+                };
+                match model.single_leg_step_certificate(
+                    &ctx,
+                    pos_idx,
+                    lvl.price_ticks,
+                    lvl.price_ticks,
+                    close_cap,
+                ) {
+                    SingleLegStepCertificate::PredicateMonotone => LevelStepCert::PredicateMonotone,
+                    SingleLegStepCertificate::MarginOnlyMonotone => {
+                        LevelStepCert::MarginOnlyMonotone
+                    }
+                    SingleLegStepCertificate::BoundedStep {
+                        max_net_margin_step,
+                        max_cash_delta_per_lot,
+                    } => LevelStepCert::BoundedStep {
+                        max_net_margin_step,
+                        max_cash_delta_per_lot,
+                    },
+                    SingleLegStepCertificate::AffineBand {
+                        slope_num,
+                        slope_den,
+                        slack_quanta,
+                        max_cash_delta_per_lot,
+                        cash_monotone,
+                    } => LevelStepCert::AffineBand {
+                        slope_num,
+                        slope_den,
+                        slack_quanta,
+                        max_cash_delta_per_lot,
+                        cash_monotone,
+                    },
+                    SingleLegStepCertificate::NotGuaranteed => LevelStepCert::NotGuaranteed,
+                    SingleLegStepCertificate::Unknown => {
+                        pos_cert = SingleLegStepCertificate::Unknown;
+                        let g = model.single_leg_monotone_for_position(
                             &ctx,
                             pos_idx,
                             lvl.price_ticks,
                             close_cap,
                         );
-                    (g, mo, None)
-                } else if in_cert_band && pos_cert == SingleLegStepCertificate::PredicateMonotone {
-                    (MonotonicityGuarantee::PredicateMonotone, false, None)
-                } else if in_cert_band
-                    && config.allow_non_monotone_fallback
-                    && pos_cert == SingleLegStepCertificate::MarginOnlyMonotone
-                    && *proj_cash < 0
-                {
-                    (MonotonicityGuarantee::NotGuaranteed, true, None)
-                } else if let (
-                    true,
-                    true,
-                    SingleLegStepCertificate::BoundedStep {
-                        max_net_margin_step,
-                        max_cash_delta_per_lot,
-                    },
-                ) = (in_cert_band, config.allow_non_monotone_fallback, pos_cert)
-                    && bounded_step_cannot_cure(
-                        additive,
-                        target,
-                        base_snap.marks_known,
-                        running_im,
-                        running_mm,
-                        *proj_collateral,
-                        *proj_cash,
-                        close_cap,
-                        max_net_margin_step,
-                        max_cash_delta_per_lot,
-                    )
-                {
-                    (
-                        MonotonicityGuarantee::NotGuaranteed,
-                        false,
-                        Some((max_net_margin_step, max_cash_delta_per_lot)),
-                    )
-                } else {
-                    let mut cur_snap = *base_snap;
-                    cur_snap.cash = *proj_cash;
-                    cur_snap.collateral = *proj_collateral;
-                    cur_snap.equity = *proj_equity;
-                    let ctx = PredicateContext {
-                        snapshot: &cur_snap,
-                        positions: &scratch.positions_buf,
-                        target,
-                        taker_fee_num: config.taker_fee_num,
-                        taker_fee_den: config.taker_fee_den,
-                        query: MonotonicityQuery::SingleLegCloseAtIndex {
-                            instrument_id: orig.instrument_id,
-                            position_index: pos_idx,
-                            price_ticks: lvl.price_ticks,
-                            level_lots: close_cap,
-                        },
-                    };
-                    match model.single_leg_step_certificate(
-                        &ctx,
-                        pos_idx,
-                        lvl.price_ticks,
-                        lvl.price_ticks,
-                        close_cap,
-                    ) {
-                        SingleLegStepCertificate::PredicateMonotone => {
-                            (MonotonicityGuarantee::PredicateMonotone, false, None)
-                        }
-                        SingleLegStepCertificate::MarginOnlyMonotone => {
-                            (MonotonicityGuarantee::NotGuaranteed, true, None)
-                        }
-                        SingleLegStepCertificate::BoundedStep {
-                            max_net_margin_step,
-                            max_cash_delta_per_lot,
-                        } => (
-                            MonotonicityGuarantee::NotGuaranteed,
-                            false,
-                            Some((max_net_margin_step, max_cash_delta_per_lot)),
-                        ),
-                        SingleLegStepCertificate::NotGuaranteed => {
-                            (MonotonicityGuarantee::NotGuaranteed, false, None)
-                        }
-                        SingleLegStepCertificate::Unknown => {
-                            pos_cert = SingleLegStepCertificate::Unknown;
-                            let g = model.single_leg_monotone_for_position(
+                        if g == MonotonicityGuarantee::PredicateMonotone {
+                            LevelStepCert::PredicateMonotone
+                        } else if config.allow_non_monotone_fallback
+                            && model.single_leg_margin_only_monotone(
                                 &ctx,
                                 pos_idx,
                                 lvl.price_ticks,
                                 close_cap,
-                            );
-                            let mo = g == MonotonicityGuarantee::NotGuaranteed
-                                && config.allow_non_monotone_fallback
-                                && model.single_leg_margin_only_monotone(
-                                    &ctx,
-                                    pos_idx,
-                                    lvl.price_ticks,
-                                    close_cap,
-                                );
-                            (g, mo, None)
+                            )
+                        {
+                            LevelStepCert::MarginOnlyMonotone
+                        } else {
+                            LevelStepCert::NotGuaranteed
                         }
                     }
-                };
-            if guarantee == MonotonicityGuarantee::NotGuaranteed
+                }
+            };
+            if !matches!(level_cert, LevelStepCert::PredicateMonotone)
                 && !config.allow_non_monotone_fallback
             {
                 restore_stage3_on_abort(
@@ -1354,8 +1479,8 @@ where
                 scratch,
             )?;
 
-            match guarantee {
-                MonotonicityGuarantee::PredicateMonotone => {
+            match level_cert {
+                LevelStepCert::PredicateMonotone => {
                     if !eval_cap.cures {
                         // Monotonicity + !cures_at_cap proves no crossing inside 1..=close_cap.
                         *proj_cash = proj_cash
@@ -1634,29 +1759,168 @@ where
                     );
                     return Ok(CloseoutOutcome::TargetMet);
                 }
-                MonotonicityGuarantee::NotGuaranteed => {
-                    let chosen_opt = if margin_only_monotone {
-                        if !eval_cap.margin_ok {
-                            // Margin leg is non-decreasing and fails at close_cap -> no k in 1..=close_cap cures.
-                            None
-                        } else if close_cap == 1 {
-                            if eval_cap.cures { Some(1) } else { None }
-                        } else {
-                            // Bisect in O(log k) for a = first k with margin_ok(k), then check cash_ok(a).
-                            let mut left = 1_u64;
-                            let mut right = close_cap;
-                            let mut right_cures = eval_cap.cures;
-                            let mut best_verified_k = if eval_cap.cures {
-                                Some(close_cap)
-                            } else {
+                LevelStepCert::MarginOnlyMonotone
+                | LevelStepCert::BoundedStep { .. }
+                | LevelStepCert::AffineBand { .. }
+                | LevelStepCert::NotGuaranteed => {
+                    let chosen_opt = match level_cert {
+                        LevelStepCert::MarginOnlyMonotone => {
+                            if !eval_cap.margin_ok {
+                                // Margin leg is non-decreasing and fails at close_cap -> no k in 1..=close_cap cures.
                                 None
-                            };
-                            let mut budget_hit = false;
-                            while left < right {
-                                let mid = left + (right - left) / 2;
+                            } else if *proj_cash < 0 && eval_cap.cash_delta <= 0 {
+                                // MarginOnlyMonotone guarantees per-lot cash delta <= 0 and eval_cap confirms
+                                // cash does not improve at this level, so negative cash cannot cure.
+                                None
+                            } else if close_cap == 1 {
+                                if eval_cap.cures { Some(1) } else { None }
+                            } else {
+                                // Bisect in O(log k) for a = first k with margin_ok(k), then check cash_ok(a).
+                                let mut left = 1_u64;
+                                let mut right = close_cap;
+                                let mut right_cures = eval_cap.cures;
+                                let mut best_verified_k = if eval_cap.cures {
+                                    Some(close_cap)
+                                } else {
+                                    None
+                                };
+                                let mut budget_hit = false;
+                                while left < right {
+                                    let mid = left + (right - left) / 2;
+                                    let Some(ev) = eval_single_level_k_counted(
+                                        pos_idx,
+                                        mid,
+                                        lvl.price_ticks,
+                                        *proj_cash,
+                                        *proj_collateral,
+                                        base_snap.marks_known,
+                                        target,
+                                        additive,
+                                        base_other_im,
+                                        base_other_mm,
+                                        config,
+                                        model,
+                                        scratch,
+                                        evals_used,
+                                    )?
+                                    else {
+                                        budget_hit = true;
+                                        break;
+                                    };
+                                    if ev.cures {
+                                        best_verified_k =
+                                            Some(best_verified_k.map_or(mid, |b| b.min(mid)));
+                                    }
+                                    if ev.margin_ok {
+                                        right = mid;
+                                        right_cures = ev.cures;
+                                    } else {
+                                        left = mid + 1;
+                                    }
+                                }
+                                if budget_hit {
+                                    if best_verified_k.is_some() {
+                                        best_verified_k
+                                    } else if scratch.intents_buf.len() > stage3_intent_start {
+                                        return Ok(CloseoutOutcome::PartialCloseout);
+                                    } else {
+                                        restore_stage3_on_abort(
+                                            stage3_intent_start,
+                                            saved_cash,
+                                            saved_col,
+                                            saved_eq,
+                                            proj_cash,
+                                            proj_collateral,
+                                            proj_equity,
+                                            scratch,
+                                        );
+                                        return Ok(CloseoutOutcome::BudgetExhausted);
+                                    }
+                                } else if right_cures {
+                                    Some(right)
+                                } else {
+                                    None
+                                }
+                            }
+                        }
+                        LevelStepCert::AffineBand {
+                            slope_num,
+                            slope_den,
+                            slack_quanta,
+                            max_cash_delta_per_lot,
+                            cash_monotone,
+                        } if additive
+                            && target != CloseoutTarget::Flat
+                            && base_snap.marks_known =>
+                        {
+                            match solve_affine_band_level(
+                                pos_idx,
+                                lvl.price_ticks,
+                                target,
+                                running_im,
+                                running_mm,
+                                *proj_collateral,
+                                *proj_cash,
+                                close_cap,
+                                slope_num,
+                                slope_den,
+                                slack_quanta,
+                                max_cash_delta_per_lot,
+                                cash_monotone,
+                                &eval_cap,
+                                base_snap.marks_known,
+                                additive,
+                                base_other_im,
+                                base_other_mm,
+                                config,
+                                model,
+                                scratch,
+                                evals_used,
+                            )? {
+                                BandSearchOutcome::Found(opt) => opt,
+                                BandSearchOutcome::BudgetHitNoCure => {
+                                    if scratch.intents_buf.len() > stage3_intent_start {
+                                        return Ok(CloseoutOutcome::PartialCloseout);
+                                    }
+                                    restore_stage3_on_abort(
+                                        stage3_intent_start,
+                                        saved_cash,
+                                        saved_col,
+                                        saved_eq,
+                                        proj_cash,
+                                        proj_collateral,
+                                        proj_equity,
+                                        scratch,
+                                    );
+                                    return Ok(CloseoutOutcome::BudgetExhausted);
+                                }
+                            }
+                        }
+                        LevelStepCert::BoundedStep {
+                            max_net_margin_step,
+                            max_cash_delta_per_lot,
+                        } if !eval_cap.cures
+                            && bounded_step_cannot_cure(
+                                additive,
+                                target,
+                                base_snap.marks_known,
+                                running_im,
+                                running_mm,
+                                *proj_collateral,
+                                *proj_cash,
+                                close_cap,
+                                max_net_margin_step,
+                                max_cash_delta_per_lot,
+                            ) =>
+                        {
+                            None
+                        }
+                        _ => {
+                            let mut found_interior: Option<u64> = None;
+                            for k in 1..close_cap {
                                 let Some(ev) = eval_single_level_k_counted(
                                     pos_idx,
-                                    mid,
+                                    k,
                                     lvl.price_ticks,
                                     *proj_cash,
                                     *proj_collateral,
@@ -1671,26 +1935,13 @@ where
                                     evals_used,
                                 )?
                                 else {
-                                    budget_hit = true;
-                                    break;
-                                };
-                                if ev.cures {
-                                    best_verified_k =
-                                        Some(best_verified_k.map_or(mid, |b| b.min(mid)));
-                                }
-                                if ev.margin_ok {
-                                    right = mid;
-                                    right_cures = ev.cures;
-                                } else {
-                                    left = mid + 1;
-                                }
-                            }
-                            if budget_hit {
-                                if best_verified_k.is_some() {
-                                    best_verified_k
-                                } else if scratch.intents_buf.len() > stage3_intent_start {
-                                    return Ok(CloseoutOutcome::PartialCloseout);
-                                } else {
+                                    if eval_cap.cures {
+                                        found_interior = Some(close_cap);
+                                        break;
+                                    }
+                                    if scratch.intents_buf.len() > stage3_intent_start {
+                                        return Ok(CloseoutOutcome::PartialCloseout);
+                                    }
                                     restore_stage3_on_abort(
                                         stage3_intent_start,
                                         saved_cash,
@@ -1702,80 +1953,20 @@ where
                                         scratch,
                                     );
                                     return Ok(CloseoutOutcome::BudgetExhausted);
+                                };
+                                if ev.cures {
+                                    found_interior = Some(k);
+                                    break;
                                 }
-                            } else if right_cures {
-                                Some(right)
+                            }
+
+                            if found_interior.is_some() {
+                                found_interior
+                            } else if eval_cap.cures {
+                                Some(close_cap)
                             } else {
                                 None
                             }
-                        }
-                    } else if bounded_step_opt.is_some_and(|(max_net, max_cash)| {
-                        !eval_cap.cures
-                            && bounded_step_cannot_cure(
-                                additive,
-                                target,
-                                base_snap.marks_known,
-                                running_im,
-                                running_mm,
-                                *proj_collateral,
-                                *proj_cash,
-                                close_cap,
-                                max_net,
-                                max_cash,
-                            )
-                    }) {
-                        None
-                    } else {
-                        let mut found_interior: Option<u64> = None;
-                        for k in 1..close_cap {
-                            let Some(ev) = eval_single_level_k_counted(
-                                pos_idx,
-                                k,
-                                lvl.price_ticks,
-                                *proj_cash,
-                                *proj_collateral,
-                                base_snap.marks_known,
-                                target,
-                                additive,
-                                base_other_im,
-                                base_other_mm,
-                                config,
-                                model,
-                                scratch,
-                                evals_used,
-                            )?
-                            else {
-                                if eval_cap.cures {
-                                    found_interior = Some(close_cap);
-                                    break;
-                                }
-                                if scratch.intents_buf.len() > stage3_intent_start {
-                                    return Ok(CloseoutOutcome::PartialCloseout);
-                                }
-                                restore_stage3_on_abort(
-                                    stage3_intent_start,
-                                    saved_cash,
-                                    saved_col,
-                                    saved_eq,
-                                    proj_cash,
-                                    proj_collateral,
-                                    proj_equity,
-                                    scratch,
-                                );
-                                return Ok(CloseoutOutcome::BudgetExhausted);
-                            };
-                            if ev.cures {
-                                found_interior = Some(k);
-                                break;
-                            }
-                        }
-
-                        if found_interior.is_some() {
-                            found_interior
-                        } else if eval_cap.cures {
-                            Some(close_cap)
-                        } else {
-                            None
                         }
                     };
 
@@ -1924,6 +2115,350 @@ fn bounded_step_cannot_cure(
             || i128::from(close_cap)
                 .checked_mul(max_cash_delta_per_lot)
                 .is_some_and(|max_gain| max_gain < cash_gap))
+}
+
+#[inline]
+fn ceil_mul_div_u64_opt(a: u128, b: u128, d: u128, cap: u64) -> Option<u64> {
+    if d == 0 {
+        return None;
+    }
+    if a == 0 || b == 0 {
+        return Some(0);
+    }
+    let prod = U256::mul_u128(a, b);
+    let Ok((q, r)) = prod.div_rem_u128(d) else {
+        return None;
+    };
+    let q_ceil = if r > 0 { q.checked_add(U256::ONE)? } else { q };
+    if q_ceil.hi != 0 {
+        return None;
+    }
+    let k = u64::try_from(q_ceil.lo).ok()?;
+    (k <= cap).then_some(k)
+}
+
+#[inline]
+fn max_k_lt_mul_div(a: u128, b: u128, d: u128, cap: u64) -> u64 {
+    if a == 0 || b == 0 || d == 0 {
+        return 0;
+    }
+    let Some(prod_minus_1) = U256::mul_u128(a, b).checked_sub(U256::ONE) else {
+        return 0;
+    };
+    let Ok((q, _)) = prod_minus_1.div_rem_u128(d) else {
+        return 0;
+    };
+    if q.hi != 0 {
+        cap
+    } else {
+        u64::try_from(q.lo).map_or(cap, |v| v.min(cap))
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn affine_band_cannot_cure(
+    additive: bool,
+    target: CloseoutTarget,
+    marks_known: bool,
+    running_im: i128,
+    running_mm: i128,
+    proj_collateral: i128,
+    proj_cash: i128,
+    close_cap: u64,
+    slope_num: i128,
+    slope_den: u128,
+    slack_quanta: i128,
+    max_cash_delta_per_lot: i128,
+) -> bool {
+    if !additive || target == CloseoutTarget::Flat {
+        return false;
+    }
+    if !marks_known {
+        return true;
+    }
+    let cur_target_margin = match target {
+        CloseoutTarget::Initial => running_im,
+        CloseoutTarget::Maintenance => running_mm,
+        CloseoutTarget::Flat => return false,
+    };
+    let cash_gap = proj_cash.saturating_neg().max(0);
+    if cash_gap > 0
+        && (max_cash_delta_per_lot <= 0
+            || i128::from(close_cap)
+                .checked_mul(max_cash_delta_per_lot)
+                .is_some_and(|max_gain| max_gain < cash_gap))
+    {
+        return true;
+    }
+    let margin_gap = cur_target_margin.saturating_sub(proj_collateral).max(0);
+    if margin_gap == 0 {
+        return false;
+    }
+    if slope_num <= 0 {
+        if margin_gap > slack_quanta {
+            return true;
+        }
+        if slope_num < 0 {
+            let rem_slack = (slack_quanta - margin_gap) as u128;
+            return max_k_lt_mul_div(rem_slack, slope_den, slope_num.unsigned_abs(), close_cap)
+                == 0;
+        }
+        return false;
+    }
+    if margin_gap > slack_quanta {
+        let needed = (margin_gap - slack_quanta) as u128;
+        if ceil_mul_div_u64_opt(needed, slope_den, slope_num as u128, close_cap).is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_affine_band_level<M: MarginModel + ?Sized>(
+    pos_idx: usize,
+    price_ticks: u128,
+    target: CloseoutTarget,
+    running_im: i128,
+    running_mm: i128,
+    proj_collateral: i128,
+    proj_cash: i128,
+    close_cap: u64,
+    slope_num: i128,
+    slope_den: u128,
+    slack_quanta: i128,
+    max_cash_delta_per_lot: i128,
+    cash_monotone: bool,
+    eval_cap: &SingleLevelEval,
+    marks_known: bool,
+    additive: bool,
+    base_other_im: i128,
+    base_other_mm: i128,
+    config: &CloseoutConfig,
+    model: &M,
+    scratch: &mut LiquidationScratch,
+    evals_used: &mut u32,
+) -> Result<BandSearchOutcome, LiquidationError> {
+    if !eval_cap.cures
+        && affine_band_cannot_cure(
+            additive,
+            target,
+            marks_known,
+            running_im,
+            running_mm,
+            proj_collateral,
+            proj_cash,
+            close_cap,
+            slope_num,
+            slope_den,
+            slack_quanta,
+            max_cash_delta_per_lot,
+        )
+    {
+        return Ok(BandSearchOutcome::Found(None));
+    }
+
+    let cur_target_margin = match target {
+        CloseoutTarget::Initial => running_im,
+        CloseoutTarget::Maintenance => running_mm,
+        CloseoutTarget::Flat => 0,
+    };
+    let margin_gap = cur_target_margin.saturating_sub(proj_collateral).max(0);
+    let cash_gap = proj_cash.saturating_neg().max(0);
+
+    let lo_cash = if cash_gap > 0 {
+        if max_cash_delta_per_lot <= 0 {
+            return Ok(BandSearchOutcome::Found(None));
+        }
+        let Some(lc) = ceil_mul_div_u64_opt(
+            cash_gap as u128,
+            1,
+            max_cash_delta_per_lot as u128,
+            close_cap,
+        ) else {
+            return Ok(BandSearchOutcome::Found(None));
+        };
+        lc.max(1)
+    } else {
+        1
+    };
+
+    if slope_num <= 0 {
+        if margin_gap > slack_quanta {
+            return Ok(BandSearchOutcome::Found(None));
+        }
+        let hi_margin = if slope_num < 0 {
+            let headroom = proj_collateral
+                .saturating_sub(cur_target_margin)
+                .saturating_add(slack_quanta);
+            if headroom <= 0 {
+                return Ok(BandSearchOutcome::Found(None));
+            }
+            max_k_lt_mul_div(
+                headroom as u128,
+                slope_den,
+                slope_num.unsigned_abs(),
+                close_cap,
+            )
+        } else {
+            close_cap
+        };
+        if lo_cash > hi_margin {
+            return Ok(BandSearchOutcome::Found(None));
+        }
+        for k in lo_cash..=hi_margin {
+            if k == close_cap {
+                if eval_cap.cures {
+                    return Ok(BandSearchOutcome::Found(Some(close_cap)));
+                }
+                break;
+            }
+            let Some(ev) = eval_single_level_k_counted(
+                pos_idx,
+                k,
+                price_ticks,
+                proj_cash,
+                proj_collateral,
+                marks_known,
+                target,
+                additive,
+                base_other_im,
+                base_other_mm,
+                config,
+                model,
+                scratch,
+                evals_used,
+            )?
+            else {
+                return Ok(BandSearchOutcome::Found(if eval_cap.cures {
+                    Some(close_cap)
+                } else {
+                    None
+                }));
+            };
+            if ev.cures {
+                return Ok(BandSearchOutcome::Found(Some(k)));
+            }
+        }
+        return Ok(BandSearchOutcome::Found(None));
+    }
+
+    let lo_margin = if margin_gap <= slack_quanta {
+        1_u64
+    } else {
+        let Some(lm) = ceil_mul_div_u64_opt(
+            (margin_gap - slack_quanta) as u128,
+            slope_den,
+            slope_num as u128,
+            close_cap,
+        ) else {
+            return Ok(BandSearchOutcome::Found(None));
+        };
+        lm.max(1)
+    };
+    let lo = lo_margin.max(lo_cash);
+    let hi = if cash_gap == 0 && (cash_monotone || max_cash_delta_per_lot <= 0) {
+        let hi_margin = ceil_mul_div_u64_opt(
+            (margin_gap + slack_quanta) as u128,
+            slope_den,
+            slope_num as u128,
+            close_cap,
+        )
+        .unwrap_or(close_cap);
+        hi_margin.clamp(lo, close_cap)
+    } else {
+        close_cap
+    };
+
+    let mut left = lo;
+    let mut right = hi;
+    let mut best_verified_k = if eval_cap.cures {
+        Some(close_cap)
+    } else {
+        None
+    };
+    let rem_budget = config.max_search_evals.saturating_sub(*evals_used);
+    let span = right - left;
+    let allow_direct_scan = span <= 16
+        || (span <= 256
+            && u64::from(rem_budget)
+                >= if eval_cap.cures {
+                    span
+                } else {
+                    span.saturating_mul(2)
+                });
+    if !allow_direct_scan {
+        while right - left > 16 {
+            let mid = left + (right - left) / 2;
+            let Some(ev) = eval_single_level_k_counted(
+                pos_idx,
+                mid,
+                price_ticks,
+                proj_cash,
+                proj_collateral,
+                marks_known,
+                target,
+                additive,
+                base_other_im,
+                base_other_mm,
+                config,
+                model,
+                scratch,
+                evals_used,
+            )?
+            else {
+                return Ok(match best_verified_k {
+                    Some(k) => BandSearchOutcome::Found(Some(k)),
+                    None => BandSearchOutcome::BudgetHitNoCure,
+                });
+            };
+            if ev.cures {
+                best_verified_k = Some(best_verified_k.map_or(mid, |b| b.min(mid)));
+                right = mid;
+            } else if proj_cash.saturating_add(ev.cash_delta) < 0 && max_cash_delta_per_lot <= 0 {
+                right = mid;
+            } else {
+                left = mid + 1;
+            }
+        }
+    }
+
+    for k in left..=right {
+        if k == close_cap {
+            if eval_cap.cures {
+                return Ok(BandSearchOutcome::Found(Some(close_cap)));
+            }
+            break;
+        }
+        let Some(ev) = eval_single_level_k_counted(
+            pos_idx,
+            k,
+            price_ticks,
+            proj_cash,
+            proj_collateral,
+            marks_known,
+            target,
+            additive,
+            base_other_im,
+            base_other_mm,
+            config,
+            model,
+            scratch,
+            evals_used,
+        )?
+        else {
+            return Ok(match best_verified_k {
+                Some(bk) => BandSearchOutcome::Found(Some(bk)),
+                None => BandSearchOutcome::BudgetHitNoCure,
+            });
+        };
+        if ev.cures {
+            return Ok(BandSearchOutcome::Found(Some(k)));
+        }
+    }
+
+    Ok(BandSearchOutcome::Found(best_verified_k))
 }
 
 #[allow(clippy::too_many_arguments)]
