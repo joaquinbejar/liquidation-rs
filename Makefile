@@ -1,4 +1,4 @@
-.PHONY: fmt clippy test doc bench throughput pre-push
+.PHONY: fmt clippy test alloc-test doc bench throughput pre-push
 
 fmt:
 	cargo fmt --check
@@ -9,6 +9,9 @@ clippy:
 test:
 	cargo test
 
+alloc-test:
+	cargo test --manifest-path alloc-tests/Cargo.toml --release
+
 doc:
 	cargo doc --no-deps
 
@@ -18,5 +21,5 @@ bench:
 throughput:
 	cargo bench --bench throughput_bench
 
-pre-push: fmt clippy test doc
+pre-push: fmt clippy test alloc-test doc
 	cargo bench --no-run

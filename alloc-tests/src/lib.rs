@@ -20,6 +20,13 @@ unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) }
     }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if COUNTING.load(Ordering::Relaxed) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
 }
 
 #[global_allocator]
@@ -28,14 +35,47 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CountingResetGuard;
+
+    impl Drop for CountingResetGuard {
+        fn drop(&mut self) {
+            COUNTING.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn assert_zero_allocs<R>(label: &str, f: impl FnOnce() -> R) -> R {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ALLOC_COUNT.store(0, Ordering::SeqCst);
+        COUNTING.store(true, Ordering::SeqCst);
+        let _reset = CountingResetGuard;
+        let out = f();
+        COUNTING.store(false, Ordering::SeqCst);
+        let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+        assert_eq!(
+            allocs, 0,
+            "{label}: expected 0 heap allocations on warm path, observed {allocs}"
+        );
+        out
+    }
     use liquidation_rs::{
         AccountHealth, AccountSnapshot, AdlInstrumentInput, AdlPolicy, Adr0014Ranking,
-        BookLiquidityView, CloseTimeInForce, CloseoutConfig, CloseoutOrdering, CloseoutOutcome,
-        CloseoutPolicy, CloseoutTarget, CounterpartyCandidate, LinearInstrumentRates,
-        LinearPositionParams, LiquidationPriceResult, LiquidationScratch, LiquidityLevel,
-        PerPositionLinearModel, PositionSnapshot, ReferencePriceMode, assess_health,
-        compute_insurance_draw, linear_liquidation_price, plan_adl_with_scratch,
-        plan_batch_with_scratch, plan_closeout_with_scratch,
+        BookLiquidityView, CcpWaterfallResult, CloseTimeInForce, CloseoutConfig, CloseoutOrdering,
+        CloseoutOutcome, CloseoutPolicy, CloseoutTarget, CollateralPriority, CounterpartyCandidate,
+        DefaultWaterfallPolicy, DutchAuctionConfig, InstrumentMarginProfile, InsuranceFund,
+        InsuranceFundConfig, InversePositionParams, LeftoverQuantaPolicy, LinearInstrumentRates,
+        LinearPositionParams, LiquidationError, LiquidationIntent, LiquidationPriceResult,
+        LiquidationScratch, LiquidationStateTracker, LiquidityLevel, MarginCallConfig, MarginModel,
+        MonotonicityGuarantee, MonotonicityQuery, OptionLiqParams, PenaltySplitConfig,
+        PerPositionLinearModel, PositionSnapshot, PredicateContext, ProfitableAccount,
+        ReferencePriceMode, SocializedResidualPolicy, SurvivorDfMember, TimestampNs, assess_health,
+        compute_insurance_draw, decide_residual, dutch_auction_clearing_price,
+        evaluate_ccp_waterfall, inverse_liquidation_price, linear_liquidation_price,
+        option_liquidation_price, plan_adl_with_scratch, plan_batch_with_scratch,
+        plan_closeout_with_scratch, plan_socialized_loss, split_liquidation_penalty,
     };
 
     struct StaticBook {
@@ -48,8 +88,68 @@ mod tests {
         }
     }
 
-    #[test]
-    fn native_hot_paths_perform_zero_heap_allocations() {
+    struct TenLevelBook {
+        bids: [LiquidityLevel; 10],
+        asks: [LiquidityLevel; 10],
+    }
+
+    impl BookLiquidityView for TenLevelBook {
+        fn opposite_levels(&self, _instrument_id: u64, is_sell_close: bool) -> &[LiquidityLevel] {
+            if is_sell_close {
+                &self.bids
+            } else {
+                &self.asks
+            }
+        }
+    }
+
+    struct OptionMonotoneModel {
+        inner: PerPositionLinearModel,
+    }
+
+    impl MarginModel for OptionMonotoneModel {
+        fn margin_for(
+            &self,
+            positions: &[PositionSnapshot],
+        ) -> Result<(i128, i128), LiquidationError> {
+            self.inner.margin_for(positions)
+        }
+
+        fn profile(&self, instrument_id: u64) -> InstrumentMarginProfile {
+            self.inner.profile(instrument_id)
+        }
+
+        fn monotone_domain(&self, ctx: &PredicateContext<'_>) -> MonotonicityGuarantee {
+            match ctx.query {
+                MonotonicityQuery::OptionLiquidationPrice { .. } => {
+                    MonotonicityGuarantee::PredicateMonotone
+                }
+                _ => self.inner.monotone_domain(ctx),
+            }
+        }
+    }
+
+    fn make_positions(count: u64, lots: i64) -> Vec<PositionSnapshot> {
+        (1..=count)
+            .map(|id| PositionSnapshot {
+                instrument_id: id,
+                quantity_lots: if id % 3 == 0 { -lots } else { lots },
+                mark_price_ticks: 100,
+                index_price_ticks: 100,
+                tick_size: 1,
+                contract_num: 1,
+                contract_den: 1,
+                lot_size: 1,
+                initial_margin: 200,
+                maintenance_margin: 100 + i128::from(id),
+                estimated_cash_release_per_lot: 0,
+                delta_notional: 2_000,
+                estimated_slippage_bps: 10,
+            })
+            .collect()
+    }
+
+    fn check_native_hot_paths() {
         let model = PerPositionLinearModel::new(
             [],
             LinearInstrumentRates {
@@ -178,48 +278,45 @@ mod tests {
         )
         .unwrap();
 
-        ALLOC_COUNT.store(0, Ordering::SeqCst);
-        COUNTING.store(true, Ordering::SeqCst);
-
-        let h = assess_health(&snap, Some(AccountHealth::Healthy));
-        let d = compute_insurance_draw(500, 200);
-        let p = linear_liquidation_price(&linear).unwrap();
-        let batch = plan_batch_with_scratch(&due, 1, &mut scratch);
-        let batch_len = batch.len();
-        let plan = plan_closeout_with_scratch(
-            2,
-            1,
-            2,
-            0,
-            &snap,
-            None,
-            &[pos],
-            &[],
-            &cfg,
-            &model,
-            &book,
-            &mut scratch,
-        )
-        .unwrap();
-        let adl_plan = plan_adl_with_scratch(
-            10,
-            1,
-            10,
-            0,
-            &[],
-            500,
-            &adl_inputs,
-            AdlPolicy::Adr0014 {
-                max_shift_num: 1,
-                max_shift_den: 2,
-            },
-            &Adr0014Ranking,
-            &mut adl_scratch,
-        )
-        .unwrap();
-
-        COUNTING.store(false, Ordering::SeqCst);
-        let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
+        let (h, d, p, batch_len, plan, adl_plan) = assert_zero_allocs("native_hot_paths", || {
+            let h = assess_health(&snap, Some(AccountHealth::Healthy));
+            let d = compute_insurance_draw(500, 200);
+            let p = linear_liquidation_price(&linear).unwrap();
+            let batch = plan_batch_with_scratch(&due, 1, &mut scratch);
+            let batch_len = batch.len();
+            let plan = plan_closeout_with_scratch(
+                2,
+                1,
+                2,
+                0,
+                &snap,
+                None,
+                &[pos],
+                &[],
+                &cfg,
+                &model,
+                &book,
+                &mut scratch,
+            )
+            .unwrap();
+            let adl_plan = plan_adl_with_scratch(
+                10,
+                1,
+                10,
+                0,
+                &[],
+                500,
+                &adl_inputs,
+                AdlPolicy::Adr0014 {
+                    max_shift_num: 1,
+                    max_shift_den: 2,
+                },
+                &Adr0014Ranking,
+                &mut adl_scratch,
+            )
+            .unwrap();
+            (h, d, p, batch_len, plan, adl_plan)
+        });
 
         assert_eq!(h, AccountHealth::ReduceOnly);
         assert_eq!(d.drawn, 200);
@@ -227,6 +324,464 @@ mod tests {
         assert_eq!(batch_len, 3);
         assert_eq!(plan.outcome, CloseoutOutcome::TargetMet);
         assert_eq!(adl_plan.intents_count, 40);
-        assert_eq!(allocs, 0, "expected 0 heap allocations on native hot paths");
+    }
+
+    fn check_multi_position_closeout_policies() {
+        let model = PerPositionLinearModel::new(
+            [],
+            LinearInstrumentRates {
+                im_rate_num: 10,
+                mm_rate_num: 5,
+                rate_den: 100,
+            },
+        )
+        .unwrap();
+        let book = TenLevelBook {
+            bids: core::array::from_fn(|i| LiquidityLevel {
+                price_ticks: 100 - (i as u128 / 2),
+                qty_lots: 2,
+            }),
+            asks: core::array::from_fn(|i| LiquidityLevel {
+                price_ticks: 100 + (i as u128 / 2),
+                qty_lots: 2,
+            }),
+        };
+        let positions = make_positions(5, 20);
+        let never_curing = AccountSnapshot::new(-1_000_000, -1_000_000, -1_000_000, 1_000, 500);
+        let curable = AccountSnapshot::new(1_000, 460, 460, 1_000, 500);
+        let prios = [CollateralPriority {
+            asset_id: 900,
+            available_lots: 50,
+            min_lot: 1,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            index_price_ticks: 100,
+            mark_price_ticks: 100,
+            tick_size: 1,
+            credited_collateral_per_lot: 0,
+            max_slippage_num: 5,
+            max_slippage_den: 100,
+            reference_mode: ReferencePriceMode::Index,
+        }];
+        let mut scratch = LiquidationScratch::with_capacity(16, 128, 64);
+
+        let policies: [(
+            &str,
+            CloseoutPolicy,
+            &AccountSnapshot,
+            &[CollateralPriority],
+        ); 6] = [
+            (
+                "SteppedBookSweep 5pos x 10lvl never-curing",
+                CloseoutPolicy::SteppedBookSweep {
+                    ordering: CloseoutOrdering::LargestMaintenance,
+                    target: CloseoutTarget::Maintenance,
+                },
+                &never_curing,
+                &[],
+            ),
+            (
+                "SteppedBookSweep 5pos x 10lvl curable + bisection",
+                CloseoutPolicy::SteppedBookSweep {
+                    ordering: CloseoutOrdering::HighestDeltaRisk,
+                    target: CloseoutTarget::Maintenance,
+                },
+                &curable,
+                &[],
+            ),
+            (
+                "SteppedBookSweep 5pos x 10lvl Flat",
+                CloseoutPolicy::SteppedBookSweep {
+                    ordering: CloseoutOrdering::CashFirst,
+                    target: CloseoutTarget::Flat,
+                },
+                &never_curing,
+                &[],
+            ),
+            (
+                "FullFlatten 5pos",
+                CloseoutPolicy::FullFlatten,
+                &never_curing,
+                &[],
+            ),
+            (
+                "ProRataPortfolio 5pos grid=16",
+                CloseoutPolicy::ProRataPortfolio {
+                    target: CloseoutTarget::Maintenance,
+                    non_monotone_grid_steps: 16,
+                },
+                &curable,
+                &[],
+            ),
+            (
+                "SteppedBookSweep + Stage-2 waterfall 5pos",
+                CloseoutPolicy::SteppedBookSweep {
+                    ordering: CloseoutOrdering::LowestSlippage,
+                    target: CloseoutTarget::Initial,
+                },
+                &curable,
+                &prios,
+            ),
+        ];
+
+        for (label, policy, snap, collateral_prios) in policies {
+            let cfg = CloseoutConfig {
+                policy,
+                reference_mode: ReferencePriceMode::Index,
+                max_slippage_num: 5,
+                max_slippage_den: 100,
+                max_levels: 10,
+                taker_fee_num: 5,
+                taker_fee_den: 10_000,
+                max_search_evals: 1_024,
+                allow_non_monotone_fallback: true,
+                tif: CloseTimeInForce::Ioc,
+            };
+            let warm = plan_closeout_with_scratch(
+                1,
+                1,
+                1,
+                0,
+                snap,
+                None,
+                &positions,
+                collateral_prios,
+                &cfg,
+                &model,
+                &book,
+                &mut scratch,
+            )
+            .unwrap();
+            let hot = assert_zero_allocs(label, || {
+                plan_closeout_with_scratch(
+                    1,
+                    1,
+                    1,
+                    0,
+                    snap,
+                    None,
+                    &positions,
+                    collateral_prios,
+                    &cfg,
+                    &model,
+                    &book,
+                    &mut scratch,
+                )
+                .unwrap()
+            });
+            assert_eq!(warm, hot);
+        }
+    }
+
+    fn check_generic_prorata_adl() {
+        let mk = |n: u64, sign: i64| -> Vec<CounterpartyCandidate> {
+            (1..=n)
+                .map(|id| CounterpartyCandidate {
+                    account_id: id + 10,
+                    position_lots: sign * 3,
+                    mark_value_quanta: 300 + i128::from(id % 97),
+                    basis_quanta: 250 + i128::from(id % 89),
+                    upnl_quanta: i128::from(id % 400) - 100,
+                    collateral_quanta: 1_000 + i128::from(id % 1_000),
+                    equity_quanta: 1_000,
+                    margin_quanta: 100,
+                    in_liquidation: id % 20 == 0,
+                    shortfall_x_quanta: if id % 50 == 0 { 5 } else { 0 },
+                })
+                .collect()
+        };
+        let c_short = mk(500, -1);
+        let c_long = mk(500, 1);
+        let inputs = [
+            AdlInstrumentInput {
+                instrument_id: 1,
+                bankrupt_qty_lots: 900,
+                mark_price_ticks: 101,
+                lot_size: 1,
+                contract_num: 3,
+                contract_den: 7,
+                is_option: false,
+                candidates: &c_short,
+            },
+            AdlInstrumentInput {
+                instrument_id: 2,
+                bankrupt_qty_lots: -600,
+                mark_price_ticks: 55,
+                lot_size: 2,
+                contract_num: 1,
+                contract_den: 1,
+                is_option: true,
+                candidates: &c_long,
+            },
+            AdlInstrumentInput {
+                instrument_id: 3,
+                bankrupt_qty_lots: 1_500,
+                mark_price_ticks: 9,
+                lot_size: 1,
+                contract_num: 1,
+                contract_den: 3,
+                is_option: false,
+                candidates: &c_short,
+            },
+        ];
+        let mut scratch = LiquidationScratch::with_capacity(16, 2_048, 2_048);
+
+        for (label, policy) in [
+            (
+                "GenericProRata + LargestRemainderByAccountId",
+                AdlPolicy::GenericProRata {
+                    max_shift_num: 3,
+                    max_shift_den: 2,
+                    leftover_policy: LeftoverQuantaPolicy::LargestRemainderByAccountId,
+                },
+            ),
+            (
+                "GenericProRata + CcpAbsorbs",
+                AdlPolicy::GenericProRata {
+                    max_shift_num: 1,
+                    max_shift_den: 4,
+                    leftover_policy: LeftoverQuantaPolicy::CcpAbsorbs,
+                },
+            ),
+            (
+                "GenericProRata + RemainUncovered",
+                AdlPolicy::GenericProRata {
+                    max_shift_num: 1,
+                    max_shift_den: 2,
+                    leftover_policy: LeftoverQuantaPolicy::RemainUncovered,
+                },
+            ),
+        ] {
+            let warm = plan_adl_with_scratch(
+                1,
+                1,
+                1,
+                0,
+                &[],
+                123_457,
+                &inputs,
+                policy,
+                &Adr0014Ranking,
+                &mut scratch,
+            )
+            .unwrap();
+            let hot = assert_zero_allocs(label, || {
+                plan_adl_with_scratch(
+                    1,
+                    1,
+                    1,
+                    0,
+                    &[],
+                    123_457,
+                    &inputs,
+                    policy,
+                    &Adr0014Ranking,
+                    &mut scratch,
+                )
+                .unwrap()
+            });
+            assert_eq!(warm, hot);
+        }
+    }
+
+    fn check_socialized_loss_and_ccp_waterfall() {
+        let winners: Vec<ProfitableAccount> = (0..1_000_u64)
+            .map(|i| ProfitableAccount {
+                account_id: 2_000 - i,
+                profit_quanta: 1 + i128::from(i % 77),
+            })
+            .collect();
+        let mut sorted_winners = Vec::with_capacity(1_000);
+        let mut intents_out: Vec<LiquidationIntent> = Vec::with_capacity(1_000);
+        let mut next_id = 1_u64;
+        let warm_sl = plan_socialized_loss(
+            31_337,
+            &winners,
+            SocializedResidualPolicy::CcpAbsorbs,
+            &mut next_id,
+            &mut sorted_winners,
+            &mut intents_out,
+        )
+        .unwrap();
+        let hot_sl = assert_zero_allocs("plan_socialized_loss", || {
+            intents_out.clear();
+            next_id = 1;
+            plan_socialized_loss(
+                31_337,
+                &winners,
+                SocializedResidualPolicy::CcpAbsorbs,
+                &mut next_id,
+                &mut sorted_winners,
+                &mut intents_out,
+            )
+            .unwrap()
+        });
+        assert_eq!(warm_sl, hot_sl);
+
+        let survivors: Vec<SurvivorDfMember> = (0..1_000_u64)
+            .map(|i| SurvivorDfMember {
+                account_id: 5_000 - i,
+                contribution_quanta: 10 + i128::from(i % 13),
+            })
+            .collect();
+        let mut sorted_survivors = Vec::with_capacity(1_000);
+        let mut debits_out = Vec::with_capacity(1_000);
+        let warm_wf: CcpWaterfallResult = evaluate_ccp_waterfall(
+            50_000,
+            100,
+            100,
+            100,
+            &survivors,
+            &mut sorted_survivors,
+            &mut debits_out,
+        )
+        .unwrap();
+        let hot_wf = assert_zero_allocs("evaluate_ccp_waterfall", || {
+            debits_out.clear();
+            evaluate_ccp_waterfall(
+                50_000,
+                100,
+                100,
+                100,
+                &survivors,
+                &mut sorted_survivors,
+                &mut debits_out,
+            )
+            .unwrap()
+        });
+        assert_eq!(warm_wf, hot_wf);
+    }
+
+    fn check_insurance_fund_warm_operations() {
+        let mut fund = InsuranceFund::new(1_000_000, InsuranceFundConfig::default()).unwrap();
+        // Warm up the internal earmarks Vec capacity up to 256 concurrent accounts.
+        for a in (0..256_u64).rev() {
+            let _ = fund.set_earmark(a, 10, a + 1).unwrap();
+        }
+
+        assert_zero_allocs("InsuranceFund warm operations", || {
+            // 1. Update existing earmarks and query balances.
+            for a in 0..256_u64 {
+                let _ = fund.earmark_of(a);
+                let _ = fund.free_balance_for(a);
+                let _ = fund.set_earmark(a, 12, a + 1_000).unwrap();
+            }
+            // 2. Apply draws (removing earmarks) and re-earmark within existing Vec capacity.
+            for a in 0..256_u64 {
+                let _ = fund.apply_draw(a, 7, a + 2_000);
+                let _ = fund.set_earmark(a, 10, a + 3_000).unwrap();
+            }
+            // 3. Release earmarks and re-earmark within existing Vec capacity.
+            for a in 0..128_u64 {
+                let _ = fund.release_earmark(a, a + 4_000);
+                let _ = fund.set_earmark(a, 10, a + 5_000).unwrap();
+            }
+        });
+    }
+
+    fn check_pure_helpers_and_option_bisection() {
+        let opt_model = OptionMonotoneModel {
+            inner: PerPositionLinearModel::new(
+                [],
+                LinearInstrumentRates {
+                    im_rate_num: 10,
+                    mm_rate_num: 5,
+                    rate_den: 100,
+                },
+            )
+            .unwrap(),
+        };
+        let opt_snap = AccountSnapshot::new(500, 500, 500, 100, 50);
+        let opt_pos = [PositionSnapshot {
+            instrument_id: 10,
+            quantity_lots: -2,
+            mark_price_ticks: 20,
+            index_price_ticks: 50_000,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            lot_size: 10,
+            initial_margin: 100,
+            maintenance_margin: 50,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: -100_000,
+            estimated_slippage_bps: 0,
+        }];
+        let opt_params = OptionLiqParams {
+            instrument_id: 10,
+            is_call: true,
+            index_lo_ticks: 1,
+            index_hi_ticks: 1_000_000_000,
+            tick_size: 1,
+            taker_fee_num: 1,
+            taker_fee_den: 1_000,
+            max_search_evals: 32,
+        };
+        let inv = InversePositionParams {
+            notional_units: 100_000,
+            entry_price_ticks: 50_000,
+            is_long: true,
+            coin_collateral_num: 1,
+            coin_collateral_den: 2,
+            maintenance_rate_num: 50,
+            fee_rate_num: 5,
+            rate_den: 1_000,
+            tick_size: 5,
+        };
+        let auc = DutchAuctionConfig {
+            auction_id: 1,
+            account: 2,
+            start_ts: TimestampNs(0),
+            duration_ns: 1_000,
+            start_discount_bps: 10,
+            max_discount_bps: 900,
+            tick_size: 5,
+            is_sell: true,
+        };
+        let split = PenaltySplitConfig {
+            liquidator_bps: 5_000,
+            insurance_bps: 3_000,
+            venue_bps: 2_000,
+            insurance_inflows_enabled: true,
+        };
+        let mut tracker = LiquidationStateTracker::new(MarginCallConfig {
+            grace_duration_ns: Some(10),
+            cure_target: CloseoutTarget::Maintenance,
+            hard_mm_bps: Some(5_000),
+        });
+        let _ = tracker.on_snapshot(&opt_snap, TimestampNs(1)).unwrap();
+
+        let opt_res = assert_zero_allocs("pure helpers + option_liquidation_price", || {
+            let opt =
+                option_liquidation_price(&opt_model, &opt_snap, &opt_pos, &opt_params, |idx| {
+                    Ok(idx >= 543_210_987)
+                })
+                .unwrap();
+            let _ = inverse_liquidation_price(&inv).unwrap();
+            let _ = dutch_auction_clearing_price(&auc, 12_345, TimestampNs(500)).unwrap();
+            let _ = split_liquidation_penalty(1_000_003, &split).unwrap();
+            let _ = tracker.on_snapshot(&opt_snap, TimestampNs(5)).unwrap();
+            let _ = decide_residual(
+                AccountHealth::Bankrupt,
+                10,
+                5,
+                true,
+                false,
+                DefaultWaterfallPolicy::XynthexAdr0014,
+            );
+            opt
+        });
+        assert_eq!(opt_res, LiquidationPriceResult::Found(543_210_987));
+    }
+
+    #[test]
+    fn native_hot_paths_perform_zero_heap_allocations() {
+        check_native_hot_paths();
+        check_multi_position_closeout_policies();
+        check_generic_prorata_adl();
+        check_socialized_loss_and_ccp_waterfall();
+        check_insurance_fund_warm_operations();
+        check_pure_helpers_and_option_bisection();
     }
 }
