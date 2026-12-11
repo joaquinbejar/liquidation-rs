@@ -87,6 +87,57 @@ impl MarginModel for OptionMonotoneModel {
     }
 }
 
+const SPLITMIX_C0: u64 = 0x9e37_79b9_7f4a_7c15;
+const SPLITMIX_M1: u64 = 0xbf58_476d_1ce4_e5b9;
+const SPLITMIX_M2: u64 = 0x94d0_49bb_1331_11eb;
+const SEED_MIX_C: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(SPLITMIX_C0);
+    x = (x ^ (x >> 30)).wrapping_mul(SPLITMIX_M1);
+    x = (x ^ (x >> 27)).wrapping_mul(SPLITMIX_M2);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn hash_account_zero_seed(account: u64) -> u64 {
+    let h1 = splitmix64(account);
+    splitmix64(h1 ^ SEED_MIX_C)
+}
+
+const fn mod_inv_odd_u64(a: u64) -> u64 {
+    let mut x = a;
+    let mut i = 0;
+    while i < 6 {
+        x = x.wrapping_mul(2_u64.wrapping_sub(a.wrapping_mul(x)));
+        i += 1;
+    }
+    x
+}
+
+const fn inv_xor_rshift(mut y: u64, shift: u32) -> u64 {
+    let mut s = shift;
+    while s < 64 {
+        y ^= y >> s;
+        s <<= 1;
+    }
+    y
+}
+
+const fn inv_splitmix64(z: u64) -> u64 {
+    let m1_inv = mod_inv_odd_u64(SPLITMIX_M1);
+    let m2_inv = mod_inv_odd_u64(SPLITMIX_M2);
+    let x = inv_xor_rshift(z, 31).wrapping_mul(m2_inv);
+    let x = inv_xor_rshift(x, 27).wrapping_mul(m1_inv);
+    inv_xor_rshift(x, 30).wrapping_sub(SPLITMIX_C0)
+}
+
+const fn invert_hash_zero_seed(target: u64) -> u64 {
+    let h1 = inv_splitmix64(target) ^ SEED_MIX_C;
+    inv_splitmix64(h1)
+}
+
 fn shuffled_u64s(n: usize) -> Vec<u64> {
     let mut state = 99_u64;
     let mut out: Vec<u64> = (0..n as u64).collect();
@@ -1155,8 +1206,8 @@ fn main() {
     rows.push(measure(
         "stepped_book_sweep_affine_band_pos_slope_jitter_scan",
         1,
-        8,
-        1_000,
+        64,
+        2_000,
         || {
             let _ = black_box(
                 plan_closeout_with_scratch(
@@ -1178,8 +1229,278 @@ fn main() {
         },
     ));
 
+    let affine_r5_p4_cfg_b32 = CloseoutConfig {
+        max_search_evals: 32,
+        ..affine_r5_p4_cfg
+    };
+    let r5p4_b32_plan = plan_closeout_with_scratch(
+        3,
+        7,
+        1,
+        0,
+        &affine_r5_p4_snap,
+        None,
+        &affine_r5_p4_positions,
+        &[],
+        &affine_r5_p4_cfg_b32,
+        &affine_r5_p3_model,
+        &affine_r5_p4_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(r5p4_b32_plan.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(r5p4_b32_plan.intents_count, 1);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 1_367,
+            limit_ticks: 329,
+            ..
+        }
+    ));
+    rows.push(measure(
+        "stepped_book_sweep_affine_band_pos_slope_jitter_scan_budget32",
+        1,
+        64,
+        2_000,
+        || {
+            let _ = black_box(
+                plan_closeout_with_scratch(
+                    3,
+                    7,
+                    1,
+                    0,
+                    black_box(&affine_r5_p4_snap),
+                    None,
+                    black_box(&affine_r5_p4_positions),
+                    &[],
+                    black_box(&affine_r5_p4_cfg_b32),
+                    &affine_r5_p3_model,
+                    &affine_r5_p4_book,
+                    &mut affine_scratch,
+                )
+                .unwrap(),
+            );
+        },
+    ));
+
+    // Wide-window AffineBand SteppedBookSweep (issue #76 / c4 & c7).
+    let mut c4_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: 10_000_000,
+        mark_price_ticks: 1_000_000,
+        index_price_ticks: 1_000_000,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 1_000_000,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (c4_im, c4_mm) = affine_r5_p3_model.position_margin(&c4_pos).unwrap();
+    c4_pos.initial_margin = c4_im;
+    c4_pos.maintenance_margin = c4_mm;
+    let c4_snap = AccountSnapshot::new(1_000_000_000_000, c4_mm - 2, c4_mm - 2, c4_im, c4_mm);
+    let c4_levels = [LiquidityLevel {
+        price_ticks: 992_681,
+        qty_lots: 10_000_000,
+    }];
+    let c4_book = SliceBook { levels: &c4_levels };
+    let c4_positions = [c4_pos];
+    let c4_cfg_b32 = CloseoutConfig {
+        taker_fee_num: 27,
+        taker_fee_den: 10_000,
+        max_search_evals: 32,
+        ..affine_r5_p3_cfg
+    };
+    let c4_plan_b32 = plan_closeout_with_scratch(
+        4,
+        7,
+        1,
+        0,
+        &c4_snap,
+        None,
+        &c4_positions,
+        &[],
+        &c4_cfg_b32,
+        &affine_r5_p3_model,
+        &c4_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(c4_plan_b32.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(c4_plan_b32.intents_count, 1);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots,
+            limit_ticks: 992_681,
+            ..
+        } if qty_lots >= 2_632_600
+    ));
+    rows.push(measure(
+        "stepped_book_sweep_affine_band_c4_1m_budget32",
+        1,
+        64,
+        2_000,
+        || {
+            let _ = black_box(
+                plan_closeout_with_scratch(
+                    4,
+                    7,
+                    1,
+                    0,
+                    black_box(&c4_snap),
+                    None,
+                    black_box(&c4_positions),
+                    &[],
+                    black_box(&c4_cfg_b32),
+                    &affine_r5_p3_model,
+                    &c4_book,
+                    &mut affine_scratch,
+                )
+                .unwrap(),
+            );
+        },
+    ));
+
+    let c4_cfg_b1024 = CloseoutConfig {
+        max_search_evals: 1_024,
+        ..c4_cfg_b32
+    };
+    let c4_plan_b1024 = plan_closeout_with_scratch(
+        5,
+        7,
+        1,
+        0,
+        &c4_snap,
+        None,
+        &c4_positions,
+        &[],
+        &c4_cfg_b1024,
+        &affine_r5_p3_model,
+        &c4_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(c4_plan_b1024.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(c4_plan_b1024.intents_count, 1);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 2_632_600,
+            limit_ticks: 992_681,
+            ..
+        }
+    ));
+    rows.push(measure(
+        "stepped_book_sweep_affine_band_c4_1m_budget1024",
+        1,
+        64,
+        2_000,
+        || {
+            let _ = black_box(
+                plan_closeout_with_scratch(
+                    5,
+                    7,
+                    1,
+                    0,
+                    black_box(&c4_snap),
+                    None,
+                    black_box(&c4_positions),
+                    &[],
+                    black_box(&c4_cfg_b1024),
+                    &affine_r5_p3_model,
+                    &c4_book,
+                    &mut affine_scratch,
+                )
+                .unwrap(),
+            );
+        },
+    ));
+
+    let mut c7_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: 1_000_000,
+        mark_price_ticks: 1_000_000,
+        index_price_ticks: 1_000_000,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 1_000_000,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (c7_im, c7_mm) = affine_r5_p3_model.position_margin(&c7_pos).unwrap();
+    c7_pos.initial_margin = c7_im;
+    c7_pos.maintenance_margin = c7_mm;
+    let c7_snap = AccountSnapshot::new(1_000_000_000_000, c7_mm - 4, c7_mm - 4, c7_im, c7_mm);
+    let c7_levels = [LiquidityLevel {
+        price_ticks: 992_681,
+        qty_lots: 1_000_000,
+    }];
+    let c7_book = SliceBook { levels: &c7_levels };
+    let c7_positions = [c7_pos];
+    let c7_plan = plan_closeout_with_scratch(
+        6,
+        7,
+        1,
+        0,
+        &c7_snap,
+        None,
+        &c7_positions,
+        &[],
+        &c4_cfg_b32,
+        &affine_r5_p3_model,
+        &c7_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(c7_plan.outcome, CloseoutOutcome::PartialCloseout);
+    assert_eq!(c7_plan.intents_count, 1);
+    assert_eq!(c7_plan.evals_used, 0);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 1_000_000,
+            limit_ticks: 992_681,
+            ..
+        }
+    ));
+    rows.push(measure(
+        "stepped_book_sweep_affine_band_c7_1m_never_curing_budget32",
+        1,
+        64,
+        2_000,
+        || {
+            let _ = black_box(
+                plan_closeout_with_scratch(
+                    6,
+                    7,
+                    1,
+                    0,
+                    black_box(&c7_snap),
+                    None,
+                    black_box(&c7_positions),
+                    &[],
+                    black_box(&c4_cfg_b32),
+                    &affine_r5_p3_model,
+                    &c7_book,
+                    &mut affine_scratch,
+                )
+                .unwrap(),
+            );
+        },
+    ));
+
     // InsuranceFund earmark update & rolling draw+insert across load 0.50 and load 0.75
-    // (8,192 / 65,536 / 1,048,576 primary slots under Robin Hood + AVL overflow tree #78).
+    // (8,192 / 65,536 / 1,048,576 primary slots under 2-choice 8-slot buckets + overflow_count + AVL overflow tree #44/#88).
     const LARGE_BALANCE: i128 = 1_000_000_000_000_000_000_000;
     let measure_insurance_load_case = |rows: &mut Vec<BenchStats>,
                                        earmark_count: usize,
@@ -1282,6 +1603,113 @@ fn main() {
             samples,
         );
     }
+
+    // Consecutive-home 40k run set_earmark + release_earmark at seed=0 (issue #44 / R6-P1).
+    const CONSEC_CAP: usize = 49_152; // 65,536 slots = 8,192 8-slot buckets
+    const CONSEC_RUN: usize = 40_000;
+    let mut consec_fund = InsuranceFund::with_capacity(LARGE_BALANCE, CONSEC_CAP).unwrap();
+    assert_eq!(consec_fund.hash_seed(), 0);
+    let mut consec_first_id = 0_u64;
+    for i in 0..CONSEC_RUN {
+        let id = invert_hash_zero_seed(i as u64);
+        if i == 0 {
+            consec_first_id = id;
+        }
+        consec_fund.set_earmark(id, 100, i as u64).unwrap();
+    }
+    assert_eq!(consec_fund.earmark_of(consec_first_id), 100);
+    let head_ids: Vec<u64> = (1..=1_024_u64)
+        .map(|k| invert_hash_zero_seed(k << 16))
+        .collect();
+    assert_eq!(consec_fund.earmark_of(head_ids[0]), 0);
+    consec_fund.set_earmark(head_ids[0], 250, 1).unwrap();
+    assert_eq!(consec_fund.earmark_of(head_ids[0]), 250);
+    assert!(consec_fund.release_earmark(head_ids[0], 2).is_some());
+    assert_eq!(consec_fund.earmark_of(head_ids[0]), 0);
+    let mut consec_step = 10_u64;
+    let mut head_idx = 0_usize;
+    rows.push(measure(
+        "insurance_fund_consecutive_home_40k_set_release",
+        1,
+        1_024,
+        1_000,
+        || {
+            consec_step = consec_step.wrapping_add(1);
+            let head_id = head_ids[head_idx];
+            head_idx = (head_idx + 1) & 1_023;
+            let set_intent = consec_fund
+                .set_earmark(black_box(head_id), 250, consec_step)
+                .unwrap();
+            let rel_intent = consec_fund
+                .release_earmark(black_box(head_id), consec_step)
+                .unwrap();
+            let _ = black_box((set_intent, rel_intent));
+        },
+    ));
+    drop(consec_fund);
+
+    // Honest table + 10,000 same-home overflow keys: absent non-colliding vs present overflow (issue #88 / N6-2).
+    const OVERFLOW_KEYS: usize = 10_000;
+    const HONEST_KEYS: usize = 20_000;
+    let mut overflow_fund = InsuranceFund::with_capacity(LARGE_BALANCE, CONSEC_CAP).unwrap();
+    assert_eq!(overflow_fund.hash_seed(), 0);
+    let mut flooded_ids = Vec::with_capacity(OVERFLOW_KEYS);
+    for i in 1..=OVERFLOW_KEYS {
+        let id = invert_hash_zero_seed((i as u64) << 45);
+        flooded_ids.push(id);
+        overflow_fund.set_earmark(id, 42, i as u64).unwrap();
+    }
+    let mut honest_inserted = 0_usize;
+    let mut honest_seq = 1_u64;
+    while honest_inserted < HONEST_KEYS {
+        let candidate = splitmix64(honest_seq.wrapping_add(77_000));
+        honest_seq += 1;
+        let h = hash_account_zero_seed(candidate);
+        let b1 = (h as usize) & 8_191;
+        let b2 = ((h >> 32) as usize) & 8_191;
+        if b1 >= 2 && b2 >= 2 {
+            overflow_fund
+                .set_earmark(candidate, 17, 20_000 + honest_inserted as u64)
+                .unwrap();
+            honest_inserted += 1;
+        }
+    }
+    let absent_honest_ids: Vec<u64> = (1..=4_096_u64)
+        .map(|k| invert_hash_zero_seed((k << 1) | 1))
+        .collect();
+    for &id in &absent_honest_ids {
+        assert_eq!(overflow_fund.earmark_of(id), 0);
+    }
+    let spilled_ids = &flooded_ids[16..];
+    assert_eq!(overflow_fund.earmark_of(spilled_ids[0]), 42);
+    let mut absent_idx = 0_usize;
+    rows.push(measure(
+        "insurance_fund_absent_honest_bucket_10k_overflow",
+        1,
+        FAST_BATCH,
+        FAST_SAMPLES,
+        || {
+            let id = absent_honest_ids[absent_idx];
+            absent_idx = (absent_idx + 1) & 4_095;
+            let _ = black_box(overflow_fund.earmark_of(black_box(id)));
+        },
+    ));
+    let mut spilled_idx = 0_usize;
+    rows.push(measure(
+        "insurance_fund_present_overflow_10k",
+        1,
+        256,
+        1_000,
+        || {
+            let id = spilled_ids[spilled_idx];
+            spilled_idx += 1;
+            if spilled_idx == spilled_ids.len() {
+                spilled_idx = 0;
+            }
+            let _ = black_box(overflow_fund.earmark_of(black_box(id)));
+        },
+    ));
+    drop(overflow_fund);
 
     // Stage-2 credited collateral near break-even across 10 same-price thin levels (issue #45 / N-3).
     const CDEN: i128 = 1_000_000_000_000;
@@ -1599,6 +2027,79 @@ fn main() {
                         black_box(&deep_accounts),
                         black_box(&deep_book),
                         black_box(&deep_cfg),
+                    )
+                    .unwrap(),
+                );
+            }));
+        }
+
+        // Interior zero-quantity levels (`k2_cascade_interior_zero_levels`, issue #79 / #90):
+        // 200 sequential-trigger longs crossing `Z = 0` vs `Z = 10,000` interior zero levels.
+        for (label, interior_zeros) in [
+            ("cascade_interior_zero_levels_0", 0_usize),
+            ("cascade_interior_zero_levels_10000", 10_000_usize),
+        ] {
+            let rounds = 200_usize;
+            let gamma = 1.0_f64 / 1024.0_f64;
+            let position_qty = 2.0_f64;
+            let step_delta = gamma * position_qty;
+            let z_accounts: Vec<SimulatedAccount> = (0..rounds)
+                .map(|step| {
+                    let p_step = 85.0_f64 - (step as f64) * step_delta;
+                    SimulatedAccount {
+                        account_id: (step + 1) as u64,
+                        initial_cash: 200.0 - 1.90 * p_step - 0.0015,
+                        position_qty,
+                        entry_price: 100.0,
+                        initial_margin_rate: 0.10,
+                        maintenance_margin_rate: 0.05,
+                    }
+                })
+                .collect();
+            let mut z_bid_levels = Vec::with_capacity(interior_zeros + 2);
+            z_bid_levels.push(LiquidityLevel {
+                price_ticks: 81,
+                qty_lots: 1,
+            });
+            for _ in 0..interior_zeros {
+                z_bid_levels.push(LiquidityLevel {
+                    price_ticks: 70,
+                    qty_lots: 0,
+                });
+            }
+            z_bid_levels.push(LiquidityLevel {
+                price_ticks: 59,
+                qty_lots: 1_000_000_000,
+            });
+            let z_book = BookDepthModel {
+                bid_levels: z_bid_levels,
+                ask_levels: vec![LiquidityLevel {
+                    price_ticks: 101,
+                    qty_lots: 1_000,
+                }],
+                tick_scale: 1.0,
+                lot_scale: 1.0,
+                replenishment_rate: 0.25,
+            };
+            let z_cfg = CascadeConfig {
+                initial_mark_price: 100.0,
+                initial_shock_pct: -0.15,
+                permanent_impact_gamma: gamma,
+                max_unfilled_slippage_pct: 0.25,
+                closeout_fee_rate: 0.0005,
+                initial_insurance_fund: 1.0e9,
+                max_rounds: usize::MAX,
+            };
+            let z_rep = simulate_cascade(&z_accounts, &z_book, &z_cfg).unwrap();
+            assert_eq!(z_rep.accounts_liquidated, rounds, "{label}");
+            assert_eq!(z_rep.rounds_to_converge, rounds + 1, "{label}");
+            assert_eq!(z_rep.per_round_trace.len(), rounds + 1, "{label}");
+            rows.push(measure(label, 1, 1, 200, || {
+                let _ = black_box(
+                    simulate_cascade(
+                        black_box(&z_accounts),
+                        black_box(&z_book),
+                        black_box(&z_cfg),
                     )
                     .unwrap(),
                 );
