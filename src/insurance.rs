@@ -121,6 +121,8 @@ pub struct InsuranceFundConfig {
 
 const MIN_TABLE_CAPACITY: usize = 16;
 const DEFAULT_HASH_SEED: u64 = 0;
+const PROBE_REHASH_THRESHOLD: usize = 64;
+const MAX_REHASH_ROTATIONS: usize = 4;
 
 #[inline]
 const fn splitmix64(mut x: u64) -> u64 {
@@ -134,6 +136,20 @@ const fn splitmix64(mut x: u64) -> u64 {
 const fn hash_account(account: u64, seed: u64) -> u64 {
     let h1 = splitmix64(account ^ seed);
     splitmix64(h1 ^ seed.rotate_left(31) ^ 0x517c_c1b7_2722_0a95)
+}
+
+#[inline]
+const fn rotate_hash_seed(old_seed: u64, account: u64, len: usize, attempt: usize) -> u64 {
+    let mixed = splitmix64(
+        old_seed
+            ^ splitmix64(account ^ (attempt as u64))
+            ^ (len as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+    );
+    if mixed == old_seed {
+        old_seed.wrapping_add(0x9e37_79b9_7f4a_7c15 ^ ((attempt as u64) + 1))
+    } else {
+        mixed
+    }
 }
 
 #[inline]
@@ -223,19 +239,27 @@ impl EarmarkTable {
     }
 
     #[inline]
-    fn probe(&self, account: u64, seed: u64) -> (usize, bool) {
+    fn probe_with_steps(&self, account: u64, seed: u64) -> (usize, bool, usize) {
         let mask = self.slots.len() - 1;
         let mut idx = (hash_account(account, seed) as usize) & mask;
+        let mut steps = 0usize;
         loop {
             let slot = self.slots[idx];
             if slot.earmark == 0 {
-                return (idx, false);
+                return (idx, false, steps);
             }
             if slot.account == account {
-                return (idx, true);
+                return (idx, true, steps);
             }
             idx = (idx + 1) & mask;
+            steps += 1;
         }
+    }
+
+    #[inline]
+    fn probe(&self, account: u64, seed: u64) -> (usize, bool) {
+        let (idx, found, _) = self.probe_with_steps(account, seed);
+        (idx, found)
     }
 
     #[inline]
@@ -252,15 +276,7 @@ impl EarmarkTable {
     }
 
     #[cold]
-    fn grow(&mut self, seed: u64) {
-        let new_len = if self.slots.is_empty() {
-            MIN_TABLE_CAPACITY
-        } else {
-            self.slots
-                .len()
-                .checked_mul(2)
-                .expect("earmark table capacity overflow")
-        };
+    fn rehash_to_len(&mut self, new_len: usize, seed: u64) {
         let mut new_slots = vec![Slot::EMPTY; new_len];
         let mask = new_len - 1;
         for slot in &self.slots {
@@ -273,6 +289,26 @@ impl EarmarkTable {
             }
         }
         self.slots = new_slots;
+    }
+
+    #[cold]
+    fn grow(&mut self, seed: u64) {
+        let new_len = if self.slots.is_empty() {
+            MIN_TABLE_CAPACITY
+        } else {
+            self.slots
+                .len()
+                .checked_mul(2)
+                .expect("earmark table capacity overflow")
+        };
+        self.rehash_to_len(new_len, seed);
+    }
+
+    #[cold]
+    fn rehash_with_seed(&mut self, seed: u64) {
+        if !self.slots.is_empty() {
+            self.rehash_to_len(self.slots.len(), seed);
+        }
     }
 
     fn insert_new_absent(&mut self, account: u64, earmark: i128, seed: u64) {
@@ -358,18 +394,11 @@ impl serde::Serialize for InsuranceFund {
             }
         }
         earmarks.sort_unstable_by_key(|&(account, _)| account);
-        let field_count = if self.hash_seed == DEFAULT_HASH_SEED {
-            3
-        } else {
-            4
-        };
-        let mut state = serializer.serialize_struct("InsuranceFund", field_count)?;
+        let mut state = serializer.serialize_struct("InsuranceFund", 4)?;
         state.serialize_field("balance", &self.balance)?;
         state.serialize_field("config", &self.config)?;
         state.serialize_field("earmarks", &earmarks)?;
-        if self.hash_seed != DEFAULT_HASH_SEED {
-            state.serialize_field("hash_seed", &self.hash_seed)?;
-        }
+        state.serialize_field("hash_seed", &self.hash_seed)?;
         state.end()
     }
 }
@@ -547,6 +576,13 @@ impl<'de> serde::Deserialize<'de> for InsuranceFund {
 impl InsuranceFund {
     /// Initializes an insurance fund with `initial_balance >= 0`.
     ///
+    /// Uses the deterministic default `hash_seed` (`0`), which does not defend against
+    /// precomputed hash collisions from attacker-chosen account IDs; use [`Self::with_hash_seed`]
+    /// or [`Self::with_config_capacity_and_seed`] with a secret seed when account IDs are untrusted.
+    /// Note that serialized state exposes `hash_seed`. If an insertion probe chain exceeds 64
+    /// steps, [`Self::set_earmark`] automatically rotates `hash_seed` deterministically and rehashes
+    /// to preserve `O(1)` lookup bounds.
+    ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0`.
     pub fn new(
@@ -559,6 +595,13 @@ impl InsuranceFund {
     /// Initializes an insurance fund with `initial_balance >= 0` and default configuration,
     /// preallocating open-addressing earmark storage for at least `capacity` concurrent accounts.
     ///
+    /// Uses the deterministic default `hash_seed` (`0`), which does not defend against
+    /// precomputed hash collisions from attacker-chosen account IDs; use [`Self::with_hash_seed`]
+    /// or [`Self::with_config_capacity_and_seed`] with a secret seed when account IDs are untrusted.
+    /// Note that serialized state exposes `hash_seed`. If an insertion probe chain exceeds 64
+    /// steps, [`Self::set_earmark`] automatically rotates `hash_seed` deterministically and rehashes
+    /// to preserve `O(1)` lookup bounds.
+    ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
     /// overflows addressable table sizing.
@@ -568,6 +611,13 @@ impl InsuranceFund {
 
     /// Initializes an insurance fund with `initial_balance >= 0`, explicit `config`, and
     /// preallocated open-addressing earmark storage for at least `capacity` concurrent accounts.
+    ///
+    /// Uses the deterministic default `hash_seed` (`0`), which does not defend against
+    /// precomputed hash collisions from attacker-chosen account IDs; use [`Self::with_hash_seed`]
+    /// or [`Self::with_config_capacity_and_seed`] with a secret seed when account IDs are untrusted.
+    /// Note that serialized state exposes `hash_seed`. If an insertion probe chain exceeds 64
+    /// steps, [`Self::set_earmark`] automatically rotates `hash_seed` deterministically and rehashes
+    /// to preserve `O(1)` lookup bounds.
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
@@ -583,6 +633,10 @@ impl InsuranceFund {
     /// Initializes an insurance fund with `initial_balance >= 0`, default configuration,
     /// preallocated open-addressing earmark storage for at least `capacity` concurrent accounts,
     /// and a deterministic per-fund `hash_seed` for the earmark hash table.
+    ///
+    /// Note that serialized state exposes `hash_seed`. If an insertion probe chain exceeds 64
+    /// steps (e.g., if `hash_seed` was exposed), [`Self::set_earmark`] automatically rotates
+    /// `hash_seed` deterministically and rehashes to preserve `O(1)` lookup bounds.
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
@@ -603,6 +657,10 @@ impl InsuranceFund {
     /// Initializes an insurance fund with `initial_balance >= 0`, explicit `config`,
     /// preallocated open-addressing earmark storage for at least `capacity` concurrent accounts,
     /// and a deterministic per-fund `hash_seed` for the earmark hash table.
+    ///
+    /// Note that serialized state exposes `hash_seed`. If an insertion probe chain exceeds 64
+    /// steps (e.g., if `hash_seed` was exposed), [`Self::set_earmark`] automatically rotates
+    /// `hash_seed` deterministically and rehashes to preserve `O(1)` lookup bounds.
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
@@ -675,9 +733,32 @@ impl InsuranceFund {
                 "earmark amount must be non-negative",
             ));
         }
-        let seed = self.hash_seed;
         let capped = if !self.earmarks.slots.is_empty() {
-            let (idx, found) = self.earmarks.probe(account, seed);
+            let (mut idx, mut found, steps) =
+                self.earmarks.probe_with_steps(account, self.hash_seed);
+            if steps > PROBE_REHASH_THRESHOLD {
+                for attempt in 0..MAX_REHASH_ROTATIONS {
+                    let new_seed =
+                        rotate_hash_seed(self.hash_seed, account, self.earmarks.len, attempt);
+                    self.hash_seed = new_seed;
+                    if !found
+                        && amount > 0
+                        && self.earmarks.len >= max_load(self.earmarks.slots.len())
+                        && self.balance.saturating_sub(self.total_earmarked) > 0
+                    {
+                        self.earmarks.grow(new_seed);
+                    } else {
+                        self.earmarks.rehash_with_seed(new_seed);
+                    }
+                    let next_probe = self.earmarks.probe_with_steps(account, new_seed);
+                    idx = next_probe.0;
+                    found = next_probe.1;
+                    if next_probe.2 <= PROBE_REHASH_THRESHOLD {
+                        break;
+                    }
+                }
+            }
+            let seed = self.hash_seed;
             if found {
                 let prev = self.earmarks.slots[idx].earmark;
                 let other_earmarks = self.total_earmarked.saturating_sub(prev);
@@ -713,7 +794,8 @@ impl InsuranceFund {
             let free = self.balance.saturating_sub(self.total_earmarked).max(0);
             let capped = amount.min(free);
             if capped > 0 {
-                self.earmarks.insert_new_absent(account, capped, seed);
+                self.earmarks
+                    .insert_new_absent(account, capped, self.hash_seed);
                 self.total_earmarked += capped;
             }
             capped
@@ -878,5 +960,59 @@ mod tests {
             InsuranceFund::with_capacity(100, usize::MAX),
             Err(LiquidationError::InvalidParameters(_))
         ));
+    }
+
+    #[test]
+    fn probe_bound_rotates_seed_and_keeps_max_probe_length_bounded() {
+        const M1: u64 = 0xbf58_476d_1ce4_e5b9;
+        const M2: u64 = 0x94d0_49bb_1331_11eb;
+        const C0: u64 = 0x9e37_79b9_7f4a_7c15;
+        const fn mod_inv_odd(a: u64) -> u64 {
+            let mut x = a;
+            let mut i = 0;
+            while i < 6 {
+                x = x.wrapping_mul(2_u64.wrapping_sub(a.wrapping_mul(x)));
+                i += 1;
+            }
+            x
+        }
+        const fn inv_xr(mut y: u64, shift: u32) -> u64 {
+            let mut s = shift;
+            while s < 64 {
+                y ^= y >> s;
+                s <<= 1;
+            }
+            y
+        }
+        const fn inv_sm(z: u64) -> u64 {
+            let x = inv_xr(z, 31).wrapping_mul(mod_inv_odd(M2));
+            let x = inv_xr(x, 27).wrapping_mul(mod_inv_odd(M1));
+            inv_xr(x, 30).wrapping_sub(C0)
+        }
+        fn invert_hash_account(target: u64, seed: u64) -> u64 {
+            let h1 = inv_sm(target) ^ seed.rotate_left(31) ^ 0x517c_c1b7_2722_0a95;
+            inv_sm(h1) ^ seed
+        }
+
+        let count = 20_000_usize;
+        let mut fund = InsuranceFund::with_capacity((count as i128) * 100, count).unwrap();
+        let mut ids = Vec::with_capacity(count);
+        for i in 1..=count {
+            let id = invert_hash_account((i as u64) << 24, 0);
+            assert_eq!(hash_account(id, 0) & ((1_u64 << 24) - 1), 0);
+            ids.push(id);
+            fund.set_earmark(id, 50, i as u64).unwrap();
+        }
+        assert_ne!(fund.hash_seed(), 0);
+        let mut max_steps = 0_usize;
+        for &id in &ids {
+            let (_, found, steps) = fund.earmarks.probe_with_steps(id, fund.hash_seed());
+            assert!(found);
+            max_steps = max_steps.max(steps);
+        }
+        assert!(
+            max_steps <= PROBE_REHASH_THRESHOLD,
+            "expected max probe steps <= {PROBE_REHASH_THRESHOLD}, got {max_steps}"
+        );
     }
 }
