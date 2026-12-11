@@ -1407,6 +1407,62 @@ mod tests {
             true,
             364_848_772,
         );
+        run_cold_check(
+            "cold LiquidationScratch::default() #122 R14-1 Q7-2599 cost-aware z-lift",
+            LinearInstrumentRates {
+                im_rate_num: 54,
+                mm_rate_num: 27,
+                rate_den: 10_000,
+            },
+            PositionSnapshot {
+                instrument_id: 1,
+                quantity_lots: 4_183,
+                mark_price_ticks: 1_565,
+                index_price_ticks: 1_565,
+                tick_size: 1,
+                contract_num: 1,
+                contract_den: 10_007,
+                lot_size: 3,
+                initial_margin: 0,
+                maintenance_margin: 0,
+                estimated_cash_release_per_lot: 0,
+                delta_notional: 0,
+                estimated_slippage_bps: 0,
+            },
+            1,
+            1_567,
+            4_183,
+            true,
+            1_815,
+        );
+        run_cold_check(
+            "cold LiquidationScratch::default() #122 R14-1 Q9 it=183 cost-aware z-lift",
+            LinearInstrumentRates {
+                im_rate_num: 154,
+                mm_rate_num: 77,
+                rate_den: 1_000_000,
+            },
+            PositionSnapshot {
+                instrument_id: 1,
+                quantity_lots: 28_610,
+                mark_price_ticks: 547,
+                index_price_ticks: 547,
+                tick_size: 1,
+                contract_num: 3,
+                contract_den: 10_007,
+                lot_size: 1,
+                initial_margin: 0,
+                maintenance_margin: 0,
+                estimated_cash_release_per_lot: 0,
+                delta_notional: 0,
+                estimated_slippage_bps: 0,
+            },
+            14,
+            550,
+            28_610,
+            true,
+            16_679,
+        );
     }
 
     #[test]
