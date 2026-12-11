@@ -1,5 +1,6 @@
-//! Reusable caller-owned scratch workspace enabling zero-allocation closeout planning.
+//! Reusable caller-owned scratch workspace enabling zero-allocation closeout & ADL planning.
 
+use crate::adl::{PlannedAdlMatch, ValidatedAdlCandidate};
 use crate::types::{LiquidationIntent, PositionSnapshot};
 
 /// Ranked closeout candidate index referencing [`LiquidationScratch::positions_buf`].
@@ -7,13 +8,13 @@ use crate::types::{LiquidationIntent, PositionSnapshot};
 pub struct RankedCloseCandidate {
     /// Index in `positions_buf`.
     pub pos_index: usize,
-    /// Instrument identifier (used as deterministic tie-breaker).
+    /// Instrument identifier (or counterparty account id when reused in `GenericProRata` distribution).
     pub instrument_id: u64,
     /// Ordering-specific primary sort key (descending priority uses higher key).
     pub sort_key: i128,
 }
 
-/// Reusable scratch buffers passed into batch and per-account planners (`design/architecture.md` §4).
+/// Reusable scratch buffers passed into batch, per-account, and ADL planners (`design/architecture.md` §4).
 ///
 /// Internal vectors are `.clear()`ed between accounts while retaining heap capacity, delivering
 /// `0` heap allocations after warm-up on native `MarginModel`s.
@@ -21,7 +22,7 @@ pub struct RankedCloseCandidate {
 pub struct LiquidationScratch {
     /// Scratch working copy of the account's open positions.
     pub positions_buf: Vec<PositionSnapshot>,
-    /// Ranked position candidates for stepped closeout.
+    /// Ranked candidates for stepped closeout or generic ADL remainder distribution.
     pub ranked_buf: Vec<RankedCloseCandidate>,
     /// Output buffer receiving ordered [`LiquidationIntent`]s.
     pub intents_buf: Vec<LiquidationIntent>,
@@ -29,6 +30,12 @@ pub struct LiquidationScratch {
     pub due_accounts_buf: Vec<u64>,
     /// Scratch buffer storing signed pre-trial quantities during multi-leg pro-rata evaluation.
     pub saved_qty_buf: Vec<i64>,
+    /// Validated counterparty candidates snapshotted as the ADL step starts.
+    pub adl_candidates: Vec<ValidatedAdlCandidate>,
+    /// Compact 8-byte permutation indices referencing [`LiquidationScratch::adl_candidates`].
+    pub adl_order_buf: Vec<usize>,
+    /// Matched closeout pairs awaiting `N`/`N_all` shifted flow settlement in [`crate::adl::plan_adl_with_scratch`].
+    pub adl_matches_buf: Vec<PlannedAdlMatch>,
 }
 
 impl LiquidationScratch {
@@ -41,6 +48,9 @@ impl LiquidationScratch {
             intents_buf: Vec::with_capacity(intents_cap),
             due_accounts_buf: Vec::with_capacity(accounts_cap),
             saved_qty_buf: Vec::with_capacity(positions_cap),
+            adl_candidates: Vec::with_capacity(accounts_cap),
+            adl_order_buf: Vec::with_capacity(accounts_cap),
+            adl_matches_buf: Vec::with_capacity(accounts_cap),
         }
     }
 
@@ -52,5 +62,8 @@ impl LiquidationScratch {
         self.intents_buf.clear();
         self.due_accounts_buf.clear();
         self.saved_qty_buf.clear();
+        self.adl_candidates.clear();
+        self.adl_order_buf.clear();
+        self.adl_matches_buf.clear();
     }
 }

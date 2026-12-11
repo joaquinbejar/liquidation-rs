@@ -1,17 +1,22 @@
 //! Mandatory acceptance & regression test suite for `liquidation-rs v0.2.0`.
 
 use liquidation_rs::{
-    AccountHealth, AccountSnapshot, BookLiquidityView, CloseOutcome, CloseoutConfig,
-    CloseoutOrdering, CloseoutOutcome, CloseoutPolicy, CloseoutTarget, CollateralPriority,
-    DeficitResolution, InstrumentMarginProfile, InversePositionParams, LinearInstrumentRates,
-    LinearPositionParams, LiquidationError, LiquidationIntent, LiquidationPhase,
-    LiquidationPriceResult, LiquidationScratch, LiquidationStateTracker, LiquidityLevel,
-    MarginCallConfig, MarginMode, MarginModel, MonotonicityGuarantee, OptionLiqParams,
-    PerPositionLinearModel, PositionSnapshot, PredicateContext, ReferencePriceMode, TimestampNs,
-    XynthexOutcome, assess_health, compute_insurance_draw, inverse_bankruptcy_price,
-    inverse_liquidation_price, linear_bankruptcy_price, linear_liquidation_price,
-    linear_liquidation_price_cross, linear_liquidation_price_cross_ceteris_paribus,
-    option_liquidation_price, plan_batch_with_scratch, plan_closeout_with_scratch,
+    AccountHealth, AccountSnapshot, AdlInstrumentInput, AdlPolicy, Adr0014Ranking,
+    BookLiquidityView, CloseOutcome, CloseoutConfig, CloseoutOrdering, CloseoutOutcome,
+    CloseoutPolicy, CloseoutTarget, CollateralPriority, CounterpartyCandidate,
+    DefaultWaterfallPolicy, DeficitResolution, InstrumentMarginProfile, InsuranceFund,
+    InsuranceFundConfig, InsuranceInflowSource, InversePositionParams, LeftoverQuantaPolicy,
+    LinearInstrumentRates, LinearPositionParams, LiquidationError, LiquidationIntent,
+    LiquidationPhase, LiquidationPriceResult, LiquidationScratch, LiquidationStateTracker,
+    LiquidityLevel, MarginCallConfig, MarginMode, MarginModel, MonotonicityGuarantee,
+    OptionLiqParams, PerPositionLinearModel, PositionSnapshot, PredicateContext, ProfitableAccount,
+    ReferencePriceMode, ResidualDecision, SocializedResidualPolicy, SurvivorDfMember, TimestampNs,
+    ValidatedAdlCandidate, XynthexOutcome, assess_health, compute_insurance_draw, decide_residual,
+    evaluate_ccp_waterfall, inverse_bankruptcy_price, inverse_liquidation_price,
+    linear_bankruptcy_price, linear_liquidation_price, linear_liquidation_price_cross,
+    linear_liquidation_price_cross_ceteris_paribus, option_liquidation_price,
+    plan_adl_with_scratch, plan_batch_with_scratch, plan_closeout_with_scratch,
+    plan_socialized_loss,
 };
 
 struct TestBook {
@@ -774,4 +779,462 @@ fn collateral_waterfall_and_invalid_auction_duration() {
         ),
         Err(LiquidationError::InvalidParameters(_))
     ));
+}
+
+#[test]
+fn insurance_decide_residual_xynthex_adr0014_and_earmarks() {
+    // 1. has_positions && X <= free_insurance -> OpenNoDraw (neither drawn nor ADL).
+    assert_eq!(
+        decide_residual(
+            AccountHealth::Bankrupt,
+            500,
+            500,
+            true,
+            false,
+            DefaultWaterfallPolicy::XynthexAdr0014,
+        ),
+        ResidualDecision::OpenNoDraw
+    );
+
+    // 2. has_positions && X > free_insurance with sellable XYZ -> RunAdl with postponed earmark.
+    assert_eq!(
+        decide_residual(
+            AccountHealth::Bankrupt,
+            1_200,
+            400,
+            true,
+            true,
+            DefaultWaterfallPolicy::XynthexAdr0014,
+        ),
+        ResidualDecision::RunAdl {
+            y: 800,
+            postpone_draw_if_sellable: true,
+            insurance_draw_after_adl: 400,
+        }
+    );
+
+    // 3. !has_positions && X > 0: waits if sellable, draws otherwise.
+    assert_eq!(
+        decide_residual(
+            AccountHealth::Bankrupt,
+            300,
+            500,
+            false,
+            true,
+            DefaultWaterfallPolicy::XynthexAdr0014,
+        ),
+        ResidualDecision::OpenNoDraw
+    );
+    assert_eq!(
+        decide_residual(
+            AccountHealth::Bankrupt,
+            300,
+            500,
+            false,
+            false,
+            DefaultWaterfallPolicy::XynthexAdr0014,
+        ),
+        ResidualDecision::Draw { amount: 300 }
+    );
+
+    // 4. Concurrent earmarks & disabled penalty inflows (Xynthex v1 default).
+    let mut fund = InsuranceFund::new(1_000, InsuranceFundConfig::default()).unwrap();
+    let e1 = fund.set_earmark(1, 600, 10).unwrap();
+    assert_eq!(
+        e1,
+        LiquidationIntent::SetInsuranceEarmark {
+            intent_id: 10,
+            account: 1,
+            amount: 600,
+        }
+    );
+    assert_eq!(fund.free_balance_for(2), 400);
+    assert_eq!(
+        fund.credit_inflow(1, 50, InsuranceInflowSource::LiquidationPenalty, 11)
+            .unwrap(),
+        None
+    );
+    assert_eq!(fund.balance(), 1_000);
+}
+
+#[test]
+fn adl_adr0014_xm3_12_last_resort_cap_topup_and_reconciliation() {
+    let mut scratch = LiquidationScratch::with_capacity(4, 16, 8);
+    let instr_pos = sample_pos(1, 10, 100, 50);
+
+    // Rejects max_shift >= 1 under Adr0014.
+    assert!(matches!(
+        plan_adl_with_scratch(
+            1,
+            99,
+            1,
+            0,
+            &[instr_pos],
+            100,
+            &[],
+            AdlPolicy::Adr0014 {
+                max_shift_num: 1,
+                max_shift_den: 1,
+            },
+            &Adr0014Ranking,
+            &mut scratch,
+        ),
+        Err(LiquidationError::InvalidParameters(_))
+    ));
+
+    // Rejects i64 overflow in counterparty ranking factors upfront (Claude L2-3).
+    let bad_cp = CounterpartyCandidate {
+        account_id: 10,
+        position_lots: -1,
+        mark_value_quanta: 100,
+        basis_quanta: 100,
+        upnl_quanta: i128::from(i64::MAX) + 1,
+        collateral_quanta: 500,
+        equity_quanta: 500,
+        margin_quanta: 50,
+        in_liquidation: false,
+        shortfall_x_quanta: 0,
+    };
+    assert!(matches!(
+        ValidatedAdlCandidate::try_from_candidate(bad_cp),
+        Err(LiquidationError::ArithmeticOverflow)
+    ));
+
+    // Three counterparties:
+    // - Account 10: last_resort (in_liquidation = true) WITH shortfall_x = 0 -> ranks last, STILL receives shifted price!
+    // - Account 20: last_resort AND bankrupt (shortfall_x = 50 > 0) -> ranks last, closes AT MARK!
+    // - Account 30: healthy -> ranks first, receives shifted price.
+    let candidates = [
+        CounterpartyCandidate {
+            account_id: 20,
+            position_lots: -5,
+            mark_value_quanta: 500,
+            basis_quanta: 500,
+            upnl_quanta: 100,
+            collateral_quanta: 200,
+            equity_quanta: -50,
+            margin_quanta: 100,
+            in_liquidation: true,
+            shortfall_x_quanta: 50,
+        },
+        CounterpartyCandidate {
+            account_id: 10,
+            position_lots: -3,
+            mark_value_quanta: 300,
+            basis_quanta: 300,
+            upnl_quanta: 80,
+            collateral_quanta: 200,
+            equity_quanta: 50,
+            margin_quanta: 100,
+            in_liquidation: true,
+            shortfall_x_quanta: 0,
+        },
+        CounterpartyCandidate {
+            account_id: 30,
+            position_lots: -2,
+            mark_value_quanta: 200,
+            basis_quanta: 200,
+            upnl_quanta: 40,
+            collateral_quanta: 200,
+            equity_quanta: 200,
+            margin_quanta: 50,
+            in_liquidation: false,
+            shortfall_x_quanta: 0,
+        },
+    ];
+    let inputs = [AdlInstrumentInput {
+        instrument_id: 1,
+        bankrupt_qty_lots: 10,
+        mark_price_ticks: 100,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        is_option: false,
+        candidates: &candidates,
+    }];
+    // Total N_all = 1000. Healthy(30)=200 + NonBankruptLastResort(10)=300 => N = 500.
+    // Bankrupt(20)=500 closes at mark (`at_mark = true`).
+    // Request Y = 400, max_shift = 50% (1/2 => cap = 250, Y_s = floor(400*500/1000) = 200 => Y' = 200).
+    let plan = plan_adl_with_scratch(
+        2,
+        99,
+        10,
+        0,
+        &[instr_pos],
+        400,
+        &inputs,
+        AdlPolicy::Adr0014 {
+            max_shift_num: 1,
+            max_shift_den: 2,
+        },
+        &Adr0014Ranking,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(plan.record.max_shift_clamped, None);
+    assert_eq!(plan.record.n_all, 1_000);
+    assert_eq!(plan.record.n_shifted, 500);
+    assert_eq!(plan.record.y_s, 200);
+    assert_eq!(plan.record.y_prime, 200);
+    assert_eq!(plan.record.theoretical_unallocated, 200);
+    // Healthy(30) first (2 lots), then among last_resort Account 20 has higher score (100/200 = 0.5 > 80/200 = 0.4),
+    // so Account 20 closes 5 lots AT MARK, then Account 10 closes 3 lots at shifted price!
+    assert_eq!(scratch.intents_buf.len(), 3);
+    assert!(matches!(
+        scratch.intents_buf[0],
+        LiquidationIntent::ExecuteAdlClose {
+            counterparty: 30,
+            qty_lots: 2,
+            at_mark: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        scratch.intents_buf[1],
+        LiquidationIntent::ExecuteAdlClose {
+            counterparty: 20,
+            qty_lots: 5,
+            bankrupt_cash_quanta: 500,
+            counterparty_cash_quanta: -500,
+            at_mark: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        scratch.intents_buf[2],
+        LiquidationIntent::ExecuteAdlClose {
+            counterparty: 10,
+            qty_lots: 3,
+            at_mark: false,
+            ..
+        }
+    ));
+
+    // Zero-sum invariant across every emitted intent + ccp_rounding_residual.
+    let mut sum_cash = plan.record.ccp_rounding_residual;
+    for intent in &scratch.intents_buf {
+        if let LiquidationIntent::ExecuteAdlClose {
+            bankrupt_cash_quanta,
+            counterparty_cash_quanta,
+            ..
+        } = *intent
+        {
+            sum_cash += bankrupt_cash_quanta + counterparty_cash_quanta;
+        }
+    }
+    assert_eq!(sum_cash, 0);
+
+    // Capped + non-exact rounding case verifying theoretical_unallocated (Y - Y') vs expected_confirmed_residual (Codex #4).
+    let two_healthy = [
+        CounterpartyCandidate {
+            account_id: 1,
+            position_lots: -3,
+            mark_value_quanta: 300,
+            basis_quanta: 300,
+            upnl_quanta: 50,
+            collateral_quanta: 300,
+            equity_quanta: 300,
+            margin_quanta: 50,
+            in_liquidation: false,
+            shortfall_x_quanta: 0,
+        },
+        CounterpartyCandidate {
+            account_id: 2,
+            position_lots: -3,
+            mark_value_quanta: 300,
+            basis_quanta: 300,
+            upnl_quanta: 40,
+            collateral_quanta: 300,
+            equity_quanta: 300,
+            margin_quanta: 50,
+            in_liquidation: false,
+            shortfall_x_quanta: 0,
+        },
+        CounterpartyCandidate {
+            account_id: 3,
+            position_lots: -1,
+            mark_value_quanta: 100,
+            basis_quanta: 100,
+            upnl_quanta: 10,
+            collateral_quanta: 100,
+            equity_quanta: 100,
+            margin_quanta: 10,
+            in_liquidation: false,
+            shortfall_x_quanta: 0,
+        },
+    ];
+    let inputs_cap = [AdlInstrumentInput {
+        instrument_id: 2,
+        bankrupt_qty_lots: 7,
+        mark_price_ticks: 100,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        is_option: false,
+        candidates: &two_healthy,
+    }];
+    // N = 700, Y = 500, max_shift = 50% -> Y' = 350 -> 300*1050/700 = 450 exact, wait use 101*... or 700 vs Y=100, cap = 10% (70) -> N=700, 3/7 * 70 = 30. Let's use Y=100, max_shift=1/7? Wait: N=700, 3*1/7*700 -> Y' = floor(700 * 1/11) = 63 < 100.
+    // On cp 1 (300): 300 * 763 / 700 = 327.0! On cp 1.. let's pick 3, 2, 2 with Y'=1 -> 3/7 -> Up gives +1 each = +3 relief while theoretical Y - Y' = 99!
+    let plan_cap = plan_adl_with_scratch(
+        3,
+        99,
+        11,
+        0,
+        &[sample_pos(2, 7, 100, 35)],
+        100,
+        &inputs_cap,
+        AdlPolicy::Adr0014 {
+            max_shift_num: 1,
+            max_shift_den: 500,
+        },
+        &Adr0014Ranking,
+        &mut scratch,
+    )
+    .unwrap();
+    // cap = floor(700 / 500) = 1. Theoretical unallocated = 100 - 1 = 99.
+    // Because all 3 counterparties receive RoundingMode::Up on fractional shift (3*1/700 > 0, +1 quantum each = +3 total),
+    // actual confirmed relief is 3 quanta so expected_confirmed_residual = 97 != 99!
+    assert_eq!(plan_cap.record.y_prime, 1);
+    assert_eq!(plan_cap.record.theoretical_unallocated, 99);
+    assert_eq!(plan_cap.record.expected_confirmed_residual, 97);
+}
+
+#[test]
+fn generic_prorata_and_socialized_loss_one_quantum_residual_and_ccp_waterfall() {
+    let mut scratch = LiquidationScratch::with_capacity(4, 16, 4);
+    let cp = [
+        CounterpartyCandidate {
+            account_id: 2,
+            position_lots: -5,
+            mark_value_quanta: 500,
+            basis_quanta: 500,
+            upnl_quanta: 100,
+            collateral_quanta: 500,
+            equity_quanta: 500,
+            margin_quanta: 50,
+            in_liquidation: false,
+            shortfall_x_quanta: 0,
+        },
+        CounterpartyCandidate {
+            account_id: 1,
+            position_lots: -5,
+            mark_value_quanta: 500,
+            basis_quanta: 500,
+            upnl_quanta: 100,
+            collateral_quanta: 500,
+            equity_quanta: 500,
+            margin_quanta: 50,
+            in_liquidation: false,
+            shortfall_x_quanta: 0,
+        },
+    ];
+    let inputs = [AdlInstrumentInput {
+        instrument_id: 1,
+        bankrupt_qty_lots: 10,
+        mark_price_ticks: 100,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        is_option: false,
+        candidates: &cp,
+    }];
+
+    // Codex #4 acceptance case: Y = Y' = 1 quantum with two equal-weight counterparties!
+    let p_un = plan_adl_with_scratch(
+        1,
+        99,
+        1,
+        0,
+        &[sample_pos(1, 10, 100, 50)],
+        1,
+        &inputs,
+        AdlPolicy::GenericProRata {
+            max_shift_num: 1,
+            max_shift_den: 2,
+            leftover_policy: LeftoverQuantaPolicy::RemainUncovered,
+        },
+        &Adr0014Ranking,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(p_un.record.actual_assigned, 0);
+    assert_eq!(p_un.record.remaining_uncovered, 1);
+
+    // LargestRemainderByAccountId assigns the 1 quantum cleanly to lower AccountId (1).
+    let p_lr = plan_adl_with_scratch(
+        2,
+        99,
+        1,
+        0,
+        &[sample_pos(1, 10, 100, 50)],
+        1,
+        &inputs,
+        AdlPolicy::GenericProRata {
+            max_shift_num: 1,
+            max_shift_den: 2,
+            leftover_policy: LeftoverQuantaPolicy::LargestRemainderByAccountId,
+        },
+        &Adr0014Ranking,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(p_lr.record.actual_assigned, 1);
+    assert_eq!(p_lr.record.remaining_uncovered, 0);
+
+    // Socialized loss on Y = 1 across 2 equal winners: floor yields 0 + 0, residual = 1 explicitly tracked.
+    let winners = [
+        ProfitableAccount {
+            account_id: 1,
+            profit_quanta: 500,
+        },
+        ProfitableAccount {
+            account_id: 2,
+            profit_quanta: 500,
+        },
+    ];
+    let mut next_id = 1_u64;
+    let mut sort_buf = Vec::new();
+    let sl = plan_socialized_loss(
+        1,
+        &winners,
+        SocializedResidualPolicy::CcpAbsorbs,
+        &mut next_id,
+        &mut sort_buf,
+        &mut scratch.intents_buf,
+    )
+    .unwrap();
+    assert_eq!(sl.actual_collected, 0);
+    assert_eq!(sl.rounding_residual, 1);
+    assert_eq!(sl.ccp_absorbed, 1);
+    assert_eq!(sl.remaining_uncovered, 0);
+
+    // 4-stage TradFi CCP waterfall.
+    let survivors = [
+        SurvivorDfMember {
+            account_id: 2,
+            contribution_quanta: 300,
+        },
+        SurvivorDfMember {
+            account_id: 1,
+            contribution_quanta: 100,
+        },
+    ];
+    let mut surv_scratch = Vec::new();
+    let mut debits = Vec::new();
+    let wf = evaluate_ccp_waterfall(
+        1_000,
+        200,
+        150,
+        250,
+        &survivors,
+        &mut surv_scratch,
+        &mut debits,
+    )
+    .unwrap();
+    assert_eq!(wf.defaulter_im_drawn, 200);
+    assert_eq!(wf.defaulter_df_drawn, 150);
+    assert_eq!(wf.ccp_sitg_drawn, 250);
+    assert_eq!(wf.survivors_df_drawn, 400);
+    assert_eq!(wf.remaining_uncovered, 0);
+    assert_eq!(debits, vec![(1, 100), (2, 300)]);
 }

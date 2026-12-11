@@ -10,12 +10,13 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use liquidation_rs::{
-    AccountHealth, AccountSnapshot, BookLiquidityView, CloseTimeInForce, CloseoutConfig,
-    CloseoutOrdering, CloseoutPolicy, CloseoutTarget, InversePositionParams, LinearInstrumentRates,
+    AccountHealth, AccountSnapshot, AdlInstrumentInput, AdlPolicy, Adr0014Ranking,
+    BookLiquidityView, CloseTimeInForce, CloseoutConfig, CloseoutOrdering, CloseoutPolicy,
+    CloseoutTarget, CounterpartyCandidate, InversePositionParams, LinearInstrumentRates,
     LinearPositionParams, LiquidationScratch, LiquidityLevel, PerPositionLinearModel,
     PositionSnapshot, ReferencePriceMode, assess_health, compute_insurance_draw,
-    inverse_liquidation_price, linear_liquidation_price, plan_batch_with_scratch,
-    plan_closeout_with_scratch,
+    inverse_liquidation_price, linear_liquidation_price, plan_adl_with_scratch,
+    plan_batch_with_scratch, plan_closeout_with_scratch,
 };
 
 const WARMUP_ITERS: usize = 10_000;
@@ -261,11 +262,64 @@ fn main() {
         );
     });
 
+    let adl_candidates: Vec<CounterpartyCandidate> = (1..=1_000_u64)
+        .map(|id| CounterpartyCandidate {
+            account_id: id + 10,
+            position_lots: -5,
+            mark_value_quanta: 500,
+            basis_quanta: 450,
+            upnl_quanta: i128::from((id % 200) as i64 + 10),
+            collateral_quanta: 1_000,
+            equity_quanta: 1_000,
+            margin_quanta: 100,
+            in_liquidation: id % 20 == 0,
+            shortfall_x_quanta: 0,
+        })
+        .collect();
+    let adl_inputs = [AdlInstrumentInput {
+        instrument_id: 1,
+        bankrupt_qty_lots: 1_000,
+        mark_price_ticks: 100,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        is_option: false,
+        candidates: &adl_candidates,
+    }];
+    let adl_policy = AdlPolicy::Adr0014 {
+        max_shift_num: 1,
+        max_shift_den: 2,
+    };
+    let mut adl_scratch = LiquidationScratch::with_capacity(16, 1_024, 1_024);
+    let s10 = measure(
+        "adl_rank_and_allocate_1000_counterparties",
+        1,
+        8,
+        2_000,
+        || {
+            let _ = black_box(
+                plan_adl_with_scratch(
+                    1,
+                    1,
+                    1,
+                    0,
+                    &[],
+                    5_000,
+                    black_box(&adl_inputs),
+                    adl_policy,
+                    &Adr0014Ranking,
+                    &mut adl_scratch,
+                )
+                .unwrap(),
+            );
+        },
+    );
+
     println!(
         "| Benchmark | p50 (ns) | p95 (ns) | p99 (ns) | p99.9 (ns) | Mean (ns) | Throughput |"
     );
     println!("|---|---:|---:|---:|---:|---:|---:|");
-    for s in [s1, s2, s3, s4, s5, s6, s7, s8, s9] {
+    for s in [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10] {
         println!(
             "| {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.2} M ops/s |",
             s.name,

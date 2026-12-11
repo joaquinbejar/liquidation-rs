@@ -164,6 +164,14 @@ impl U256 {
             return Err(LiquidationError::DivisionByZero);
         }
         if self.hi == 0 && d.hi == 0 {
+            if self.lo <= u64::MAX as u128 && d.lo <= u64::MAX as u128 {
+                let n64 = self.lo as u64;
+                let d64 = d.lo as u64;
+                return Ok((
+                    Self::from_u128(u128::from(n64 / d64)),
+                    Self::from_u128(u128::from(n64 % d64)),
+                ));
+            }
             return Ok((
                 Self::from_u128(self.lo / d.lo),
                 Self::from_u128(self.lo % d.lo),
@@ -420,6 +428,61 @@ impl I256 {
                 .ok_or(LiquidationError::ArithmeticOverflow)?;
         }
         signed_from_parts(result_neg, mag)
+    }
+
+    /// Rounds exact `(q, r)` quotient parts with sign `neg` to `i128` using `mode`.
+    #[inline]
+    pub(crate) fn round_quotient_parts(
+        neg: bool,
+        q: U256,
+        r: U256,
+        d: U256,
+        mode: RoundingMode,
+    ) -> Result<i128, LiquidationError> {
+        if q.hi != 0 {
+            return Err(LiquidationError::ArithmeticOverflow);
+        }
+        let mut mag = q.lo;
+        let round_away_from_zero = if r.is_zero() {
+            false
+        } else {
+            match mode {
+                RoundingMode::TowardZero => false,
+                RoundingMode::Floor | RoundingMode::Down => neg,
+                RoundingMode::Up => !neg,
+                RoundingMode::HalfToEven => {
+                    let half = U256 {
+                        lo: (d.lo >> 1) | (d.hi << 127),
+                        hi: d.hi >> 1,
+                    };
+                    let odd_d = (d.lo & 1) == 1;
+                    match r.cmp(&half) {
+                        core::cmp::Ordering::Greater => true,
+                        core::cmp::Ordering::Less => false,
+                        core::cmp::Ordering::Equal => !odd_d && ((mag & 1) == 1),
+                    }
+                }
+            }
+        };
+        if round_away_from_zero {
+            mag = mag
+                .checked_add(1)
+                .ok_or(LiquidationError::ArithmeticOverflow)?;
+        }
+        signed_from_parts(neg, mag)
+    }
+
+    /// Divides `self` by positive `U256` divisor `d` using `mode`, returning `i128`.
+    ///
+    /// # Errors
+    /// Returns [`LiquidationError::DivisionByZero`] if `d == 0` or
+    /// [`LiquidationError::ArithmeticOverflow`] if the rounded result falls outside `[i128::MIN, i128::MAX]`.
+    pub fn div_round_u256(self, d: U256, mode: RoundingMode) -> Result<i128, LiquidationError> {
+        if d.is_zero() {
+            return Err(LiquidationError::DivisionByZero);
+        }
+        let (q, r) = self.mag.div_rem_u256(d)?;
+        Self::round_quotient_parts(self.neg, q, r, d, mode)
     }
 }
 

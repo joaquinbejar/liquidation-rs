@@ -29,12 +29,13 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 mod tests {
     use super::*;
     use liquidation_rs::{
-        AccountHealth, AccountSnapshot, BookLiquidityView, CloseTimeInForce, CloseoutConfig,
-        CloseoutOrdering, CloseoutOutcome, CloseoutPolicy, CloseoutTarget, LinearInstrumentRates,
+        AccountHealth, AccountSnapshot, AdlInstrumentInput, AdlPolicy, Adr0014Ranking,
+        BookLiquidityView, CloseTimeInForce, CloseoutConfig, CloseoutOrdering, CloseoutOutcome,
+        CloseoutPolicy, CloseoutTarget, CounterpartyCandidate, LinearInstrumentRates,
         LinearPositionParams, LiquidationPriceResult, LiquidationScratch, LiquidityLevel,
         PerPositionLinearModel, PositionSnapshot, ReferencePriceMode, assess_health,
-        compute_insurance_draw, linear_liquidation_price, plan_batch_with_scratch,
-        plan_closeout_with_scratch,
+        compute_insurance_draw, linear_liquidation_price, plan_adl_with_scratch,
+        plan_batch_with_scratch, plan_closeout_with_scratch,
     };
 
     struct StaticBook {
@@ -134,6 +135,48 @@ mod tests {
             rate_den: 1_000,
             tick_size: 1,
         };
+        let cp: Vec<CounterpartyCandidate> = (1..=256_u64)
+            .map(|id| CounterpartyCandidate {
+                account_id: id + 10,
+                position_lots: -5,
+                mark_value_quanta: 500,
+                basis_quanta: 450,
+                upnl_quanta: 200,
+                collateral_quanta: 1_000,
+                equity_quanta: 1_000,
+                margin_quanta: 100,
+                in_liquidation: false,
+                shortfall_x_quanta: 0,
+            })
+            .collect();
+        let adl_inputs = [AdlInstrumentInput {
+            instrument_id: 1,
+            bankrupt_qty_lots: 200,
+            mark_price_ticks: 100,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            is_option: false,
+            candidates: &cp,
+        }];
+        let mut adl_scratch = LiquidationScratch::with_capacity(8, 512, 512);
+        // Warm-up ADL pass into scratch.
+        let _ = plan_adl_with_scratch(
+            9,
+            1,
+            9,
+            0,
+            &[],
+            500,
+            &adl_inputs,
+            AdlPolicy::Adr0014 {
+                max_shift_num: 1,
+                max_shift_den: 2,
+            },
+            &Adr0014Ranking,
+            &mut adl_scratch,
+        )
+        .unwrap();
 
         ALLOC_COUNT.store(0, Ordering::SeqCst);
         COUNTING.store(true, Ordering::SeqCst);
@@ -158,6 +201,22 @@ mod tests {
             &mut scratch,
         )
         .unwrap();
+        let adl_plan = plan_adl_with_scratch(
+            10,
+            1,
+            10,
+            0,
+            &[],
+            500,
+            &adl_inputs,
+            AdlPolicy::Adr0014 {
+                max_shift_num: 1,
+                max_shift_den: 2,
+            },
+            &Adr0014Ranking,
+            &mut adl_scratch,
+        )
+        .unwrap();
 
         COUNTING.store(false, Ordering::SeqCst);
         let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
@@ -167,6 +226,7 @@ mod tests {
         assert!(matches!(p, LiquidationPriceResult::Found(_)));
         assert_eq!(batch_len, 3);
         assert_eq!(plan.outcome, CloseoutOutcome::TargetMet);
+        assert_eq!(adl_plan.intents_count, 40);
         assert_eq!(allocs, 0, "expected 0 heap allocations on native hot paths");
     }
 }

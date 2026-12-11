@@ -1,11 +1,14 @@
 //! Property-based oracle tests for `liquidation-rs v0.2.0` (`proptest`).
 
 use liquidation_rs::{
-    AccountSnapshot, BookLiquidityView, CloseTimeInForce, CloseoutConfig, CloseoutOrdering,
-    CloseoutOutcome, CloseoutPolicy, CloseoutTarget, I256, LinearInstrumentRates,
-    LinearPositionParams, LiquidationIntent, LiquidationPriceResult, LiquidationScratch,
-    LiquidityLevel, MarginModel, PerPositionLinearModel, PositionSnapshot, ReferencePriceMode,
-    RoundingMode, U256, linear_liquidation_price, plan_closeout_with_scratch,
+    AccountSnapshot, AdlInstrumentInput, AdlPolicy, AdlRankingPolicy, Adr0014Ranking,
+    BookLiquidityView, CloseTimeInForce, CloseoutConfig, CloseoutOrdering, CloseoutOutcome,
+    CloseoutPolicy, CloseoutTarget, CounterpartyCandidate, I256, LeftoverQuantaPolicy,
+    LinearInstrumentRates, LinearPositionParams, LiquidationIntent, LiquidationPriceResult,
+    LiquidationScratch, LiquidityLevel, MarginModel, PerPositionLinearModel, PositionSnapshot,
+    ProfitableAccount, ReferencePriceMode, RoundingMode, SocializedResidualPolicy, U256,
+    ValidatedAdlCandidate, linear_liquidation_price, plan_adl_with_scratch,
+    plan_closeout_with_scratch, plan_socialized_loss,
 };
 use proptest::prelude::*;
 
@@ -147,5 +150,123 @@ proptest! {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prop_adr0014_ranking_strict_weak_order(
+        u1 in -1_000_000_i64..=1_000_000_i64,
+        u2 in -1_000_000_i64..=1_000_000_i64,
+        u3 in -1_000_000_i64..=1_000_000_i64,
+        k1 in 1_i64..=1_000_000_i64,
+        k2 in 1_i64..=1_000_000_i64,
+        k3 in 1_i64..=1_000_000_i64,
+        l1 in any::<bool>(),
+        l2 in any::<bool>(),
+        l3 in any::<bool>(),
+    ) {
+        let mk = |id: u64, u: i64, k: i64, lr: bool| {
+            ValidatedAdlCandidate::try_from_candidate(CounterpartyCandidate {
+                account_id: id,
+                position_lots: -10,
+                mark_value_quanta: 10_000,
+                basis_quanta: 9_000,
+                upnl_quanta: i128::from(u),
+                collateral_quanta: i128::from(k),
+                equity_quanta: i128::from(k),
+                margin_quanta: 1_000,
+                in_liquidation: lr,
+                shortfall_x_quanta: 0,
+            })
+            .unwrap()
+        };
+        let a = mk(1, u1, k1, l1);
+        let b = mk(2, u2, k2, l2);
+        let c = mk(3, u3, k3, l3);
+        let r = Adr0014Ranking;
+        prop_assert_eq!(r.cmp_priority(&a, &b), r.cmp_priority(&b, &a).reverse());
+        prop_assert_eq!(r.cmp_priority(&a, &a), std::cmp::Ordering::Equal);
+        if r.cmp_priority(&a, &b) == std::cmp::Ordering::Less
+            && r.cmp_priority(&b, &c) == std::cmp::Ordering::Less
+        {
+            prop_assert_eq!(r.cmp_priority(&a, &c), std::cmp::Ordering::Less);
+        }
+    }
+
+    #[test]
+    fn prop_adl_and_socialized_loss_conservation(
+        y_req in 0_i128..=10_000_i128,
+        q1 in 1_i64..=50_i64,
+        q2 in 1_i64..=50_i64,
+        mark in 10_u128..=1_000_u128,
+    ) {
+        let tot_q = q1 + q2;
+        let cp = [
+            CounterpartyCandidate {
+                account_id: 1,
+                position_lots: -q1,
+                mark_value_quanta: i128::from(q1) * (mark as i128),
+                basis_quanta: 100,
+                upnl_quanta: 50,
+                collateral_quanta: 100_000,
+                equity_quanta: 100_000,
+                margin_quanta: 1_000,
+                in_liquidation: false,
+                shortfall_x_quanta: 0,
+            },
+            CounterpartyCandidate {
+                account_id: 2,
+                position_lots: -q2,
+                mark_value_quanta: i128::from(q2) * (mark as i128),
+                basis_quanta: 100,
+                upnl_quanta: 40,
+                collateral_quanta: 100_000,
+                equity_quanta: 100_000,
+                margin_quanta: 1_000,
+                in_liquidation: false,
+                shortfall_x_quanta: 0,
+            },
+        ];
+        let inputs = [AdlInstrumentInput {
+            instrument_id: 1,
+            bankrupt_qty_lots: tot_q,
+            mark_price_ticks: mark,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            is_option: false,
+            candidates: &cp,
+        }];
+        let mut scratch = LiquidationScratch::with_capacity(4, 16, 4);
+        let plan = plan_adl_with_scratch(
+            1, 99, 1, 0, &[], y_req, &inputs,
+            AdlPolicy::Adr0014 { max_shift_num: 1, max_shift_den: 2 },
+            &Adr0014Ranking, &mut scratch,
+        ).unwrap();
+        let mut sum_cash = plan.record.ccp_rounding_residual + plan.record.ccp_top_up;
+        for intent in &scratch.intents_buf {
+            if let LiquidationIntent::ExecuteAdlClose { bankrupt_cash_quanta, counterparty_cash_quanta, .. } = *intent {
+                sum_cash += bankrupt_cash_quanta + counterparty_cash_quanta;
+            }
+        }
+        prop_assert_eq!(sum_cash, 0);
+
+        let gp = plan_adl_with_scratch(
+            2, 99, 1, 0, &[], y_req, &inputs,
+            AdlPolicy::GenericProRata { max_shift_num: 1, max_shift_den: 2, leftover_policy: LeftoverQuantaPolicy::RemainUncovered },
+            &Adr0014Ranking, &mut scratch,
+        ).unwrap();
+        prop_assert_eq!(gp.record.actual_assigned + gp.record.remaining_uncovered, y_req);
+
+        let winners = [
+            ProfitableAccount { account_id: 1, profit_quanta: i128::from(q1) * 100 },
+            ProfitableAccount { account_id: 2, profit_quanta: i128::from(q2) * 100 },
+        ];
+        let mut next_id = 1_u64;
+        let mut sort_buf = Vec::new();
+        let sl = plan_socialized_loss(
+            y_req, &winners, SocializedResidualPolicy::RemainUncovered, &mut next_id, &mut sort_buf, &mut scratch.intents_buf,
+        ).unwrap();
+        prop_assert!(sl.actual_collected <= y_req);
+        prop_assert_eq!(sl.actual_collected + sl.rounding_residual, y_req);
     }
 }
