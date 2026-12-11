@@ -142,6 +142,16 @@ pub fn plan_batch_with_scratch<'a>(
 /// confirmed ledger snapshot and real opposite-side book liquidity, reusing `scratch` with zero heap
 /// allocations after warm-up on native [`MarginModel`]s.
 ///
+/// This phase-free entry point treats the account as not bound to an episode phase (`phase = None`):
+/// - For [`CloseoutTarget::Maintenance`] and [`CloseoutTarget::Flat`], an [`AccountHealth::Healthy`]
+///   account with non-negative equity returns [`CloseoutOutcome::Recovered`] immediately.
+/// - For [`CloseoutTarget::Initial`], an [`AccountHealth::Healthy`] account with non-negative equity
+///   continues planning closeout to initial margin whenever collateral is below initial margin (preserving
+///   episode-continuation semantics for hosts tracking cure externally). Hosts that track
+///   [`LiquidationPhase`] explicitly and must not initiate closeouts on an
+///   [`LiquidationPhase::Inactive`] (or non-[`LiquidationPhase::Active`]) account below initial margin
+///   should call [`plan_closeout_for_phase_with_scratch`].
+///
 /// Stage-2 spot collateral sale intents (if any) are committed before Stage 3 begins. Consequently, if
 /// Stage 3 later returns [`CloseoutOutcome::UnsupportedNonMonotone`] or [`CloseoutOutcome::BudgetExhausted`]
 /// (when no Stage-3 close orders were emitted before exhausting `max_search_evals`), any Stage-2 intents
@@ -192,9 +202,17 @@ where
     )
 }
 
-/// Phase-aware variant of [`plan_closeout_with_scratch`] allowing a host in
-/// [`LiquidationPhase::Active`] with [`CloseoutTarget::Flat`] to drive position flattening even
-/// after the account becomes [`AccountHealth::Healthy`].
+/// Phase-aware variant of [`plan_closeout_with_scratch`] that honors [`LiquidationPhase`] when
+/// evaluating [`AccountHealth::Healthy`] accounts with non-negative equity:
+/// - In [`LiquidationPhase::Active`] with [`CloseoutTarget::Flat`], open positions continue to be
+///   flattened even after the account becomes [`AccountHealth::Healthy`].
+/// - In [`LiquidationPhase::Active`] with [`CloseoutTarget::Initial`], closeout continues sizing to
+///   initial margin whenever collateral is below initial margin.
+/// - In [`LiquidationPhase::Inactive`] (or any non-[`LiquidationPhase::Active`] phase), an
+///   [`AccountHealth::Healthy`] account with non-negative equity immediately returns
+///   [`CloseoutOutcome::Recovered`] with zero intents—even for [`CloseoutTarget::Initial`] when
+///   collateral is below initial margin or for [`CloseoutTarget::Flat`] with open positions—so an
+///   account above maintenance that is not in an active liquidation episode does not start closing.
 ///
 /// # Errors
 /// Returns [`LiquidationError::InvalidParameters`] on invalid `CloseoutConfig` (including `duration_ns == 0`,
@@ -284,10 +302,13 @@ where
     let active_flat_needs_closeout = matches!(phase, Some(LiquidationPhase::Active))
         && target == CloseoutTarget::Flat
         && open_count > 0;
+    let initial_needs_closeout = target == CloseoutTarget::Initial
+        && snapshot.collateral < snapshot.initial_margin
+        && matches!(phase, None | Some(LiquidationPhase::Active));
     if health == AccountHealth::Healthy
         && snapshot.equity >= 0
         && !active_flat_needs_closeout
-        && (target != CloseoutTarget::Initial || snapshot.collateral >= snapshot.initial_margin)
+        && !initial_needs_closeout
     {
         return Ok(CloseoutPlan {
             header,
