@@ -2,7 +2,9 @@
 
 use crate::health::assess_health;
 use crate::math::{RoundingMode, U256, ceil_to_tick, floor_to_tick, mul_div_i128};
-use crate::scratch::{CachedProRataLeg, LiquidationScratch, RankedCloseCandidate};
+use crate::scratch::{
+    BookDepthCursor, CachedProRataLeg, CloseSide, LiquidationScratch, RankedCloseCandidate,
+};
 use crate::traits::{
     BookLiquidityView, InstrumentMarginProfile, MarginModel, MonotonicityGuarantee,
     MonotonicityQuery, PredicateContext, ProRataLegContext, SingleLegStepCertificate,
@@ -287,9 +289,11 @@ where
     scratch.ranked_buf.clear();
     scratch.intents_buf.clear();
     scratch.saved_qty_buf.clear();
+    init_depth_cursors(scratch);
     scratch.pro_rata_legs_buf.clear();
     scratch.pro_rata_levels_buf.clear();
     scratch.pro_rata_contexts_buf.clear();
+    scratch.depth_cursors_buf.clear();
 
     let header = PlanHeader {
         plan_id,
@@ -342,7 +346,11 @@ where
             evals_used: 0,
         });
     }
-    let (init_im, init_mm) = model.margin_for(positions)?;
+    let (init_im, init_mm) = if snapshot.marks_known {
+        model.margin_for(positions)?
+    } else {
+        (0_i128, 0_i128)
+    };
     if health == AccountHealth::Healthy
         && snapshot.equity >= 0
         && target == CloseoutTarget::Initial
@@ -393,8 +401,8 @@ where
 
     // Stage 2: Collateral Waterfall (spot/non-credited collateral before derivative closeouts).
     if !collateral_priorities.is_empty() && config.max_levels > 0 {
-        let target_req = margin_for_target(init_im, init_mm, target);
         let mm_gap = if snapshot.marks_known {
+            let target_req = margin_for_target(init_im, init_mm, target);
             target_req.saturating_sub(proj_collateral).max(0)
         } else {
             0
@@ -781,6 +789,58 @@ fn fill_deltas(
     Ok((cash_delta, col_delta, new_qty))
 }
 
+#[inline]
+fn init_depth_cursors(scratch: &mut LiquidationScratch) {
+    scratch.depth_cursors_buf.clear();
+    for pos in &scratch.positions_buf {
+        if pos.quantity_lots != 0 {
+            scratch.depth_cursors_buf.push(BookDepthCursor {
+                instrument_id: pos.instrument_id,
+                side: CloseSide::from_is_sell(pos.quantity_lots > 0),
+                next_level_idx: 0,
+                used_lots_at_level: 0,
+            });
+        }
+    }
+    scratch
+        .depth_cursors_buf
+        .sort_unstable_by_key(|c| (c.instrument_id, c.side));
+    scratch
+        .depth_cursors_buf
+        .dedup_by_key(|c| (c.instrument_id, c.side));
+}
+
+#[inline]
+fn reset_depth_cursors(scratch: &mut LiquidationScratch) {
+    for cursor in &mut scratch.depth_cursors_buf {
+        cursor.next_level_idx = 0;
+        cursor.used_lots_at_level = 0;
+    }
+}
+
+#[inline]
+fn depth_cursor_index(
+    cursors: &[BookDepthCursor],
+    instrument_id: u64,
+    is_sell: bool,
+) -> Option<usize> {
+    let side = CloseSide::from_is_sell(is_sell);
+    cursors
+        .binary_search_by_key(&(instrument_id, side), |c| (c.instrument_id, c.side))
+        .ok()
+}
+
+#[inline]
+fn advance_depth_cursor(cursor: &mut BookDepthCursor, lvl_qty_lots: u64, take_lots: u64) {
+    let new_used = cursor.used_lots_at_level.saturating_add(take_lots);
+    if new_used >= lvl_qty_lots {
+        cursor.next_level_idx += 1;
+        cursor.used_lots_at_level = 0;
+    } else {
+        cursor.used_lots_at_level = new_used;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_full_flatten<B: BookLiquidityView + ?Sized>(
     account_id: u64,
@@ -792,6 +852,7 @@ fn run_full_flatten<B: BookLiquidityView + ?Sized>(
     next_intent_id: &mut u64,
     scratch: &mut LiquidationScratch,
 ) -> Result<CloseoutOutcome, LiquidationError> {
+    init_depth_cursors(scratch);
     scratch.ranked_buf.clear();
     for (idx, pos) in scratch.positions_buf.iter().enumerate() {
         if pos.quantity_lots != 0 {
@@ -802,7 +863,9 @@ fn run_full_flatten<B: BookLiquidityView + ?Sized>(
             });
         }
     }
-    scratch.ranked_buf.sort_unstable_by_key(|c| c.instrument_id);
+    scratch
+        .ranked_buf
+        .sort_unstable_by_key(|c| (c.instrument_id, c.pos_index));
 
     for cand_idx in 0..scratch.ranked_buf.len() {
         let pos_idx = scratch.ranked_buf[cand_idx].pos_index;
@@ -810,16 +873,30 @@ fn run_full_flatten<B: BookLiquidityView + ?Sized>(
         let is_sell = pos.quantity_lots > 0;
         let limit = slippage_limit_ticks(&pos, config)?;
         let levels = book.opposite_levels(pos.instrument_id, is_sell);
+        let cap_levels = levels.len().min(config.max_levels);
+        let Some(cursor_idx) =
+            depth_cursor_index(&scratch.depth_cursors_buf, pos.instrument_id, is_sell)
+        else {
+            continue;
+        };
         let mut rem_lots = pos.quantity_lots.unsigned_abs();
 
-        for lvl in levels.iter().take(config.max_levels) {
-            if rem_lots == 0 || !level_within_limit(is_sell, lvl.price_ticks, limit) {
+        while rem_lots > 0 {
+            let cursor = scratch.depth_cursors_buf[cursor_idx];
+            if cursor.next_level_idx >= cap_levels {
                 break;
             }
-            if lvl.qty_lots == 0 {
+            let lvl = levels[cursor.next_level_idx];
+            if !level_within_limit(is_sell, lvl.price_ticks, limit) {
+                break;
+            }
+            if lvl.qty_lots <= cursor.used_lots_at_level {
+                scratch.depth_cursors_buf[cursor_idx].next_level_idx += 1;
+                scratch.depth_cursors_buf[cursor_idx].used_lots_at_level = 0;
                 continue;
             }
-            let close_lots = rem_lots.min(lvl.qty_lots);
+            let avail_lots = lvl.qty_lots - cursor.used_lots_at_level;
+            let close_lots = rem_lots.min(avail_lots);
             let cur_pos = scratch.positions_buf[pos_idx];
             let (cash_d, col_d, new_qty) =
                 fill_deltas(&cur_pos, close_lots, lvl.price_ticks, config)?;
@@ -834,6 +911,11 @@ fn run_full_flatten<B: BookLiquidityView + ?Sized>(
                 .ok_or(LiquidationError::ArithmeticOverflow)?;
             scratch.positions_buf[pos_idx].quantity_lots = new_qty;
             rem_lots -= close_lots;
+            advance_depth_cursor(
+                &mut scratch.depth_cursors_buf[cursor_idx],
+                lvl.qty_lots,
+                close_lots,
+            );
 
             let intent_id = *next_intent_id;
             *next_intent_id += 1;
@@ -877,11 +959,12 @@ enum LevelStepCert {
         max_cash_delta_per_lot: i128,
     },
     AffineBand {
-        slope_num: i128,
-        slope_den: u128,
-        slack_quanta: i128,
-        max_cash_delta_per_lot: i128,
-        cash_monotone: bool,
+        margin_slope_num: i128,
+        margin_slope_den: u128,
+        margin_slack_quanta: i128,
+        cash_slope_num: i128,
+        cash_slope_den: u128,
+        cash_slack_quanta: i128,
     },
     NotGuaranteed,
 }
@@ -1065,12 +1148,14 @@ where
                         .unsigned_abs(),
                 )
                 .then_with(|| a.instrument_id.cmp(&b.instrument_id))
+                .then_with(|| a.pos_index.cmp(&b.pos_index))
         });
     } else {
         scratch.ranked_buf.sort_unstable_by(|a, b| {
             b.sort_key
                 .cmp(&a.sort_key)
                 .then_with(|| a.instrument_id.cmp(&b.instrument_id))
+                .then_with(|| a.pos_index.cmp(&b.pos_index))
         });
     }
 
@@ -1079,6 +1164,7 @@ where
         return Ok(CloseoutOutcome::TargetMet);
     }
 
+    init_depth_cursors(scratch);
     let additive = model.is_additive_per_position();
     let mut running_im = init_im;
     let mut running_mm = init_mm;
@@ -1089,6 +1175,12 @@ where
         let is_sell = orig.quantity_lots > 0;
         let limit = slippage_limit_ticks(&orig, config)?;
         let levels = book.opposite_levels(orig.instrument_id, is_sell);
+        let cap_levels = levels.len().min(config.max_levels);
+        let Some(cursor_idx) =
+            depth_cursor_index(&scratch.depth_cursors_buf, orig.instrument_id, is_sell)
+        else {
+            continue;
+        };
         let mut rem_lots = orig.quantity_lots.unsigned_abs();
 
         let (base_other_im, base_other_mm) = if additive && target != CloseoutTarget::Flat {
@@ -1121,12 +1213,23 @@ where
         let (mut pos_cert, cert_worst_px, cert_best_px) = if target == CloseoutTarget::Flat {
             (SingleLegStepCertificate::PredicateMonotone, limit, limit)
         } else {
+            let start_cursor = scratch.depth_cursors_buf[cursor_idx];
             let mut first_active_px: Option<u128> = None;
-            for lvl in levels.iter().take(config.max_levels) {
+            for (rel_idx, lvl) in levels
+                .iter()
+                .take(cap_levels)
+                .skip(start_cursor.next_level_idx)
+                .enumerate()
+            {
                 if !level_within_limit(is_sell, lvl.price_ticks, limit) {
                     break;
                 }
-                if lvl.qty_lots > 0 {
+                let avail = if rel_idx == 0 {
+                    lvl.qty_lots.saturating_sub(start_cursor.used_lots_at_level)
+                } else {
+                    lvl.qty_lots
+                };
+                if avail > 0 {
                     first_active_px = Some(lvl.price_ticks);
                     break;
                 }
@@ -1160,19 +1263,29 @@ where
                 SingleLegStepCertificate::MarginOnlyMonotone
                     | SingleLegStepCertificate::BoundedStep { .. }
                     | SingleLegStepCertificate::NotGuaranteed
-            ) && levels.len().min(config.max_levels) <= 64
+            ) && cap_levels.saturating_sub(start_cursor.next_level_idx) <= 64
             {
                 let mut vis_worst: Option<u128> = None;
                 let mut vis_best: Option<u128> = None;
                 let mut vis_lots = 0_u64;
-                for lvl in levels.iter().take(config.max_levels) {
+                for (rel_idx, lvl) in levels
+                    .iter()
+                    .take(cap_levels)
+                    .skip(start_cursor.next_level_idx)
+                    .enumerate()
+                {
                     if !level_within_limit(is_sell, lvl.price_ticks, limit) {
                         break;
                     }
-                    if lvl.qty_lots == 0 {
+                    let avail = if rel_idx == 0 {
+                        lvl.qty_lots.saturating_sub(start_cursor.used_lots_at_level)
+                    } else {
+                        lvl.qty_lots
+                    };
+                    if avail == 0 {
                         continue;
                     }
-                    vis_lots = vis_lots.saturating_add(lvl.qty_lots);
+                    vis_lots = vis_lots.saturating_add(avail);
                     vis_worst = Some(match vis_worst {
                         None => lvl.price_ticks,
                         Some(w) => {
@@ -1216,14 +1329,22 @@ where
             (cert, worst_px, refined_best_px)
         };
 
-        for lvl in levels.iter().take(config.max_levels) {
-            if rem_lots == 0 || !level_within_limit(is_sell, lvl.price_ticks, limit) {
+        while rem_lots > 0 {
+            let cursor = scratch.depth_cursors_buf[cursor_idx];
+            if cursor.next_level_idx >= cap_levels {
                 break;
             }
-            if lvl.qty_lots == 0 {
+            let lvl = levels[cursor.next_level_idx];
+            if !level_within_limit(is_sell, lvl.price_ticks, limit) {
+                break;
+            }
+            if lvl.qty_lots <= cursor.used_lots_at_level {
+                scratch.depth_cursors_buf[cursor_idx].next_level_idx += 1;
+                scratch.depth_cursors_buf[cursor_idx].used_lots_at_level = 0;
                 continue;
             }
-            let close_cap = rem_lots.min(lvl.qty_lots);
+            let avail_lots = lvl.qty_lots - cursor.used_lots_at_level;
+            let close_cap = rem_lots.min(avail_lots);
 
             if target == CloseoutTarget::Flat {
                 let cur = scratch.positions_buf[pos_idx];
@@ -1243,6 +1364,11 @@ where
                     open_positions -= 1;
                 }
                 rem_lots -= close_cap;
+                advance_depth_cursor(
+                    &mut scratch.depth_cursors_buf[cursor_idx],
+                    lvl.qty_lots,
+                    close_cap,
+                );
                 emit_close_order(
                     account_id,
                     orig.instrument_id,
@@ -1315,36 +1441,39 @@ where
                 true,
                 true,
                 SingleLegStepCertificate::AffineBand {
-                    slope_num,
-                    slope_den,
-                    slack_quanta,
-                    max_cash_delta_per_lot,
-                    cash_monotone,
+                    margin_slope_num,
+                    margin_slope_den,
+                    margin_slack_quanta,
+                    cash_slope_num,
+                    cash_slope_den,
+                    cash_slack_quanta,
                 },
             ) = (in_cert_band, config.allow_non_monotone_fallback, pos_cert)
                 && (cert_worst_px == cert_best_px
-                    || (slope_num <= 0
-                        && affine_band_cannot_cure(
-                            additive,
-                            target,
-                            base_snap.marks_known,
-                            running_im,
-                            running_mm,
-                            *proj_collateral,
-                            *proj_cash,
-                            close_cap,
-                            slope_num,
-                            slope_den,
-                            slack_quanta,
-                            max_cash_delta_per_lot,
-                        )))
+                    || affine_band_cannot_cure(
+                        additive,
+                        target,
+                        base_snap.marks_known,
+                        running_im,
+                        running_mm,
+                        *proj_collateral,
+                        *proj_cash,
+                        close_cap,
+                        margin_slope_num,
+                        margin_slope_den,
+                        margin_slack_quanta,
+                        cash_slope_num,
+                        cash_slope_den,
+                        cash_slack_quanta,
+                    ))
             {
                 LevelStepCert::AffineBand {
-                    slope_num,
-                    slope_den,
-                    slack_quanta,
-                    max_cash_delta_per_lot,
-                    cash_monotone,
+                    margin_slope_num,
+                    margin_slope_den,
+                    margin_slack_quanta,
+                    cash_slope_num,
+                    cash_slope_den,
+                    cash_slack_quanta,
                 }
             } else if let (
                 true,
@@ -1408,17 +1537,19 @@ where
                         max_cash_delta_per_lot,
                     },
                     SingleLegStepCertificate::AffineBand {
-                        slope_num,
-                        slope_den,
-                        slack_quanta,
-                        max_cash_delta_per_lot,
-                        cash_monotone,
+                        margin_slope_num,
+                        margin_slope_den,
+                        margin_slack_quanta,
+                        cash_slope_num,
+                        cash_slope_den,
+                        cash_slack_quanta,
                     } => LevelStepCert::AffineBand {
-                        slope_num,
-                        slope_den,
-                        slack_quanta,
-                        max_cash_delta_per_lot,
-                        cash_monotone,
+                        margin_slope_num,
+                        margin_slope_den,
+                        margin_slack_quanta,
+                        cash_slope_num,
+                        cash_slope_den,
+                        cash_slack_quanta,
                     },
                     SingleLegStepCertificate::NotGuaranteed => LevelStepCert::NotGuaranteed,
                     SingleLegStepCertificate::Unknown => {
@@ -1512,6 +1643,11 @@ where
                             }
                         }
                         rem_lots -= close_cap;
+                        advance_depth_cursor(
+                            &mut scratch.depth_cursors_buf[cursor_idx],
+                            lvl.qty_lots,
+                            close_cap,
+                        );
                         emit_close_order(
                             account_id,
                             orig.instrument_id,
@@ -1844,11 +1980,12 @@ where
                             }
                         }
                         LevelStepCert::AffineBand {
-                            slope_num,
-                            slope_den,
-                            slack_quanta,
-                            max_cash_delta_per_lot,
-                            cash_monotone,
+                            margin_slope_num,
+                            margin_slope_den,
+                            margin_slack_quanta,
+                            cash_slope_num,
+                            cash_slope_den,
+                            cash_slack_quanta,
                         } if additive
                             && target != CloseoutTarget::Flat
                             && base_snap.marks_known =>
@@ -1862,11 +1999,12 @@ where
                                 *proj_collateral,
                                 *proj_cash,
                                 close_cap,
-                                slope_num,
-                                slope_den,
-                                slack_quanta,
-                                max_cash_delta_per_lot,
-                                cash_monotone,
+                                margin_slope_num,
+                                margin_slope_den,
+                                margin_slack_quanta,
+                                cash_slope_num,
+                                cash_slope_den,
+                                cash_slack_quanta,
                                 &eval_cap,
                                 base_snap.marks_known,
                                 additive,
@@ -2040,6 +2178,11 @@ where
                         }
                     }
                     rem_lots -= close_cap;
+                    advance_depth_cursor(
+                        &mut scratch.depth_cursors_buf[cursor_idx],
+                        lvl.qty_lots,
+                        close_cap,
+                    );
                     emit_close_order(
                         account_id,
                         orig.instrument_id,
@@ -2055,7 +2198,9 @@ where
         }
     }
 
-    let (final_im, final_mm) = if additive && target != CloseoutTarget::Flat {
+    let (final_im, final_mm) = if !base_snap.marks_known || target == CloseoutTarget::Flat {
+        (0_i128, 0_i128)
+    } else if additive {
         (running_im, running_mm)
     } else {
         model.margin_for(&scratch.positions_buf)?
@@ -2138,14 +2283,12 @@ fn ceil_mul_div_u64_opt(a: u128, b: u128, d: u128, cap: u64) -> Option<u64> {
 }
 
 #[inline]
-fn max_k_lt_mul_div(a: u128, b: u128, d: u128, cap: u64) -> u64 {
+fn floor_mul_div_u64_cap(a: u128, b: u128, d: u128, cap: u64) -> u64 {
     if a == 0 || b == 0 || d == 0 {
         return 0;
     }
-    let Some(prod_minus_1) = U256::mul_u128(a, b).checked_sub(U256::ONE) else {
-        return 0;
-    };
-    let Ok((q, _)) = prod_minus_1.div_rem_u128(d) else {
+    let prod = U256::mul_u128(a, b);
+    let Ok((q, _)) = prod.div_rem_u128(d) else {
         return 0;
     };
     if q.hi != 0 {
@@ -2153,6 +2296,135 @@ fn max_k_lt_mul_div(a: u128, b: u128, d: u128, cap: u64) -> u64 {
     } else {
         u64::try_from(q.lo).map_or(cap, |v| v.min(cap))
     }
+}
+
+struct AffineLegInterval {
+    lo: u64,
+    upper: u64,
+    guar: Option<(u64, u64)>,
+}
+
+#[inline]
+fn affine_leg_interval(
+    val0: i128,
+    req: i128,
+    slope_num: i128,
+    slope_den: u128,
+    slack_quanta: i128,
+    close_cap: u64,
+) -> Option<AffineLegInterval> {
+    if close_cap == 0 || slope_den == 0 {
+        return None;
+    }
+    let gap = if req > val0 { req.abs_diff(val0) } else { 0 };
+    let surplus = if val0 >= req { val0.abs_diff(req) } else { 0 };
+    let slack_u = u128::try_from(slack_quanta.max(0)).unwrap_or(0);
+
+    if slope_num > 0 {
+        let sn = slope_num as u128;
+        let lo = if val0 >= req || gap <= slack_u {
+            1_u64
+        } else {
+            ceil_mul_div_u64_opt(gap - slack_u, slope_den, sn, close_cap)?.max(1)
+        };
+        let guar = if val0 >= req && surplus >= slack_u {
+            Some((1_u64, close_cap))
+        } else {
+            let rhs = if val0 >= req {
+                Some(slack_u - surplus)
+            } else {
+                gap.checked_add(slack_u)
+            };
+            rhs.and_then(|r| ceil_mul_div_u64_opt(r, slope_den, sn, close_cap))
+                .map(|k| (k.max(1), close_cap))
+        };
+        Some(AffineLegInterval {
+            lo,
+            upper: close_cap,
+            guar,
+        })
+    } else if slope_num == 0 {
+        if val0 < req && gap > slack_u {
+            return None;
+        }
+        let guar = (val0 >= req && surplus >= slack_u).then_some((1_u64, close_cap));
+        Some(AffineLegInterval {
+            lo: 1_u64,
+            upper: close_cap,
+            guar,
+        })
+    } else {
+        let sn = slope_num.unsigned_abs();
+        if val0 < req && gap > slack_u {
+            return None;
+        }
+        let rhs_ok = if val0 >= req {
+            surplus.saturating_add(slack_u)
+        } else {
+            slack_u - gap
+        };
+        let upper = floor_mul_div_u64_cap(rhs_ok, slope_den, sn, close_cap);
+        if upper == 0 {
+            return None;
+        }
+        let guar = if val0 >= req && surplus >= slack_u {
+            let g_hi = floor_mul_div_u64_cap(surplus - slack_u, slope_den, sn, close_cap);
+            (g_hi >= 1).then_some((1_u64, g_hi))
+        } else {
+            None
+        };
+        Some(AffineLegInterval {
+            lo: 1_u64,
+            upper,
+            guar,
+        })
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn affine_band_window(
+    cur_target_margin: i128,
+    proj_collateral: i128,
+    proj_cash: i128,
+    close_cap: u64,
+    margin_slope_num: i128,
+    margin_slope_den: u128,
+    margin_slack_quanta: i128,
+    cash_slope_num: i128,
+    cash_slope_den: u128,
+    cash_slack_quanta: i128,
+) -> Option<(u64, u64, Option<u64>)> {
+    let m = affine_leg_interval(
+        proj_collateral,
+        cur_target_margin,
+        margin_slope_num,
+        margin_slope_den,
+        margin_slack_quanta,
+        close_cap,
+    )?;
+    let c = affine_leg_interval(
+        proj_cash,
+        0,
+        cash_slope_num,
+        cash_slope_den,
+        cash_slack_quanta,
+        close_cap,
+    )?;
+    let lo = m.lo.max(c.lo);
+    let upper = m.upper.min(c.upper).min(close_cap);
+    if lo > upper {
+        return None;
+    }
+    let k_cert = match (m.guar, c.guar) {
+        (Some((mg_lo, mg_hi)), Some((cg_lo, cg_hi))) => {
+            let cert_lo = lo.max(mg_lo).max(cg_lo);
+            let cert_hi = upper.min(mg_hi).min(cg_hi);
+            (cert_lo <= cert_hi).then_some(cert_lo)
+        }
+        _ => None,
+    };
+    Some((lo, upper, k_cert))
 }
 
 #[inline]
@@ -2166,10 +2438,12 @@ fn affine_band_cannot_cure(
     proj_collateral: i128,
     proj_cash: i128,
     close_cap: u64,
-    slope_num: i128,
-    slope_den: u128,
-    slack_quanta: i128,
-    max_cash_delta_per_lot: i128,
+    margin_slope_num: i128,
+    margin_slope_den: u128,
+    margin_slack_quanta: i128,
+    cash_slope_num: i128,
+    cash_slope_den: u128,
+    cash_slack_quanta: i128,
 ) -> bool {
     if !additive || target == CloseoutTarget::Flat {
         return false;
@@ -2182,37 +2456,19 @@ fn affine_band_cannot_cure(
         CloseoutTarget::Maintenance => running_mm,
         CloseoutTarget::Flat => return false,
     };
-    let cash_gap = proj_cash.saturating_neg().max(0);
-    if cash_gap > 0
-        && (max_cash_delta_per_lot <= 0
-            || i128::from(close_cap)
-                .checked_mul(max_cash_delta_per_lot)
-                .is_some_and(|max_gain| max_gain < cash_gap))
-    {
-        return true;
-    }
-    let margin_gap = cur_target_margin.saturating_sub(proj_collateral).max(0);
-    if margin_gap == 0 {
-        return false;
-    }
-    if slope_num <= 0 {
-        if margin_gap > slack_quanta {
-            return true;
-        }
-        if slope_num < 0 {
-            let rem_slack = (slack_quanta - margin_gap) as u128;
-            return max_k_lt_mul_div(rem_slack, slope_den, slope_num.unsigned_abs(), close_cap)
-                == 0;
-        }
-        return false;
-    }
-    if margin_gap > slack_quanta {
-        let needed = (margin_gap - slack_quanta) as u128;
-        if ceil_mul_div_u64_opt(needed, slope_den, slope_num as u128, close_cap).is_none() {
-            return true;
-        }
-    }
-    false
+    affine_band_window(
+        cur_target_margin,
+        proj_collateral,
+        proj_cash,
+        close_cap,
+        margin_slope_num,
+        margin_slope_den,
+        margin_slack_quanta,
+        cash_slope_num,
+        cash_slope_den,
+        cash_slack_quanta,
+    )
+    .is_none()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2225,11 +2481,12 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
     proj_collateral: i128,
     proj_cash: i128,
     close_cap: u64,
-    slope_num: i128,
-    slope_den: u128,
-    slack_quanta: i128,
-    max_cash_delta_per_lot: i128,
-    cash_monotone: bool,
+    margin_slope_num: i128,
+    margin_slope_den: u128,
+    margin_slack_quanta: i128,
+    cash_slope_num: i128,
+    cash_slope_den: u128,
+    cash_slack_quanta: i128,
     eval_cap: &SingleLevelEval,
     marks_known: bool,
     additive: bool,
@@ -2240,196 +2497,80 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
     scratch: &mut LiquidationScratch,
     evals_used: &mut u32,
 ) -> Result<BandSearchOutcome, LiquidationError> {
-    if !eval_cap.cures
-        && affine_band_cannot_cure(
-            additive,
-            target,
-            marks_known,
-            running_im,
-            running_mm,
-            proj_collateral,
-            proj_cash,
-            close_cap,
-            slope_num,
-            slope_den,
-            slack_quanta,
-            max_cash_delta_per_lot,
-        )
-    {
+    if !additive || target == CloseoutTarget::Flat {
+        return Ok(BandSearchOutcome::Found(
+            eval_cap.cures.then_some(close_cap),
+        ));
+    }
+    if !marks_known {
         return Ok(BandSearchOutcome::Found(None));
     }
-
     let cur_target_margin = match target {
         CloseoutTarget::Initial => running_im,
         CloseoutTarget::Maintenance => running_mm,
         CloseoutTarget::Flat => 0,
     };
-    let margin_gap = cur_target_margin.saturating_sub(proj_collateral).max(0);
-    let cash_gap = proj_cash.saturating_neg().max(0);
-
-    let lo_cash = if cash_gap > 0 {
-        if max_cash_delta_per_lot <= 0 {
-            return Ok(BandSearchOutcome::Found(None));
-        }
-        let Some(lc) = ceil_mul_div_u64_opt(
-            cash_gap as u128,
-            1,
-            max_cash_delta_per_lot as u128,
-            close_cap,
-        ) else {
-            return Ok(BandSearchOutcome::Found(None));
-        };
-        lc.max(1)
-    } else {
-        1
+    let Some((lo, upper, k_cert)) = affine_band_window(
+        cur_target_margin,
+        proj_collateral,
+        proj_cash,
+        close_cap,
+        margin_slope_num,
+        margin_slope_den,
+        margin_slack_quanta,
+        cash_slope_num,
+        cash_slope_den,
+        cash_slack_quanta,
+    ) else {
+        return Ok(BandSearchOutcome::Found(
+            eval_cap.cures.then_some(close_cap),
+        ));
     };
 
-    if slope_num <= 0 {
-        if margin_gap > slack_quanta {
-            return Ok(BandSearchOutcome::Found(None));
-        }
-        let hi_margin = if slope_num < 0 {
-            let headroom = proj_collateral
-                .saturating_sub(cur_target_margin)
-                .saturating_add(slack_quanta);
-            if headroom <= 0 {
-                return Ok(BandSearchOutcome::Found(None));
-            }
-            max_k_lt_mul_div(
-                headroom as u128,
-                slope_den,
-                slope_num.unsigned_abs(),
-                close_cap,
-            )
-        } else {
-            close_cap
-        };
-        if lo_cash > hi_margin {
-            return Ok(BandSearchOutcome::Found(None));
-        }
-        for k in lo_cash..=hi_margin {
-            if k == close_cap {
-                if eval_cap.cures {
-                    return Ok(BandSearchOutcome::Found(Some(close_cap)));
-                }
-                break;
-            }
-            let Some(ev) = eval_single_level_k_counted(
-                pos_idx,
-                k,
-                price_ticks,
-                proj_cash,
-                proj_collateral,
-                marks_known,
-                target,
-                additive,
-                base_other_im,
-                base_other_mm,
-                config,
-                model,
-                scratch,
-                evals_used,
-            )?
-            else {
-                return Ok(BandSearchOutcome::Found(if eval_cap.cures {
-                    Some(close_cap)
-                } else {
-                    None
-                }));
-            };
-            if ev.cures {
-                return Ok(BandSearchOutcome::Found(Some(k)));
-            }
-        }
-        return Ok(BandSearchOutcome::Found(None));
-    }
-
-    let lo_margin = if margin_gap <= slack_quanta {
-        1_u64
-    } else {
-        let Some(lm) = ceil_mul_div_u64_opt(
-            (margin_gap - slack_quanta) as u128,
-            slope_den,
-            slope_num as u128,
-            close_cap,
-        ) else {
-            return Ok(BandSearchOutcome::Found(None));
-        };
-        lm.max(1)
-    };
-    let lo = lo_margin.max(lo_cash);
-    let hi = if cash_gap == 0 && (cash_monotone || max_cash_delta_per_lot <= 0) {
-        let hi_margin = ceil_mul_div_u64_opt(
-            (margin_gap + slack_quanta) as u128,
-            slope_den,
-            slope_num as u128,
-            close_cap,
-        )
-        .unwrap_or(close_cap);
-        hi_margin.clamp(lo, close_cap)
-    } else {
-        close_cap
-    };
-
-    let mut left = lo;
-    let mut right = hi;
-    let mut best_verified_k = if eval_cap.cures {
-        Some(close_cap)
-    } else {
-        None
-    };
-    let rem_budget = config.max_search_evals.saturating_sub(*evals_used);
-    let span = right - left;
-    let allow_direct_scan = span <= 16
-        || (span <= 256
-            && u64::from(rem_budget)
-                >= if eval_cap.cures {
-                    span
-                } else {
-                    span.saturating_mul(2)
-                });
-    if !allow_direct_scan {
-        while right - left > 16 {
-            let mid = left + (right - left) / 2;
-            let Some(ev) = eval_single_level_k_counted(
-                pos_idx,
-                mid,
-                price_ticks,
-                proj_cash,
-                proj_collateral,
-                marks_known,
-                target,
-                additive,
-                base_other_im,
-                base_other_mm,
-                config,
-                model,
-                scratch,
-                evals_used,
-            )?
-            else {
-                return Ok(match best_verified_k {
-                    Some(k) => BandSearchOutcome::Found(Some(k)),
-                    None => BandSearchOutcome::BudgetHitNoCure,
-                });
-            };
-            if ev.cures {
-                best_verified_k = Some(best_verified_k.map_or(mid, |b| b.min(mid)));
-                right = mid;
-            } else if proj_cash.saturating_add(ev.cash_delta) < 0 && max_cash_delta_per_lot <= 0 {
-                right = mid;
-            } else {
-                left = mid + 1;
-            }
-        }
-    }
-
-    for k in left..=right {
+    for k in lo..=upper {
         if k == close_cap {
-            if eval_cap.cures {
-                return Ok(BandSearchOutcome::Found(Some(close_cap)));
+            return Ok(BandSearchOutcome::Found(
+                eval_cap.cures.then_some(close_cap),
+            ));
+        }
+        let rem_budget = config.max_search_evals.saturating_sub(*evals_used);
+        if rem_budget == 0 {
+            return Ok(if eval_cap.cures {
+                BandSearchOutcome::Found(Some(close_cap))
+            } else {
+                BandSearchOutcome::BudgetHitNoCure
+            });
+        }
+        if rem_budget == 1
+            && k < upper
+            && let Some(kc) = k_cert
+            && kc > k
+            && kc < close_cap
+        {
+            if let Some(ev_cert) = eval_single_level_k_counted(
+                pos_idx,
+                kc,
+                price_ticks,
+                proj_cash,
+                proj_collateral,
+                marks_known,
+                target,
+                additive,
+                base_other_im,
+                base_other_mm,
+                config,
+                model,
+                scratch,
+                evals_used,
+            )? && ev_cert.cures
+            {
+                return Ok(BandSearchOutcome::Found(Some(kc)));
             }
-            break;
+            return Ok(if eval_cap.cures {
+                BandSearchOutcome::Found(Some(close_cap))
+            } else {
+                BandSearchOutcome::BudgetHitNoCure
+            });
         }
         let Some(ev) = eval_single_level_k_counted(
             pos_idx,
@@ -2448,9 +2589,10 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
             evals_used,
         )?
         else {
-            return Ok(match best_verified_k {
-                Some(bk) => BandSearchOutcome::Found(Some(bk)),
-                None => BandSearchOutcome::BudgetHitNoCure,
+            return Ok(if eval_cap.cures {
+                BandSearchOutcome::Found(Some(close_cap))
+            } else {
+                BandSearchOutcome::BudgetHitNoCure
             });
         };
         if ev.cures {
@@ -2458,7 +2600,9 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
         }
     }
 
-    Ok(BandSearchOutcome::Found(best_verified_k))
+    Ok(BandSearchOutcome::Found(
+        eval_cap.cures.then_some(close_cap),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2616,6 +2760,7 @@ where
 
     // Validate all open positions and cache slippage limits + visible book levels once in
     // reusable scratch Vecs (no 64-position stack limit; zero allocations when warm).
+    init_depth_cursors(scratch);
     scratch.pro_rata_legs_buf.clear();
     scratch.pro_rata_levels_buf.clear();
     for (idx, pos) in scratch.positions_buf.iter().enumerate() {
@@ -2794,6 +2939,7 @@ fn eval_pro_rata_alpha<M>(
 where
     M: MarginModel + ?Sized,
 {
+    reset_depth_cursors(scratch);
     let mut cand_cash = base_cash;
     let mut cand_col = base_collateral;
 
@@ -2805,17 +2951,27 @@ where
         if target_close == 0 {
             continue;
         }
+        let Some(cursor_idx) =
+            depth_cursor_index(&scratch.depth_cursors_buf, pos.instrument_id, leg.is_sell)
+        else {
+            continue;
+        };
         let mut rem = target_close;
         let mut closed_total = 0_u64;
 
-        for lvl in &scratch.pro_rata_levels_buf[leg.level_start..leg.level_start + leg.level_len] {
-            if rem == 0 {
+        while rem > 0 {
+            let cursor = scratch.depth_cursors_buf[cursor_idx];
+            if cursor.next_level_idx >= leg.level_len {
                 break;
             }
-            if lvl.qty_lots == 0 {
+            let lvl = scratch.pro_rata_levels_buf[leg.level_start + cursor.next_level_idx];
+            if lvl.qty_lots <= cursor.used_lots_at_level {
+                scratch.depth_cursors_buf[cursor_idx].next_level_idx += 1;
+                scratch.depth_cursors_buf[cursor_idx].used_lots_at_level = 0;
                 continue;
             }
-            let take = rem.min(lvl.qty_lots);
+            let avail_lots = lvl.qty_lots - cursor.used_lots_at_level;
+            let take = rem.min(avail_lots);
             let (cd, cold, _) = fill_deltas(&pos, take, lvl.price_ticks, config)?;
             cand_cash = cand_cash
                 .checked_add(cd)
@@ -2825,6 +2981,11 @@ where
                 .ok_or(LiquidationError::ArithmeticOverflow)?;
             rem -= take;
             closed_total += take;
+            advance_depth_cursor(
+                &mut scratch.depth_cursors_buf[cursor_idx],
+                lvl.qty_lots,
+                take,
+            );
         }
         let closed_i =
             i64::try_from(closed_total).map_err(|_| LiquidationError::ArithmeticOverflow)?;
@@ -2878,7 +3039,8 @@ fn apply_pro_rata_alpha<M>(
 where
     M: MarginModel + ?Sized,
 {
-    // Sort open positions deterministically by instrument_id ascending for emitted intents.
+    // Sort open positions deterministically by (instrument_id, pos_index) ascending for emitted intents.
+    reset_depth_cursors(scratch);
     scratch.ranked_buf.clear();
     for (leg_idx, leg) in scratch.pro_rata_legs_buf.iter().enumerate() {
         let pos = scratch.positions_buf[leg.pos_index];
@@ -2888,7 +3050,9 @@ where
             sort_key: leg_idx as i128,
         });
     }
-    scratch.ranked_buf.sort_unstable_by_key(|c| c.instrument_id);
+    scratch
+        .ranked_buf
+        .sort_unstable_by_key(|c| (c.instrument_id, c.pos_index));
 
     for cand_idx in 0..scratch.ranked_buf.len() {
         let cand = scratch.ranked_buf[cand_idx];
@@ -2901,17 +3065,26 @@ where
             continue;
         }
         let leg = scratch.pro_rata_legs_buf[cand.sort_key as usize];
+        let Some(cursor_idx) =
+            depth_cursor_index(&scratch.depth_cursors_buf, pos.instrument_id, leg.is_sell)
+        else {
+            continue;
+        };
         let mut rem = target_close;
 
-        for lvl_idx in leg.level_start..leg.level_start + leg.level_len {
-            let lvl = scratch.pro_rata_levels_buf[lvl_idx];
-            if rem == 0 {
+        while rem > 0 {
+            let cursor = scratch.depth_cursors_buf[cursor_idx];
+            if cursor.next_level_idx >= leg.level_len {
                 break;
             }
-            if lvl.qty_lots == 0 {
+            let lvl = scratch.pro_rata_levels_buf[leg.level_start + cursor.next_level_idx];
+            if lvl.qty_lots <= cursor.used_lots_at_level {
+                scratch.depth_cursors_buf[cursor_idx].next_level_idx += 1;
+                scratch.depth_cursors_buf[cursor_idx].used_lots_at_level = 0;
                 continue;
             }
-            let take = rem.min(lvl.qty_lots);
+            let avail_lots = lvl.qty_lots - cursor.used_lots_at_level;
+            let take = rem.min(avail_lots);
             let cur = scratch.positions_buf[pos_idx];
             let (cd, cold, new_qty) = fill_deltas(&cur, take, lvl.price_ticks, config)?;
             *proj_cash = proj_cash
@@ -2925,6 +3098,11 @@ where
                 .ok_or(LiquidationError::ArithmeticOverflow)?;
             scratch.positions_buf[pos_idx].quantity_lots = new_qty;
             rem -= take;
+            advance_depth_cursor(
+                &mut scratch.depth_cursors_buf[cursor_idx],
+                lvl.qty_lots,
+                take,
+            );
             emit_close_order(
                 account_id,
                 pos.instrument_id,
@@ -2938,7 +3116,11 @@ where
         }
     }
 
-    let (final_im, final_mm) = model.margin_for(&scratch.positions_buf)?;
+    let (final_im, final_mm) = if !marks_known || target == CloseoutTarget::Flat {
+        (0_i128, 0_i128)
+    } else {
+        model.margin_for(&scratch.positions_buf)?
+    };
     if is_target_met(
         *proj_cash,
         *proj_collateral,

@@ -1061,10 +1061,11 @@ fn issue_43_affine_band_fractional_slope_and_rounding_slack() {
     assert!(matches!(
         cert,
         SingleLegStepCertificate::AffineBand {
-            slope_num,
-            slack_quanta: 3,
+            margin_slope_num,
+            margin_slack_quanta: 4,
+            cash_slack_quanta: 2,
             ..
-        } if slope_num < 0
+        } if margin_slope_num < 0
     ));
     let model_ref: &PerPositionLinearModel = &model_b;
     let model_box: Box<PerPositionLinearModel> = Box::new(model_b.clone());

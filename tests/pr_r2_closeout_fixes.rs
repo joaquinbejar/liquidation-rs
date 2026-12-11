@@ -669,7 +669,8 @@ fn issue_18_r1_position_indexed_monotone_and_duplicate_instrument_rows() {
     };
     let mut scratch = LiquidationScratch::with_capacity(16, 4_096, 64);
 
-    // S3: two rows with the same instrument_id must behave identically to distinct instrument_ids.
+    // S3 (#75): distinct instruments each consume their own 20-lot book (40 lots total), while
+    // duplicate (instrument_id, side) rows share the single 20-lot book without double-counting.
     let snap = AccountSnapshot::new(1_000_000_000, -1_000_000, -1_000_000, 0, 0);
     let mut pos_distinct = vec![pos(1, 20, 100), pos(2, 20, 100)];
     pos_distinct[0].maintenance_margin = 100;
@@ -694,6 +695,8 @@ fn issue_18_r1_position_indexed_monotone_and_duplicate_instrument_rows() {
     )
     .unwrap();
     let distinct_lots = total_lots(&scratch);
+    assert_eq!(distinct_lots, 40);
+    assert_eq!(plan_distinct.projected_remaining_positions, 0);
 
     let plan_dup = plan_closeout_with_scratch(
         2,
@@ -712,9 +715,33 @@ fn issue_18_r1_position_indexed_monotone_and_duplicate_instrument_rows() {
     .unwrap();
     assert_eq!(plan_distinct.outcome, CloseoutOutcome::PartialCloseout);
     assert_eq!(plan_dup.outcome, CloseoutOutcome::PartialCloseout);
-    assert_eq!(plan_dup.intents_count, plan_distinct.intents_count);
-    assert_eq!(total_lots(&scratch), distinct_lots);
-    assert_eq!(plan_dup.projected_remaining_positions, 0);
+    assert_eq!(plan_dup.intents_count, 10);
+    assert_eq!(total_lots(&scratch), 20);
+    assert_eq!(plan_dup.projected_remaining_positions, 1);
+
+    // Duplicate [10, 10] rows on instrument 7 share the 20-lot book and close both rows completely
+    // using position-indexed monotonicity certificates.
+    let mut pos_dup_ten = vec![pos(7, 10, 100), pos(7, 10, 100)];
+    pos_dup_ten[0].maintenance_margin = 100;
+    pos_dup_ten[1].maintenance_margin = 100;
+    let plan_dup_ten = plan_closeout_with_scratch(
+        3,
+        1,
+        1,
+        0,
+        &snap,
+        None,
+        &pos_dup_ten,
+        &[],
+        &cfg(sweep(CloseoutTarget::Maintenance), 1_024, false, 5),
+        &m,
+        &book,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(plan_dup_ten.outcome, CloseoutOutcome::PartialCloseout);
+    assert_eq!(total_lots(&scratch), 20);
+    assert_eq!(plan_dup_ten.projected_remaining_positions, 0);
 
     // Duplicate instrument_id where row 0 has 0 lots (closed earlier) and row 1 is open:
     // monotone_domain (which searches by instrument_id) would hit row 0 and return NotGuaranteed,

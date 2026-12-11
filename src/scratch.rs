@@ -4,6 +4,30 @@ use crate::adl::{PlannedAdlMatch, ValidatedAdlCandidate};
 use crate::traits::{LiquidityLevel, ProRataLegContext};
 use crate::types::{LiquidationIntent, PositionSnapshot};
 
+/// Close execution book side (`Sell` hits bids when closing longs; `Buy` lifts asks when closing shorts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum CloseSide {
+    Buy,
+    Sell,
+}
+
+impl CloseSide {
+    #[inline]
+    pub(crate) const fn from_is_sell(is_sell: bool) -> Self {
+        if is_sell { Self::Sell } else { Self::Buy }
+    }
+}
+
+/// Reusable per-`(instrument_id, CloseSide)` book depth cursor stored in
+/// [`LiquidationScratch::depth_cursors_buf`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BookDepthCursor {
+    pub(crate) instrument_id: u64,
+    pub(crate) side: CloseSide,
+    pub(crate) next_level_idx: usize,
+    pub(crate) used_lots_at_level: u64,
+}
+
 /// Precomputed per-position metadata and slice indices into [`LiquidationScratch::pro_rata_levels_buf`]
 /// for [`crate::closeout::CloseoutPolicy::ProRataPortfolio`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +99,8 @@ pub struct LiquidationScratch {
     pub(crate) pro_rata_levels_buf: Vec<LiquidityLevel>,
     /// Reusable leg monotonicity context buffer backing `MonotonicityQuery::ProRataPortfolio`.
     pub(crate) pro_rata_contexts_buf: Vec<ProRataLegContext<'static>>,
+    /// Reusable per-`(instrument_id, CloseSide)` book depth cursors sharing liquidity across duplicate rows.
+    pub(crate) depth_cursors_buf: Vec<BookDepthCursor>,
 }
 
 impl LiquidationScratch {
@@ -94,6 +120,7 @@ impl LiquidationScratch {
             pro_rata_legs_buf: Vec::with_capacity(positions_cap),
             pro_rata_levels_buf: Vec::with_capacity(positions_cap.saturating_mul(4)),
             pro_rata_contexts_buf: Vec::with_capacity(positions_cap),
+            depth_cursors_buf: Vec::with_capacity(positions_cap),
         }
     }
 
@@ -112,5 +139,6 @@ impl LiquidationScratch {
         self.pro_rata_legs_buf.clear();
         self.pro_rata_levels_buf.clear();
         self.pro_rata_contexts_buf.clear();
+        self.depth_cursors_buf.clear();
     }
 }
