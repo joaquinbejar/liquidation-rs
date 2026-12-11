@@ -1072,8 +1072,8 @@ mod tests {
             }],
         };
         let mut scratch = LiquidationScratch::default();
-        // Warm general closeout buffers via CloseoutTarget::Flat (never touches euclid_frames_buf),
-        // keeping the Euclid frame buffer cold from `LiquidationScratch::default()`.
+        // Warm general closeout buffers via CloseoutTarget::Flat (never touches euclid_frames_buf
+        // or euclid_queries_buf), keeping the Euclid buffers cold from `LiquidationScratch::default()`.
         let warm_cfg = CloseoutConfig {
             policy: CloseoutPolicy::SteppedBookSweep {
                 ordering: CloseoutOrdering::LargestMaintenance,
@@ -1134,6 +1134,99 @@ mod tests {
             scratch.intents_buf.first(),
             Some(LiquidationIntent::SubmitCloseOrder {
                 qty_lots: 142_860,
+                ..
+            })
+        ));
+
+        // Also verify cold `LiquidationScratch::default()` on #115 S5 2/33 borrow span-doubling.
+        let s5_model = PerPositionLinearModel::new(
+            [],
+            LinearInstrumentRates {
+                im_rate_num: 4,
+                mm_rate_num: 2,
+                rate_den: 33,
+            },
+        )
+        .unwrap();
+        let s5_pos = PositionSnapshot {
+            instrument_id: 1,
+            quantity_lots: -37_211_951_833,
+            mark_price_ticks: 1_263_673_316_503,
+            index_price_ticks: 1_263_673_316_503,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1_000_000_000,
+            lot_size: 1,
+            initial_margin: 0,
+            maintenance_margin: 0,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: 0,
+            estimated_slippage_bps: 0,
+        };
+        let (s5_im, s5_mm) = s5_model.position_margin(&s5_pos).unwrap();
+        let s5_pos = PositionSnapshot {
+            initial_margin: s5_im,
+            maintenance_margin: s5_mm,
+            ..s5_pos
+        };
+        let s5_snap = AccountSnapshot::new(10_000_000_000_000, s5_mm - 1, s5_mm - 1, s5_im, s5_mm);
+        let s5_book = OneSideBook {
+            levels: [LiquidityLevel {
+                price_ticks: 1_263_673_316_502,
+                qty_lots: 37_211_951_833,
+            }],
+        };
+        let mut s5_scratch = LiquidationScratch::default();
+        let s5_warm_cfg = CloseoutConfig {
+            taker_fee_num: 2,
+            taker_fee_den: 33,
+            ..warm_cfg
+        };
+        let _ = plan_closeout_with_scratch(
+            3,
+            7,
+            1,
+            0,
+            &s5_snap,
+            None,
+            &[s5_pos],
+            &[],
+            &s5_warm_cfg,
+            &s5_model,
+            &s5_book,
+            &mut s5_scratch,
+        )
+        .unwrap();
+        let s5_euclid_cfg = CloseoutConfig {
+            taker_fee_num: 2,
+            taker_fee_den: 33,
+            ..euclid_cfg
+        };
+        let s5_plan = assert_zero_allocs(
+            "cold LiquidationScratch::default() #115 borrow span-doubling",
+            || {
+                plan_closeout_with_scratch(
+                    4,
+                    7,
+                    1,
+                    0,
+                    &s5_snap,
+                    None,
+                    &[s5_pos],
+                    &[],
+                    &s5_euclid_cfg,
+                    &s5_model,
+                    &s5_book,
+                    &mut s5_scratch,
+                )
+                .unwrap()
+            },
+        );
+        assert_eq!(s5_plan.outcome, CloseoutOutcome::TargetMet);
+        assert!(matches!(
+            s5_scratch.intents_buf.first(),
+            Some(LiquidationIntent::SubmitCloseOrder {
+                qty_lots: 230_532,
                 ..
             })
         ));

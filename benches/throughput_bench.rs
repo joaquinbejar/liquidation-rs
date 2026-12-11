@@ -2270,6 +2270,102 @@ fn main() {
         },
     ));
 
+    let s5_model = PerPositionLinearModel::new(
+        [],
+        LinearInstrumentRates {
+            im_rate_num: 4,
+            mm_rate_num: 2,
+            rate_den: 33,
+        },
+    )
+    .unwrap();
+    let mut s5_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: -37_211_951_833,
+        mark_price_ticks: 1_263_673_316_503,
+        index_price_ticks: 1_263_673_316_503,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 1_000_000_000,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (s5_im, s5_mm) = s5_model.position_margin(&s5_pos).unwrap();
+    s5_pos.initial_margin = s5_im;
+    s5_pos.maintenance_margin = s5_mm;
+    let s5_snap = AccountSnapshot::new(10_000_000_000_000, s5_mm - 1, s5_mm - 1, s5_im, s5_mm);
+    let s5_levels = [LiquidityLevel {
+        price_ticks: 1_263_673_316_502,
+        qty_lots: 37_211_951_833,
+    }];
+    let s5_book = BuySliceBook { levels: &s5_levels };
+    let s5_positions = [s5_pos];
+    let s5_cfg = CloseoutConfig {
+        taker_fee_num: 2,
+        taker_fee_den: 33,
+        ..p1_cfg
+    };
+    let s5_plan = plan_closeout_with_scratch(
+        16,
+        7,
+        1,
+        0,
+        &s5_snap,
+        None,
+        &s5_positions,
+        &[],
+        &s5_cfg,
+        &s5_model,
+        &s5_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(s5_plan.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(s5_plan.intents_count, 1);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 230_532,
+            limit_ticks: 1_263_673_316_502,
+            ..
+        }
+    ));
+    assert!(
+        s5_plan.evals_used <= 64,
+        "s5_2_33 1e9 evals={}",
+        s5_plan.evals_used
+    );
+    let s5_2_33_evals_used = s5_plan.evals_used;
+    rows.push(measure(
+        "stepped_book_sweep_affine_band_r12_3_s5_2_33_1e9_budget1k",
+        1,
+        64,
+        2_000,
+        || {
+            let _ = black_box(
+                plan_closeout_with_scratch(
+                    16,
+                    7,
+                    1,
+                    0,
+                    black_box(&s5_snap),
+                    None,
+                    black_box(&s5_positions),
+                    &[],
+                    black_box(&s5_cfg),
+                    &s5_model,
+                    &s5_book,
+                    &mut affine_scratch,
+                )
+                .unwrap(),
+            );
+        },
+    ));
+
     // InsuranceFund earmark update & rolling draw+insert across load 0.50 and load 0.75
     // (8,192 / 65,536 / 1,048,576 primary slots under 2-choice 8-slot buckets + overflow_count + AVL overflow tree #44/#88).
     const LARGE_BALANCE: i128 = 1_000_000_000_000_000_000_000;
@@ -3265,6 +3361,6 @@ fn main() {
     }
     println!();
     println!(
-        "c4_b32_lots = {c4_b32_lots}, C8 evals_used = {c8_evals_used}, C11 evals_used = {c11_evals_used}, N8-1 evals_used = {n8_evals_used}, R9-1 evals_used = {r9_evals_used}, hoisted_adverse evals_used = {adv_evals_used}, R10-1 P1 gap1 evals_used = {p1_evals_used}, R11-1 P1 short evals_used = {p1_short_evals_used}, R11-1 Q1 short evals_used = {q1_short_evals_used}, R12-2 P8 short j10000 evals_used = {p8_short_evals_used}"
+        "c4_b32_lots = {c4_b32_lots}, C8 evals_used = {c8_evals_used}, C11 evals_used = {c11_evals_used}, N8-1 evals_used = {n8_evals_used}, R9-1 evals_used = {r9_evals_used}, hoisted_adverse evals_used = {adv_evals_used}, R10-1 P1 gap1 evals_used = {p1_evals_used}, R11-1 P1 short evals_used = {p1_short_evals_used}, R11-1 Q1 short evals_used = {q1_short_evals_used}, R12-2 P8 short j10000 evals_used = {p8_short_evals_used}, R12-3 S5 2/33 evals_used = {s5_2_33_evals_used}"
     );
 }

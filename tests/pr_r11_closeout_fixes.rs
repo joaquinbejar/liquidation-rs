@@ -3709,7 +3709,7 @@ fn issue_110_r11_1_r11_3_small_denom_fractional_plateaus() {
         1,
         vec![lvl(2_385_498, 37_629), lvl(2_385_501, 1_001)],
     )]);
-    for budget in [64_u32, 1_024] {
+    for budget in [16_u32, 32, 64, 1_024] {
         let cfg = cfg_with(sweep(CloseoutTarget::Maintenance), 5, 100, 1, 3, budget);
         let plan = plan_closeout_for_phase_with_scratch(
             15345,
@@ -3792,7 +3792,7 @@ fn issue_110_r11_1_r11_3_small_denom_fractional_plateaus() {
         pos_a16.maintenance_margin,
     );
     let book_a16 = MapBook::buy_only(vec![(1, vec![lvl(112_683, 18_078)])]);
-    for budget in [64_u32, 1_024] {
+    for budget in [16_u32, 32, 64, 1_024] {
         let cfg = cfg_with(sweep(CloseoutTarget::Maintenance), 5, 100, 1, 3, budget);
         let plan = plan_closeout_for_phase_with_scratch(
             16894,
@@ -3874,7 +3874,7 @@ fn issue_110_r11_1_r11_3_small_denom_fractional_plateaus() {
         pos_g15.maintenance_margin,
     );
     let book_g15 = MapBook::buy_only(vec![(1, vec![lvl(58_207, 29_572)])]);
-    for budget in [64_u32, 1_024] {
+    for budget in [16_u32, 32, 64, 1_024] {
         let cfg = cfg_with(sweep(CloseoutTarget::Maintenance), 5, 100, 1, 3, budget);
         let plan = plan_closeout_for_phase_with_scratch(
             15985,
@@ -3952,7 +3952,7 @@ fn issue_110_r11_1_r11_3_small_denom_fractional_plateaus() {
         pos_e43.maintenance_margin,
     );
     let book_e43 = MapBook::buy_only(vec![(1, vec![lvl(e43_mark - 1, 36_680)])]);
-    for budget in [64_u32, 1_024] {
+    for budget in [16_u32, 32, 64, 1_024] {
         let cfg = cfg_with(sweep(CloseoutTarget::Initial), 5, 100, 1, 3, budget);
         let plan = plan_closeout_for_phase_with_scratch(
             4363,
@@ -4629,6 +4629,112 @@ fn issue_107_r12_2_256_exact_y_lift_p8_and_p7_short() {
         assert!(
             plan.evals_used <= 64,
             "P7 c_d=1e9 j=100k gap=2 b={budget} evals_used={}",
+            plan.evals_used
+        );
+    }
+}
+
+#[test]
+fn issue_115_r12_3_favorable_buy_borrow_span_doubling_s5_rows() {
+    let mut scratch = LiquidationScratch::default();
+    let s5_rows = [
+        (
+            "s5_2_33",
+            2_i128,
+            33_i128,
+            1_263_673_316_503_u128,
+            -37_211_951_833_i64,
+            1_u128,
+            1_i128,
+            230_532_u64,
+        ),
+        (
+            "s5_3_64",
+            3,
+            64,
+            1_376_722_053_411,
+            -59_325_736_309,
+            1,
+            1,
+            408_082,
+        ),
+        (
+            "s5_1_7",
+            1,
+            7,
+            282_835_303_962,
+            -874_511_413,
+            3,
+            2,
+            364_462_082,
+        ),
+        (
+            "s5_1_3",
+            1,
+            3,
+            977_921_362_597,
+            -1_299_452_571,
+            2,
+            1,
+            247_494_993,
+        ),
+        (
+            "s5_13_1000",
+            13,
+            1_000,
+            140_958_214_459,
+            -76_680_002_061,
+            2,
+            1,
+            351_557,
+        ),
+    ];
+
+    for (label, r_num, r_den, mark, qty, dp, gap, expected_lots) in s5_rows {
+        let model = linear_model(r_num, r_num * 2, r_den);
+        let pos = make_pos(1, qty, mark, 1, 1_000_000_000, 1, 0, &model);
+        let snap = AccountSnapshot::new(
+            10_000_000_000_000,
+            pos.maintenance_margin - gap,
+            pos.maintenance_margin - gap,
+            pos.initial_margin,
+            pos.maintenance_margin,
+        );
+        let px = mark - dp;
+        let book = MapBook::buy_only(vec![(1, vec![lvl(px, qty.unsigned_abs())])]);
+        let cfg = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            5,
+            100,
+            r_num,
+            r_den,
+            1_000,
+        );
+        let plan = plan_closeout_for_phase_with_scratch(
+            1150,
+            7,
+            1,
+            0,
+            &snap,
+            None,
+            LiquidationPhase::Active,
+            &[pos],
+            &[],
+            &cfg,
+            &model,
+            &book,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(plan.outcome, CloseoutOutcome::TargetMet, "{label}");
+        assert_eq!(
+            close_orders(&scratch),
+            vec![(1, false, expected_lots, px)],
+            "{label}"
+        );
+        assert!(
+            plan.evals_used <= 32,
+            "{label}: evals_used={} exceeded 32",
             plan.evals_used
         );
     }

@@ -85,6 +85,24 @@ pub(crate) struct EuclidModFrame {
     pub(crate) l: u128,
 }
 
+/// Reusable modular-range query descriptor for the fractional-mark plateau Euclid solver
+/// stored in [`LiquidationScratch::euclid_queries_buf`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EuclidQueryEntry {
+    pub(crate) lo_mod: u128,
+    pub(crate) hi_mod: u128,
+    pub(crate) y_offset: u128,
+    pub(crate) base_r_lo: u128,
+    pub(crate) base_r_hi: u128,
+    pub(crate) k_lo: u64,
+    pub(crate) k_hi: u64,
+    pub(crate) win_k_hi: u64,
+    pub(crate) cached_hit: u64,
+    pub(crate) solved_from: u64,
+    pub(crate) mod_kind: u8,
+    pub(crate) is_borrow: bool,
+}
+
 /// Reusable scratch buffers passed into batch, per-account, and ADL planners (`design/architecture.md` §4).
 ///
 /// Internal vectors are `.clear()`ed between accounts while retaining heap capacity, delivering
@@ -119,6 +137,8 @@ pub struct LiquidationScratch {
     pub(crate) depth_cursors_buf: Vec<BookDepthCursor>,
     /// Reusable frame buffer for `min_k_with_mod_in_range` (`O(log modulus)` Euclid solver).
     pub(crate) euclid_frames_buf: Vec<EuclidModFrame>,
+    /// Reusable query descriptor buffer for `exact_next_cure_in_pnl_block_inner` (`#116`).
+    pub(crate) euclid_queries_buf: Vec<EuclidQueryEntry>,
 }
 
 impl LiquidationScratch {
@@ -140,6 +160,7 @@ impl LiquidationScratch {
             pro_rata_contexts_buf: Vec::with_capacity(positions_cap),
             depth_cursors_buf: Vec::with_capacity(positions_cap),
             euclid_frames_buf: Vec::with_capacity(192),
+            euclid_queries_buf: Vec::with_capacity(256),
         }
     }
 
@@ -160,6 +181,7 @@ impl LiquidationScratch {
         self.pro_rata_contexts_buf.clear();
         self.depth_cursors_buf.clear();
         self.euclid_frames_buf.clear();
+        self.euclid_queries_buf.clear();
     }
 
     /// Returns the number of book depth levels currently cached in the `ProRataPortfolio` scratch buffer.
@@ -176,8 +198,8 @@ impl LiquidationScratch {
 }
 
 impl Default for LiquidationScratch {
-    /// Allocates an empty workspace with the Euclid frame buffer pre-reserved for zero-allocation
-    /// cold Euclid calls (`#112`).
+    /// Allocates an empty workspace with the Euclid frame and query buffers pre-reserved for
+    /// zero-allocation cold Euclid calls (`#112`, `#116`).
     fn default() -> Self {
         Self {
             positions_buf: Vec::new(),
@@ -194,6 +216,7 @@ impl Default for LiquidationScratch {
             pro_rata_contexts_buf: Vec::new(),
             depth_cursors_buf: Vec::new(),
             euclid_frames_buf: Vec::with_capacity(192),
+            euclid_queries_buf: Vec::with_capacity(256),
         }
     }
 }
