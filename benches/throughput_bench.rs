@@ -9,7 +9,14 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use liquidation_rs::{AccountHealth, AccountSnapshot, assess_health, compute_insurance_draw};
+use liquidation_rs::{
+    AccountHealth, AccountSnapshot, BookLiquidityView, CloseTimeInForce, CloseoutConfig,
+    CloseoutOrdering, CloseoutPolicy, CloseoutTarget, InversePositionParams, LinearInstrumentRates,
+    LinearPositionParams, LiquidationScratch, LiquidityLevel, PerPositionLinearModel,
+    PositionSnapshot, ReferencePriceMode, assess_health, compute_insurance_draw,
+    inverse_liquidation_price, linear_liquidation_price, plan_batch_with_scratch,
+    plan_closeout_with_scratch,
+};
 
 const WARMUP_ITERS: usize = 10_000;
 const SAMPLES: usize = 20_000;
@@ -23,6 +30,16 @@ struct BenchStats {
     p999_ns: f64,
     mean_ns: f64,
     ops_per_sec: f64,
+}
+
+struct BenchBook {
+    levels: [LiquidityLevel; 10],
+}
+
+impl BookLiquidityView for BenchBook {
+    fn opposite_levels(&self, _instrument_id: u64, is_sell_close: bool) -> &[LiquidityLevel] {
+        if is_sell_close { &self.levels } else { &[] }
+    }
 }
 
 fn measure<F: FnMut()>(
@@ -71,43 +88,19 @@ fn build_accounts() -> Vec<(AccountSnapshot, Option<AccountHealth>)> {
     (0..4_096_i128)
         .map(|i| match i % 4 {
             0 => (
-                AccountSnapshot {
-                    cash: 10_000 + i,
-                    equity: 12_000 + i,
-                    collateral: 8_000,
-                    initial_margin: 4_000,
-                    maintenance_margin: 2_000,
-                },
+                AccountSnapshot::new(10_000 + i, 12_000 + i, 8_000, 4_000, 2_000),
                 Some(AccountHealth::Healthy),
             ),
             1 => (
-                AccountSnapshot {
-                    cash: 1_500,
-                    equity: 1_800,
-                    collateral: 1_800,
-                    initial_margin: 4_000,
-                    maintenance_margin: 2_000,
-                },
+                AccountSnapshot::new(1_500, 1_800, 1_800, 4_000, 2_000),
                 Some(AccountHealth::Healthy),
             ),
             2 => (
-                AccountSnapshot {
-                    cash: -250,
-                    equity: 500,
-                    collateral: 500,
-                    initial_margin: 4_000,
-                    maintenance_margin: 2_000,
-                },
+                AccountSnapshot::new(-250, 500, 500, 4_000, 2_000),
                 Some(AccountHealth::ReduceOnly),
             ),
             _ => (
-                AccountSnapshot {
-                    cash: 100,
-                    equity: 1_500,
-                    collateral: 1_500,
-                    initial_margin: 4_000,
-                    maintenance_margin: 2_000,
-                },
+                AccountSnapshot::new(100, 1_500, 1_500, 4_000, 2_000),
                 Some(AccountHealth::Bankrupt),
             ),
         })
@@ -115,13 +108,7 @@ fn build_accounts() -> Vec<(AccountSnapshot, Option<AccountHealth>)> {
 }
 
 fn main() {
-    let healthy = AccountSnapshot {
-        cash: 10_000,
-        equity: 12_000,
-        collateral: 8_000,
-        initial_margin: 4_000,
-        maintenance_margin: 2_000,
-    };
+    let healthy = AccountSnapshot::new(10_000, 12_000, 8_000, 4_000, 2_000);
     let s1 = measure("assess_health_healthy", 1, BATCH, SAMPLES, || {
         let _ = black_box(assess_health(
             black_box(&healthy),
@@ -129,13 +116,7 @@ fn main() {
         ));
     });
 
-    let reduce_only = AccountSnapshot {
-        cash: 1_500,
-        equity: 1_800,
-        collateral: 1_800,
-        initial_margin: 4_000,
-        maintenance_margin: 2_000,
-    };
+    let reduce_only = AccountSnapshot::new(1_500, 1_800, 1_800, 4_000, 2_000);
     let s2 = measure("assess_health_reduce_only", 1, BATCH, SAMPLES, || {
         let _ = black_box(assess_health(
             black_box(&reduce_only),
@@ -143,13 +124,7 @@ fn main() {
         ));
     });
 
-    let bankrupt = AccountSnapshot {
-        cash: 100,
-        equity: 1_500,
-        collateral: 1_500,
-        initial_margin: 4_000,
-        maintenance_margin: 2_000,
-    };
+    let bankrupt = AccountSnapshot::new(100, 1_500, 1_500, 4_000, 2_000);
     let s3 = measure(
         "assess_health_bankrupt_hysteresis",
         1,
@@ -181,18 +156,116 @@ fn main() {
         ));
     });
 
-    let s6 = measure("compute_insurance_draw_full", 1, BATCH, SAMPLES, || {
-        let _ = black_box(compute_insurance_draw(
-            black_box(125_000),
-            black_box(500_000),
-        ));
+    let lin = LinearPositionParams {
+        quantity_lots: 25,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        entry_price_ticks: 50_000,
+        allocated_collateral: 120_000,
+        maintenance_rate_num: 50,
+        fee_rate_num: 5,
+        rate_den: 1_000,
+        tick_size: 5,
+    };
+    let s6 = measure("linear_liquidation_price", 1, BATCH, SAMPLES, || {
+        let _ = black_box(linear_liquidation_price(black_box(&lin)));
+    });
+
+    let inv = InversePositionParams {
+        notional_units: 100_000,
+        entry_price_ticks: 50_000,
+        is_long: true,
+        coin_collateral_num: 1,
+        coin_collateral_den: 2,
+        maintenance_rate_num: 50,
+        fee_rate_num: 5,
+        rate_den: 1_000,
+        tick_size: 5,
+    };
+    let s7 = measure("inverse_liquidation_price", 1, BATCH, SAMPLES, || {
+        let _ = black_box(inverse_liquidation_price(black_box(&inv)));
+    });
+
+    let model = PerPositionLinearModel::new(
+        [],
+        LinearInstrumentRates {
+            im_rate_num: 10,
+            mm_rate_num: 5,
+            rate_den: 100,
+        },
+    )
+    .unwrap();
+    let book = BenchBook {
+        levels: core::array::from_fn(|i| LiquidityLevel {
+            price_ticks: 100 - (i as u128 / 2),
+            qty_lots: 5,
+        }),
+    };
+    let positions: Vec<PositionSnapshot> = (1..=5)
+        .map(|id| PositionSnapshot {
+            instrument_id: id,
+            quantity_lots: 20,
+            mark_price_ticks: 100,
+            index_price_ticks: 100,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            lot_size: 1,
+            initial_margin: 200,
+            maintenance_margin: 100,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: 2_000,
+            estimated_slippage_bps: 10,
+        })
+        .collect();
+    let snap = AccountSnapshot::new(1_000, 350, 350, 1_000, 500);
+    let cfg = CloseoutConfig {
+        policy: CloseoutPolicy::SteppedBookSweep {
+            ordering: CloseoutOrdering::LargestMaintenance,
+            target: CloseoutTarget::Maintenance,
+        },
+        reference_mode: ReferencePriceMode::Index,
+        max_slippage_num: 5,
+        max_slippage_den: 100,
+        max_levels: 10,
+        taker_fee_num: 5,
+        taker_fee_den: 10_000,
+        max_search_evals: 32,
+        allow_non_monotone_fallback: false,
+        tif: CloseTimeInForce::Ioc,
+    };
+    let mut scratch = LiquidationScratch::with_capacity(16, 64, 64);
+    let due: Vec<u64> = (0..64).rev().collect();
+
+    let s8 = measure("plan_batch_64_accounts", 1, 16, 10_000, || {
+        let _ = black_box(plan_batch_with_scratch(black_box(&due), 1, &mut scratch).len());
+    });
+    let s9 = measure("stepped_book_sweep_5pos_10lvl", 1, 16, 10_000, || {
+        let _ = black_box(
+            plan_closeout_with_scratch(
+                1,
+                1,
+                1,
+                0,
+                black_box(&snap),
+                None,
+                black_box(&positions),
+                &[],
+                black_box(&cfg),
+                &model,
+                &book,
+                &mut scratch,
+            )
+            .unwrap(),
+        );
     });
 
     println!(
         "| Benchmark | p50 (ns) | p95 (ns) | p99 (ns) | p99.9 (ns) | Mean (ns) | Throughput |"
     );
     println!("|---|---:|---:|---:|---:|---:|---:|");
-    for s in [s1, s2, s3, s4, s5, s6] {
+    for s in [s1, s2, s3, s4, s5, s6, s7, s8, s9] {
         println!(
             "| {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.2} M ops/s |",
             s.name,

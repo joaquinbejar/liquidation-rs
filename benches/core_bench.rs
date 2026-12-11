@@ -5,49 +5,42 @@
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use liquidation_rs::{AccountHealth, AccountSnapshot, assess_health, compute_insurance_draw};
+use liquidation_rs::{
+    AccountHealth, AccountSnapshot, BookLiquidityView, CloseTimeInForce, CloseoutConfig,
+    CloseoutOrdering, CloseoutPolicy, CloseoutTarget, InversePositionParams, LinearInstrumentRates,
+    LinearPositionParams, LiquidationScratch, LiquidityLevel, PerPositionLinearModel,
+    PositionSnapshot, ReferencePriceMode, assess_health, compute_insurance_draw,
+    inverse_liquidation_price, linear_liquidation_price, plan_batch_with_scratch,
+    plan_closeout_with_scratch,
+};
+
+struct BenchBook {
+    levels: [LiquidityLevel; 10],
+}
+
+impl BookLiquidityView for BenchBook {
+    fn opposite_levels(&self, _instrument_id: u64, is_sell_close: bool) -> &[LiquidityLevel] {
+        if is_sell_close { &self.levels } else { &[] }
+    }
+}
 
 fn build_accounts() -> Vec<(AccountSnapshot, Option<AccountHealth>)> {
     (0..4_096_i128)
         .map(|i| match i % 4 {
             0 => (
-                AccountSnapshot {
-                    cash: 10_000 + i,
-                    equity: 12_000 + i,
-                    collateral: 8_000,
-                    initial_margin: 4_000,
-                    maintenance_margin: 2_000,
-                },
+                AccountSnapshot::new(10_000 + i, 12_000 + i, 8_000, 4_000, 2_000),
                 Some(AccountHealth::Healthy),
             ),
             1 => (
-                AccountSnapshot {
-                    cash: 1_500,
-                    equity: 1_800,
-                    collateral: 1_800,
-                    initial_margin: 4_000,
-                    maintenance_margin: 2_000,
-                },
+                AccountSnapshot::new(1_500, 1_800, 1_800, 4_000, 2_000),
                 Some(AccountHealth::Healthy),
             ),
             2 => (
-                AccountSnapshot {
-                    cash: -250,
-                    equity: 500,
-                    collateral: 500,
-                    initial_margin: 4_000,
-                    maintenance_margin: 2_000,
-                },
+                AccountSnapshot::new(-250, 500, 500, 4_000, 2_000),
                 Some(AccountHealth::ReduceOnly),
             ),
             _ => (
-                AccountSnapshot {
-                    cash: 100,
-                    equity: 1_500,
-                    collateral: 1_500,
-                    initial_margin: 4_000,
-                    maintenance_margin: 2_000,
-                },
+                AccountSnapshot::new(100, 1_500, 1_500, 4_000, 2_000),
                 Some(AccountHealth::Bankrupt),
             ),
         })
@@ -55,13 +48,7 @@ fn build_accounts() -> Vec<(AccountSnapshot, Option<AccountHealth>)> {
 }
 
 fn bench_assess_health_healthy(c: &mut Criterion) {
-    let snap = AccountSnapshot {
-        cash: 10_000,
-        equity: 12_000,
-        collateral: 8_000,
-        initial_margin: 4_000,
-        maintenance_margin: 2_000,
-    };
+    let snap = AccountSnapshot::new(10_000, 12_000, 8_000, 4_000, 2_000);
     c.bench_function("assess_health_healthy", |b| {
         b.iter(|| {
             black_box(assess_health(
@@ -73,13 +60,7 @@ fn bench_assess_health_healthy(c: &mut Criterion) {
 }
 
 fn bench_assess_health_reduce_only(c: &mut Criterion) {
-    let snap = AccountSnapshot {
-        cash: 1_500,
-        equity: 1_800,
-        collateral: 1_800,
-        initial_margin: 4_000,
-        maintenance_margin: 2_000,
-    };
+    let snap = AccountSnapshot::new(1_500, 1_800, 1_800, 4_000, 2_000);
     c.bench_function("assess_health_reduce_only", |b| {
         b.iter(|| {
             black_box(assess_health(
@@ -91,13 +72,7 @@ fn bench_assess_health_reduce_only(c: &mut Criterion) {
 }
 
 fn bench_assess_health_bankrupt_hysteresis(c: &mut Criterion) {
-    let snap = AccountSnapshot {
-        cash: 100,
-        equity: 1_500,
-        collateral: 1_500,
-        initial_margin: 4_000,
-        maintenance_margin: 2_000,
-    };
+    let snap = AccountSnapshot::new(100, 1_500, 1_500, 4_000, 2_000);
     c.bench_function("assess_health_bankrupt_hysteresis", |b| {
         b.iter(|| {
             black_box(assess_health(
@@ -134,13 +109,112 @@ fn bench_compute_insurance_draw_partial(c: &mut Criterion) {
     });
 }
 
-fn bench_compute_insurance_draw_full(c: &mut Criterion) {
-    c.bench_function("compute_insurance_draw_full", |b| {
+fn bench_linear_and_inverse_liquidation_price(c: &mut Criterion) {
+    let lin = LinearPositionParams {
+        quantity_lots: 25,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        entry_price_ticks: 50_000,
+        allocated_collateral: 120_000,
+        maintenance_rate_num: 50,
+        fee_rate_num: 5,
+        rate_den: 1_000,
+        tick_size: 5,
+    };
+    let inv = InversePositionParams {
+        notional_units: 100_000,
+        entry_price_ticks: 50_000,
+        is_long: true,
+        coin_collateral_num: 1,
+        coin_collateral_den: 2,
+        maintenance_rate_num: 50,
+        fee_rate_num: 5,
+        rate_den: 1_000,
+        tick_size: 5,
+    };
+    c.bench_function("linear_liquidation_price", |b| {
+        b.iter(|| black_box(linear_liquidation_price(black_box(&lin))));
+    });
+    c.bench_function("inverse_liquidation_price", |b| {
+        b.iter(|| black_box(inverse_liquidation_price(black_box(&inv))));
+    });
+}
+
+fn bench_stepped_closeout_and_batch(c: &mut Criterion) {
+    let model = PerPositionLinearModel::new(
+        [],
+        LinearInstrumentRates {
+            im_rate_num: 10,
+            mm_rate_num: 5,
+            rate_den: 100,
+        },
+    )
+    .unwrap();
+    let book = BenchBook {
+        levels: core::array::from_fn(|i| LiquidityLevel {
+            price_ticks: 100 - (i as u128 / 2),
+            qty_lots: 5,
+        }),
+    };
+    let positions: Vec<PositionSnapshot> = (1..=5)
+        .map(|id| PositionSnapshot {
+            instrument_id: id,
+            quantity_lots: 20,
+            mark_price_ticks: 100,
+            index_price_ticks: 100,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            lot_size: 1,
+            initial_margin: 200,
+            maintenance_margin: 100,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: 2_000,
+            estimated_slippage_bps: 10,
+        })
+        .collect();
+    let snap = AccountSnapshot::new(1_000, 350, 350, 1_000, 500);
+    let cfg = CloseoutConfig {
+        policy: CloseoutPolicy::SteppedBookSweep {
+            ordering: CloseoutOrdering::LargestMaintenance,
+            target: CloseoutTarget::Maintenance,
+        },
+        reference_mode: ReferencePriceMode::Index,
+        max_slippage_num: 5,
+        max_slippage_den: 100,
+        max_levels: 10,
+        taker_fee_num: 5,
+        taker_fee_den: 10_000,
+        max_search_evals: 32,
+        allow_non_monotone_fallback: false,
+        tif: CloseTimeInForce::Ioc,
+    };
+    let mut scratch = LiquidationScratch::with_capacity(16, 64, 64);
+    let due: Vec<u64> = (0..64).rev().collect();
+
+    c.bench_function("plan_batch_64_accounts", |b| {
+        b.iter(|| black_box(plan_batch_with_scratch(black_box(&due), 1, &mut scratch).len()));
+    });
+    c.bench_function("stepped_book_sweep_5pos_10lvl", |b| {
         b.iter(|| {
-            black_box(compute_insurance_draw(
-                black_box(125_000),
-                black_box(500_000),
-            ))
+            black_box(
+                plan_closeout_with_scratch(
+                    1,
+                    1,
+                    1,
+                    0,
+                    black_box(&snap),
+                    None,
+                    black_box(&positions),
+                    &[],
+                    black_box(&cfg),
+                    &model,
+                    &book,
+                    &mut scratch,
+                )
+                .unwrap(),
+            )
         });
     });
 }
@@ -152,6 +226,7 @@ criterion_group!(
     bench_assess_health_bankrupt_hysteresis,
     bench_assess_health_sweep_4096_accounts,
     bench_compute_insurance_draw_partial,
-    bench_compute_insurance_draw_full,
+    bench_linear_and_inverse_liquidation_price,
+    bench_stepped_closeout_and_batch,
 );
 criterion_main!(benches);
