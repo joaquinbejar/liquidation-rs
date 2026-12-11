@@ -2456,6 +2456,206 @@ fn bench_gapped_closeout_insurance_and_waterfall(c: &mut Criterion) {
         },
     );
 
+    // 1q. R14-1 Q7-2599 (27/1e4, c_d=10_007, lot=3, dp=2, mark=1_565, q=4_183, col0=5) at budget 1e6.
+    let q7_2599_model = PerPositionLinearModel::new(
+        [],
+        LinearInstrumentRates {
+            im_rate_num: 54,
+            mm_rate_num: 27,
+            rate_den: 10_000,
+        },
+    )
+    .unwrap();
+    let mut q7_2599_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: 4_183,
+        mark_price_ticks: 1_565,
+        index_price_ticks: 1_565,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 10_007,
+        lot_size: 3,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (q7_2599_im, q7_2599_mm) = q7_2599_model.position_margin(&q7_2599_pos).unwrap();
+    q7_2599_pos.initial_margin = q7_2599_im;
+    q7_2599_pos.maintenance_margin = q7_2599_mm;
+    let q7_2599_snap = AccountSnapshot::new(
+        1_000_000_000_000,
+        q7_2599_mm - 1,
+        q7_2599_mm - 1,
+        q7_2599_im,
+        q7_2599_mm,
+    );
+    let q7_2599_levels = [LiquidityLevel {
+        price_ticks: 1_567,
+        qty_lots: 4_183,
+    }];
+    let q7_2599_book = SliceBook {
+        levels: &q7_2599_levels,
+    };
+    let q7_2599_positions = [q7_2599_pos];
+    let q7_2599_cfg = CloseoutConfig {
+        taker_fee_num: 27,
+        taker_fee_den: 10_000,
+        max_search_evals: 1_000_000,
+        ..p1_cfg
+    };
+    let q7_2599_plan = plan_closeout_with_scratch(
+        20,
+        7,
+        1,
+        0,
+        &q7_2599_snap,
+        None,
+        &q7_2599_positions,
+        &[],
+        &q7_2599_cfg,
+        &q7_2599_model,
+        &q7_2599_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(q7_2599_plan.outcome, CloseoutOutcome::TargetMet);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 1_815,
+            limit_ticks: 1_567,
+            ..
+        }
+    ));
+    assert!(
+        q7_2599_plan.evals_used <= 32,
+        "q7_2599 evals={}",
+        q7_2599_plan.evals_used
+    );
+    c.bench_function("stepped_book_sweep_affine_band_q7_2599_budget1e6", |b| {
+        b.iter(|| {
+            black_box(
+                plan_closeout_with_scratch(
+                    20,
+                    7,
+                    1,
+                    0,
+                    black_box(&q7_2599_snap),
+                    None,
+                    black_box(&q7_2599_positions),
+                    &[],
+                    black_box(&q7_2599_cfg),
+                    &q7_2599_model,
+                    &q7_2599_book,
+                    &mut affine_scratch,
+                )
+                .unwrap(),
+            )
+        });
+    });
+
+    // 1r. R14-1 Q9 it=183 (77/1e6, c_d=10_007, cn=3, dp=3, mark=547, q=28_610, gap=14) at budget 1e6.
+    let q9_183_model = PerPositionLinearModel::new(
+        [],
+        LinearInstrumentRates {
+            im_rate_num: 154,
+            mm_rate_num: 77,
+            rate_den: 1_000_000,
+        },
+    )
+    .unwrap();
+    let mut q9_183_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: 28_610,
+        mark_price_ticks: 547,
+        index_price_ticks: 547,
+        tick_size: 1,
+        contract_num: 3,
+        contract_den: 10_007,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (q9_183_im, q9_183_mm) = q9_183_model.position_margin(&q9_183_pos).unwrap();
+    q9_183_pos.initial_margin = q9_183_im;
+    q9_183_pos.maintenance_margin = q9_183_mm;
+    let q9_183_snap = AccountSnapshot::new(
+        1_000_000_000_000,
+        q9_183_mm - 14,
+        q9_183_mm - 14,
+        q9_183_im,
+        q9_183_mm,
+    );
+    let q9_183_levels = [LiquidityLevel {
+        price_ticks: 550,
+        qty_lots: 28_610,
+    }];
+    let q9_183_book = SliceBook {
+        levels: &q9_183_levels,
+    };
+    let q9_183_positions = [q9_183_pos];
+    let q9_183_cfg = CloseoutConfig {
+        taker_fee_num: 77,
+        taker_fee_den: 1_000_000,
+        max_search_evals: 1_000_000,
+        ..p1_cfg
+    };
+    let q9_183_plan = plan_closeout_with_scratch(
+        21,
+        7,
+        1,
+        0,
+        &q9_183_snap,
+        None,
+        &q9_183_positions,
+        &[],
+        &q9_183_cfg,
+        &q9_183_model,
+        &q9_183_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(q9_183_plan.outcome, CloseoutOutcome::TargetMet);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 16_679,
+            limit_ticks: 550,
+            ..
+        }
+    ));
+    assert!(
+        q9_183_plan.evals_used <= 32,
+        "q9_183 evals={}",
+        q9_183_plan.evals_used
+    );
+    c.bench_function("stepped_book_sweep_affine_band_q9_183_budget1e6", |b| {
+        b.iter(|| {
+            black_box(
+                plan_closeout_with_scratch(
+                    21,
+                    7,
+                    1,
+                    0,
+                    black_box(&q9_183_snap),
+                    None,
+                    black_box(&q9_183_positions),
+                    &[],
+                    black_box(&q9_183_cfg),
+                    &q9_183_model,
+                    &q9_183_book,
+                    &mut affine_scratch,
+                )
+                .unwrap(),
+            )
+        });
+    });
+
     // 2. InsuranceFund earmark update & rolling draw+insert across load 0.50 and load 0.75
     // (8,192 / 65,536 / 1,048,576 primary slots under 2-choice 8-slot buckets + overflow_count + AVL overflow tree #44/#88).
     const LARGE_BALANCE: i128 = 1_000_000_000_000_000_000_000;

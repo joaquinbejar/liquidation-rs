@@ -5235,3 +5235,377 @@ fn issue_120_r13_3_adverse_sell_borrow_windowing_las_rows() {
         assert_eq!(got_lots, expected_lots, "{label}");
     }
 }
+
+#[test]
+fn issue_122_r14_1_q7_q9_and_r14_regress_cost_aware_escalation() {
+    let mut scratch = LiquidationScratch::default();
+
+    let run_single = |id: u64,
+                      r_num: i128,
+                      r_den: i128,
+                      qty: i64,
+                      mark: u128,
+                      c_n: i128,
+                      c_d: i128,
+                      lot: u64,
+                      px: u128,
+                      gap: i128,
+                      budget: u32,
+                      scratch: &mut LiquidationScratch| {
+        let model = linear_model(r_num, r_num * 2, r_den);
+        let pos = make_pos(id, qty, mark, c_n, c_d, lot, 0, &model);
+        let snap = AccountSnapshot::new(
+            1_000_000_000_000,
+            pos.maintenance_margin - gap,
+            pos.maintenance_margin - gap,
+            pos.initial_margin,
+            pos.maintenance_margin,
+        );
+        let book = if qty > 0 {
+            MapBook::sell_only(vec![(id, vec![lvl(px, qty.unsigned_abs())])])
+        } else {
+            MapBook::buy_only(vec![(id, vec![lvl(px, qty.unsigned_abs())])])
+        };
+        let cfg = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            5,
+            100,
+            r_num,
+            r_den,
+            budget,
+        );
+        let plan = plan_closeout_for_phase_with_scratch(
+            id,
+            7,
+            1,
+            0,
+            &snap,
+            None,
+            LiquidationPhase::Active,
+            &[pos],
+            &[],
+            &cfg,
+            &model,
+            &book,
+            scratch,
+        )
+        .unwrap();
+        let lots = close_orders(scratch)[0].2;
+        (plan.outcome, lots, plan.evals_used)
+    };
+
+    // 1. Q7-2599: 27/1e4, c_d=10_007, lot=3, dp=2, long favorable, mark=1565, q=4183, col0=5 (gap=1) -> REF 1815.
+    //    Must solve exact 1815 at b34+ and <= 34 evals at b1e6.
+    let mut prev = u64::MAX;
+    for budget in [1_u32, 8, 16, 32, 34, 64, 128, 256, 1_000, 1_000_000] {
+        let (outcome, lots, ev) = run_single(
+            1221,
+            27,
+            10_000,
+            4_183,
+            1_565,
+            1,
+            10_007,
+            3,
+            1_567,
+            1,
+            budget,
+            &mut scratch,
+        );
+        assert!(ev <= budget, "Q7-2599 b={budget} ev={ev}");
+        if outcome == CloseoutOutcome::TargetMet {
+            assert!(lots <= prev, "Q7-2599 b={budget} non-mono {lots} > {prev}");
+            prev = lots;
+        }
+        if budget >= 34 {
+            assert_eq!(
+                (outcome, lots),
+                (CloseoutOutcome::TargetMet, 1_815),
+                "Q7-2599 b={budget}"
+            );
+            assert!(ev <= 34, "Q7-2599 b={budget} evals={ev}");
+        }
+    }
+
+    // 2. Q7-5595: 27/1e4, c_d=10_007, dp=4, long favorable, mark=1660, q=4837, gap=1 -> REF 2607.
+    let (o5595, l5595, ev5595) = run_single(
+        1222,
+        27,
+        10_000,
+        4_837,
+        1_660,
+        1,
+        10_007,
+        1,
+        1_664,
+        1,
+        1_000_000,
+        &mut scratch,
+    );
+    assert_eq!((o5595, l5595), (CloseoutOutcome::TargetMet, 2_607));
+    assert!(ev5595 <= 32, "Q7-5595 evals={ev5595}");
+
+    // 3. Q7-1573: 99/1e4, c_d=10_007, cn=3, dp=4, short favorable, mark=2914, q=18760, gap=10 -> REF 8355.
+    let (o1573, l1573, ev1573) = run_single(
+        1223,
+        99,
+        10_000,
+        -18_760,
+        2_914,
+        3,
+        10_007,
+        1,
+        2_910,
+        10,
+        1_000_000,
+        &mut scratch,
+    );
+    assert_eq!((o1573, l1573), (CloseoutOutcome::TargetMet, 8_355));
+    assert!(ev1573 <= 32, "Q7-1573 evals={ev1573}");
+
+    // 4. Q9 it=183: 77/1e6, c_d=10_007, cn=3, dp=3, long favorable, mark=547, q=28610, gap=14 -> REF 16679.
+    let (o183, l183, ev183) = run_single(
+        1224,
+        77,
+        1_000_000,
+        28_610,
+        547,
+        3,
+        10_007,
+        1,
+        550,
+        14,
+        1_000_000,
+        &mut scratch,
+    );
+    assert_eq!((o183, l183), (CloseoutOutcome::TargetMet, 16_679));
+    assert!(ev183 <= 32, "Q9 it=183 evals={ev183}");
+
+    // 5. #122 comment r14_regress rows (must solve REF at small budget with <= 16 evals, not 50..1,100!).
+    let r14_regress_rows = [
+        (
+            "seqBigA",
+            77_i128,
+            10_000_i128,
+            -366_960_i64,
+            2_653_174_u128,
+            7_i128,
+            999_983_i128,
+            7_u64,
+            2_653_173_u128,
+            1_i128,
+            20_596_u64,
+            16_u32,
+        ),
+        (
+            "Q5_1329", 127, 10_000, 10_354, 33_794_973, 3, 10_007, 3, 33_794_975, 2, 1_204, 16,
+        ),
+        (
+            "Q5_1359", 13, 1_000, -13_365, 21_112_252, 7, 10_007, 1, 21_112_251, 1, 1_472, 16,
+        ),
+        (
+            "Q4B_2608", 77, 1_000, -187_994, 21_171, 7, 999_983, 1, 21_169, 2, 142_866, 8,
+        ),
+        (
+            "F_10867", 27, 10_000, 57_515, 50_518, 1, 30_000, 1, 50_520, 1, 15_067, 16,
+        ),
+        (
+            "C_29494", 27, 10_000, 14_431, 166_271, 3, 1_000_000, 3, 166_311, 1, 2_799, 16,
+        ),
+    ];
+    for (label, rn, rd, qty, mark, cn, cd, lot, px, gap, ref_lots, exact_b) in r14_regress_rows {
+        for budget in [exact_b, 32, 64, 256, 1_000_000] {
+            let (o, l, ev) = run_single(
+                1225,
+                rn,
+                rd,
+                qty,
+                mark,
+                cn,
+                cd,
+                lot,
+                px,
+                gap,
+                budget,
+                &mut scratch,
+            );
+            assert_eq!(
+                (o, l),
+                (CloseoutOutcome::TargetMet, ref_lots),
+                "{label} b={budget}"
+            );
+            assert!(ev <= 16, "{label} b={budget} evals={ev}");
+        }
+    }
+}
+
+#[test]
+fn issue_122_r14_2_dense_budget_monotonicity() {
+    let mut scratch = LiquidationScratch::default();
+    let dense_budgets: Vec<u32> = (1_u32..=64).chain([96, 128, 256, 300, 1_000]).collect();
+
+    // 1. B-17867 (seed ..0002): short 17_409 @ 2_864, 1/1_000, lot 1, 27/1e4, gap 1, 3 buy levels -> REF 67.
+    let m27 = linear_model(27, 54, 10_000);
+    let p_b17867 = make_pos(1, -17_409, 2_864, 1, 1_000, 1, 0, &m27);
+    let snap_b17867 = AccountSnapshot::new(
+        1_000_000_000_000,
+        p_b17867.maintenance_margin - 1,
+        p_b17867.maintenance_margin - 1,
+        p_b17867.initial_margin,
+        p_b17867.maintenance_margin,
+    );
+    let book_b17867 = MapBook::buy_only(vec![(
+        1,
+        vec![lvl(2_834, 17_409), lvl(2_836, 15_668), lvl(2_839, 22_530)],
+    )]);
+    let mut prev = u64::MAX;
+    for &budget in &dense_budgets {
+        let cfg = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            5,
+            100,
+            27,
+            10_000,
+            budget,
+        );
+        let plan = plan_closeout_for_phase_with_scratch(
+            1226,
+            7,
+            1,
+            0,
+            &snap_b17867,
+            None,
+            LiquidationPhase::Active,
+            &[p_b17867],
+            &[],
+            &cfg,
+            &m27,
+            &book_b17867,
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(plan.evals_used <= budget, "B-17867 b={budget}");
+        if plan.outcome == CloseoutOutcome::TargetMet {
+            let lots: u64 = close_orders(&scratch).iter().map(|o| o.2).sum();
+            assert!(lots <= prev, "B-17867 b={budget} non-mono {lots} > {prev}");
+            prev = lots;
+            if budget >= 16 {
+                assert_eq!(lots, 67, "B-17867 b={budget}");
+                assert!(plan.evals_used <= 16, "B-17867 evals={}", plan.evals_used);
+            }
+        } else {
+            assert!(budget < 16, "B-17867 b={budget} failed to cure");
+        }
+    }
+
+    // 2. A-11858, Q7-2599, Q9 it=183, and short-span c_d=997 favorable rows: dense monotonicity 1..=64, 96, 128, 256, 1_000.
+    let mono_cases = [
+        (
+            "A-11858",
+            27_i128,
+            10_000_i128,
+            6_716_i64,
+            20_844_u128,
+            3_i128,
+            30_000_i128,
+            3_u64,
+            20_879_u128,
+            10_i128,
+            971_u64,
+            16_u32,
+        ),
+        (
+            "Q7-2599", 27, 10_000, 4_183, 1_565, 1, 10_007, 3, 1_567, 1, 1_815, 34,
+        ),
+        (
+            "Q9-183", 77, 1_000_000, 28_610, 547, 3, 10_007, 1, 550, 14, 16_679, 32,
+        ),
+        (
+            "short_span_997_77bps",
+            77,
+            10_000,
+            9_500,
+            1_250,
+            3,
+            997,
+            3,
+            1_252,
+            5,
+            5_369,
+            32,
+        ),
+        (
+            "short_span_997_27bps",
+            27,
+            10_000,
+            12_682,
+            1_810,
+            1,
+            997,
+            1,
+            1_814,
+            2,
+            3_122,
+            32,
+        ),
+    ];
+    for (label, rn, rd, qty, mark, cn, cd, lot, px, gap, ref_hint, exact_b) in mono_cases {
+        let model = linear_model(rn, rn * 2, rd);
+        let pos = make_pos(1, qty, mark, cn, cd, lot, 0, &model);
+        let snap = AccountSnapshot::new(
+            1_000_000_000_000,
+            pos.maintenance_margin - gap,
+            pos.maintenance_margin - gap,
+            pos.initial_margin,
+            pos.maintenance_margin,
+        );
+        let book = MapBook::sell_only(vec![(1, vec![lvl(px, qty.unsigned_abs())])]);
+        let (_, borders, _, _) = brute_sweep(
+            &[pos],
+            1_000_000_000_000,
+            pos.maintenance_margin - gap,
+            CloseoutTarget::Maintenance,
+            &book,
+            &cfg_with(sweep(CloseoutTarget::Maintenance), 5, 100, rn, rd, 1),
+            &model,
+        );
+        let expected_ref = borders[0].2;
+        if label != "short_span_997_77bps" && label != "short_span_997_27bps" {
+            assert_eq!(expected_ref, ref_hint, "{label} ref mismatch");
+        }
+        let mut prev = u64::MAX;
+        for &budget in &dense_budgets {
+            let cfg = cfg_with(sweep(CloseoutTarget::Maintenance), 5, 100, rn, rd, budget);
+            let plan = plan_closeout_for_phase_with_scratch(
+                1227,
+                7,
+                1,
+                0,
+                &snap,
+                None,
+                LiquidationPhase::Active,
+                &[pos],
+                &[],
+                &cfg,
+                &model,
+                &book,
+                &mut scratch,
+            )
+            .unwrap();
+            assert!(plan.evals_used <= budget, "{label} b={budget}");
+            if plan.outcome == CloseoutOutcome::TargetMet {
+                let lots = close_orders(&scratch)[0].2;
+                assert!(lots <= prev, "{label} b={budget} non-mono: {lots} > {prev}");
+                prev = lots;
+                if budget >= exact_b {
+                    assert_eq!(lots, expected_ref, "{label} b={budget}");
+                    assert!(
+                        plan.evals_used <= exact_b,
+                        "{label} b={budget} evals={}",
+                        plan.evals_used
+                    );
+                }
+            }
+        }
+    }
+}

@@ -103,6 +103,56 @@ pub(crate) struct EuclidQueryEntry {
     pub(crate) is_borrow: bool,
 }
 
+/// Reusable intra-block state across `LowerBound` pauses in the fractional-mark Euclid solver,
+/// stored in [`LiquidationScratch::euclid_state`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EuclidBlockState {
+    pub(crate) valid: bool,
+    pub(crate) dir: u8,
+    pub(crate) c_pnl: u128,
+    pub(crate) target_u: u128,
+    pub(crate) block_end: u64,
+    pub(crate) escalated: bool,
+    pub(crate) has_superset: bool,
+    pub(crate) z_rejects: u32,
+    pub(crate) chunk_idx: usize,
+    pub(crate) total_chunks: usize,
+    pub(crate) chunk_search_lo: u64,
+    pub(crate) chunk_search_hi: u64,
+    pub(crate) chunk_best_cure: Option<u64>,
+    pub(crate) cur_lo: u64,
+    pub(crate) borrow_lo: u64,
+    pub(crate) m_mod: u128,
+    pub(crate) step_w: u128,
+    pub(crate) step_z: u128,
+}
+
+impl EuclidBlockState {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            valid: false,
+            dir: 0,
+            c_pnl: 0,
+            target_u: 0,
+            block_end: 0,
+            escalated: false,
+            has_superset: false,
+            z_rejects: 0,
+            chunk_idx: 0,
+            total_chunks: 0,
+            chunk_search_lo: 0,
+            chunk_search_hi: 0,
+            chunk_best_cure: None,
+            cur_lo: 0,
+            borrow_lo: 0,
+            m_mod: 0,
+            step_w: 0,
+            step_z: 0,
+        }
+    }
+}
+
 /// Reusable scratch buffers passed into batch, per-account, and ADL planners (`design/architecture.md` §4).
 ///
 /// Internal vectors are `.clear()`ed between accounts while retaining heap capacity, delivering
@@ -139,6 +189,8 @@ pub struct LiquidationScratch {
     pub(crate) euclid_frames_buf: Vec<EuclidModFrame>,
     /// Reusable query descriptor buffer for `exact_next_cure_in_pnl_block_inner` (`#116`).
     pub(crate) euclid_queries_buf: Vec<EuclidQueryEntry>,
+    /// Reusable intra-block Euclid solver state across `LowerBound` pauses (`#124`).
+    pub(crate) euclid_state: EuclidBlockState,
 }
 
 impl LiquidationScratch {
@@ -161,6 +213,7 @@ impl LiquidationScratch {
             depth_cursors_buf: Vec::with_capacity(positions_cap),
             euclid_frames_buf: Vec::with_capacity(192),
             euclid_queries_buf: Vec::with_capacity(256),
+            euclid_state: EuclidBlockState::empty(),
         }
     }
 
@@ -182,6 +235,7 @@ impl LiquidationScratch {
         self.depth_cursors_buf.clear();
         self.euclid_frames_buf.clear();
         self.euclid_queries_buf.clear();
+        self.euclid_state.valid = false;
     }
 
     /// Returns the number of book depth levels currently cached in the `ProRataPortfolio` scratch buffer.
@@ -217,6 +271,7 @@ impl Default for LiquidationScratch {
             depth_cursors_buf: Vec::new(),
             euclid_frames_buf: Vec::with_capacity(192),
             euclid_queries_buf: Vec::with_capacity(256),
+            euclid_state: EuclidBlockState::empty(),
         }
     }
 }
