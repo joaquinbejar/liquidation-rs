@@ -158,7 +158,7 @@ fn issue_9_and_12_option_clamp_with_ccp_absorbs_accounts_emitted_flows() {
 
 /// Issue #10 (`b6`): `rounding_residual = y_cap - actual_collected`, structural excess
 /// `y_deficit - y_cap` always stays in `remaining_uncovered`, and `summary.ccp_absorbed`
-/// is authoritative even when zero haircut intents are emitted.
+/// is emitted as [`LiquidationIntent::CcpSocializedResidual`] when all haircuts floor to `0`.
 #[test]
 fn issue_10_socialized_loss_ccp_absorbs_only_rounding_residual() {
     let mut next_id = 1_u64;
@@ -211,7 +211,7 @@ fn issue_10_socialized_loss_ccp_absorbs_only_rounding_residual() {
     assert_eq!(s0.remaining_uncovered, 1_000_000);
     assert!(intents.is_empty());
 
-    // Case 3: Y = 1 across two equal winners -> 0 haircut intents, summary.ccp_absorbed = 1.
+    // Case 3: Y = 1 across two equal winners -> 0 haircut intents, emits CcpSocializedResidual(1).
     intents.clear();
     let two = [
         ProfitableAccount {
@@ -223,6 +223,7 @@ fn issue_10_socialized_loss_ccp_absorbs_only_rounding_residual() {
             profit_quanta: 500,
         },
     ];
+    let expected_intent_id = next_id;
     let s1 = plan_socialized_loss(
         1,
         &two,
@@ -236,8 +237,15 @@ fn issue_10_socialized_loss_ccp_absorbs_only_rounding_residual() {
     assert_eq!(s1.rounding_residual, 1);
     assert_eq!(s1.ccp_absorbed, 1);
     assert_eq!(s1.remaining_uncovered, 0);
-    assert_eq!(s1.intents_emitted, 0);
-    assert!(intents.is_empty());
+    assert_eq!(s1.intents_emitted, 1);
+    assert_eq!(next_id, expected_intent_id + 1);
+    assert_eq!(
+        intents,
+        vec![LiquidationIntent::CcpSocializedResidual {
+            intent_id: expected_intent_id,
+            amount: 1,
+        }]
+    );
 
     // Case 4: structural excess + non-zero rounding residual combined under both policies.
     intents.clear();

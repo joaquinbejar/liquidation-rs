@@ -1,8 +1,6 @@
 //! Insurance fund state, concurrent per-account earmarks, optional inflows, and
 //! pure post-closeout residual decision logic (`ADR 0005` §1–§2).
 
-use std::collections::{BTreeMap, btree_map::Entry};
-
 use crate::health::compute_insurance_draw;
 use crate::types::{
     AccountHealth, InsuranceDraw, InsuranceInflowSource, LiquidationError, LiquidationIntent,
@@ -121,17 +119,386 @@ pub struct InsuranceFundConfig {
     pub allow_penalty_inflows: bool,
 }
 
+const MIN_TABLE_CAPACITY: usize = 16;
+
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+const fn max_load(table_len: usize) -> usize {
+    table_len - (table_len >> 2)
+}
+
+fn table_len_for_capacity(capacity: usize) -> Result<usize, LiquidationError> {
+    if capacity == 0 {
+        return Ok(0);
+    }
+    let min_slots_u128 = u128::try_from(capacity)
+        .map_or(u128::MAX, |c| c.saturating_mul(4))
+        .div_ceil(3);
+    let min_slots = usize::try_from(min_slots_u128)
+        .map_err(|_| LiquidationError::InvalidParameters("earmark capacity overflow"))?;
+    let table_len = min_slots
+        .max(MIN_TABLE_CAPACITY)
+        .checked_next_power_of_two()
+        .ok_or(LiquidationError::InvalidParameters(
+            "earmark capacity overflow",
+        ))?;
+    let max_byte_slots = (isize::MAX as usize) / core::mem::size_of::<Slot>();
+    if table_len > max_byte_slots {
+        return Err(LiquidationError::InvalidParameters(
+            "earmark capacity exceeds addressable memory",
+        ));
+    }
+    Ok(table_len)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Slot {
+    account: u64,
+    /// Active earmark (`> 0`). `0` denotes an empty slot.
+    earmark: i128,
+}
+
+impl Slot {
+    const EMPTY: Self = Self {
+        account: 0,
+        earmark: 0,
+    };
+}
+
+/// Deterministic open-addressing hash table (`account -> earmark > 0`) with SplitMix64 hashing,
+/// power-of-two capacity, and backward-shift deletion (no tombstones, zero `HashMap`).
+#[derive(Debug, Clone)]
+struct EarmarkTable {
+    slots: Vec<Slot>,
+    len: usize,
+}
+
+impl PartialEq for EarmarkTable {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        if self.len == 0 {
+            return true;
+        }
+        for slot in &self.slots {
+            if slot.earmark > 0 && other.get(slot.account) != Some(slot.earmark) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Eq for EarmarkTable {}
+
+impl EarmarkTable {
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    fn with_capacity(capacity: usize) -> Result<Self, LiquidationError> {
+        let table_len = table_len_for_capacity(capacity)?;
+        if table_len == 0 {
+            return Ok(Self::new());
+        }
+        Ok(Self {
+            slots: vec![Slot::EMPTY; table_len],
+            len: 0,
+        })
+    }
+
+    #[inline]
+    fn probe(&self, account: u64) -> (usize, bool) {
+        let mask = self.slots.len() - 1;
+        let mut idx = (splitmix64(account) as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot.earmark == 0 {
+                return (idx, false);
+            }
+            if slot.account == account {
+                return (idx, true);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn get(&self, account: u64) -> Option<i128> {
+        if self.len == 0 {
+            return None;
+        }
+        let (idx, found) = self.probe(account);
+        if found {
+            Some(self.slots[idx].earmark)
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_len = if self.slots.is_empty() {
+            MIN_TABLE_CAPACITY
+        } else {
+            self.slots
+                .len()
+                .checked_mul(2)
+                .expect("earmark table capacity overflow")
+        };
+        let mut new_slots = vec![Slot::EMPTY; new_len];
+        let mask = new_len - 1;
+        for slot in &self.slots {
+            if slot.earmark > 0 {
+                let mut idx = (splitmix64(slot.account) as usize) & mask;
+                while new_slots[idx].earmark != 0 {
+                    idx = (idx + 1) & mask;
+                }
+                new_slots[idx] = *slot;
+            }
+        }
+        self.slots = new_slots;
+    }
+
+    fn insert_new_absent(&mut self, account: u64, earmark: i128) {
+        if self.slots.is_empty() || self.len >= max_load(self.slots.len()) {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = (splitmix64(account) as usize) & mask;
+        while self.slots[idx].earmark != 0 {
+            idx = (idx + 1) & mask;
+        }
+        self.slots[idx] = Slot { account, earmark };
+        self.len += 1;
+    }
+
+    fn remove_at(&mut self, mut hole: usize) -> i128 {
+        let removed = self.slots[hole].earmark;
+        let mask = self.slots.len() - 1;
+        let mut curr = (hole + 1) & mask;
+        loop {
+            let slot = self.slots[curr];
+            if slot.earmark == 0 {
+                self.slots[hole] = Slot::EMPTY;
+                self.len -= 1;
+                return removed;
+            }
+            let home = (splitmix64(slot.account) as usize) & mask;
+            if (hole.wrapping_sub(home) & mask) < (curr.wrapping_sub(home) & mask) {
+                self.slots[hole] = slot;
+                hole = curr;
+            }
+            curr = (curr + 1) & mask;
+        }
+    }
+
+    fn remove(&mut self, account: u64) -> Option<i128> {
+        if self.len == 0 {
+            return None;
+        }
+        let (idx, found) = self.probe(account);
+        if found {
+            Some(self.remove_at(idx))
+        } else {
+            None
+        }
+    }
+}
+
 /// Deterministic insurance fund ledger supporting concurrent per-account earmarks (ADR 0005 §2).
 ///
-/// Stores earmarks in a deterministic `BTreeMap<u64, i128>` with a running `total_earmarked`
-/// balance (zero `HashMap`).
+/// Stores earmarks in a deterministic preallocated open-addressing hash table (`SplitMix64`,
+/// power-of-two capacity, backward-shift deletion) with a running `total_earmarked` balance
+/// (zero `HashMap`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InsuranceFund {
     balance: i128,
     config: InsuranceFundConfig,
-    earmarks: BTreeMap<u64, i128>,
+    earmarks: EarmarkTable,
     total_earmarked: i128,
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for InsuranceFund {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut earmarks: Vec<(u64, i128)> = Vec::with_capacity(self.earmarks.len);
+        for slot in &self.earmarks.slots {
+            if slot.earmark > 0 {
+                earmarks.push((slot.account, slot.earmark));
+            }
+        }
+        earmarks.sort_unstable_by_key(|&(account, _)| account);
+        let mut state = serializer.serialize_struct("InsuranceFund", 3)?;
+        state.serialize_field("balance", &self.balance)?;
+        state.serialize_field("config", &self.config)?;
+        state.serialize_field("earmarks", &earmarks)?;
+        state.end()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for InsuranceFund {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use core::fmt;
+        use serde::de::{self, MapAccess, SeqAccess, Visitor};
+
+        enum Field {
+            Balance,
+            Config,
+            Earmarks,
+            TotalEarmarked,
+            Ignore,
+        }
+
+        impl<'de> serde::Deserialize<'de> for Field {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct FieldVisitor;
+
+                impl Visitor<'_> for FieldVisitor {
+                    type Value = Field;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        formatter.write_str("`balance`, `config`, `earmarks`, or `total_earmarked`")
+                    }
+
+                    fn visit_str<E: de::Error>(self, value: &str) -> Result<Field, E> {
+                        match value {
+                            "balance" => Ok(Field::Balance),
+                            "config" => Ok(Field::Config),
+                            "earmarks" => Ok(Field::Earmarks),
+                            "total_earmarked" => Ok(Field::TotalEarmarked),
+                            _ => Ok(Field::Ignore),
+                        }
+                    }
+                }
+
+                deserializer.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        fn build_fund<E: de::Error>(
+            balance: i128,
+            config: InsuranceFundConfig,
+            earmarks: Vec<(u64, i128)>,
+            claimed_total: Option<i128>,
+        ) -> Result<InsuranceFund, E> {
+            if balance < 0 {
+                return Err(E::custom("initial insurance balance must be non-negative"));
+            }
+            let non_zero_count = earmarks.iter().filter(|&&(_, amt)| amt > 0).count();
+            let mut table = EarmarkTable::with_capacity(non_zero_count).map_err(E::custom)?;
+            let mut total_earmarked = 0_i128;
+            for (account, amount) in earmarks {
+                if amount < 0 {
+                    return Err(E::custom("earmark amount must be non-negative"));
+                }
+                if amount == 0 {
+                    continue;
+                }
+                if table.get(account).is_some() {
+                    return Err(E::custom("duplicate earmark account"));
+                }
+                total_earmarked = total_earmarked
+                    .checked_add(amount)
+                    .ok_or_else(|| E::custom("total_earmarked arithmetic overflow"))?;
+                table.insert_new_absent(account, amount);
+            }
+            if let Some(claimed) = claimed_total
+                && claimed != total_earmarked
+            {
+                return Err(E::custom("total_earmarked does not match sum of earmarks"));
+            }
+            Ok(InsuranceFund {
+                balance,
+                config,
+                earmarks: table,
+                total_earmarked,
+            })
+        }
+
+        struct InsuranceFundVisitor;
+
+        impl<'de> Visitor<'de> for InsuranceFundVisitor {
+            type Value = InsuranceFund;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("struct InsuranceFund")
+            }
+
+            fn visit_seq<V: SeqAccess<'de>>(self, mut seq: V) -> Result<InsuranceFund, V::Error> {
+                let balance = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let config = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                let earmarks = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+                build_fund(balance, config, earmarks, None)
+            }
+
+            fn visit_map<V: MapAccess<'de>>(self, mut map: V) -> Result<InsuranceFund, V::Error> {
+                let mut balance: Option<i128> = None;
+                let mut config: Option<InsuranceFundConfig> = None;
+                let mut earmarks: Option<Vec<(u64, i128)>> = None;
+                let mut total_earmarked: Option<i128> = None;
+
+                while let Some(key) = map.next_key()? {
+                    match key {
+                        Field::Balance => {
+                            if balance.is_some() {
+                                return Err(de::Error::duplicate_field("balance"));
+                            }
+                            balance = Some(map.next_value()?);
+                        }
+                        Field::Config => {
+                            if config.is_some() {
+                                return Err(de::Error::duplicate_field("config"));
+                            }
+                            config = Some(map.next_value()?);
+                        }
+                        Field::Earmarks => {
+                            if earmarks.is_some() {
+                                return Err(de::Error::duplicate_field("earmarks"));
+                            }
+                            earmarks = Some(map.next_value()?);
+                        }
+                        Field::TotalEarmarked => {
+                            if total_earmarked.is_some() {
+                                return Err(de::Error::duplicate_field("total_earmarked"));
+                            }
+                            total_earmarked = Some(map.next_value()?);
+                        }
+                        Field::Ignore => {
+                            let _ = map.next_value::<de::IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let balance = balance.ok_or_else(|| de::Error::missing_field("balance"))?;
+                let config = config.ok_or_else(|| de::Error::missing_field("config"))?;
+                let earmarks = earmarks.ok_or_else(|| de::Error::missing_field("earmarks"))?;
+                build_fund(balance, config, earmarks, total_earmarked)
+            }
+        }
+
+        const FIELDS: &[&str] = &["balance", "config", "earmarks"];
+        deserializer.deserialize_struct("InsuranceFund", FIELDS, InsuranceFundVisitor)
+    }
 }
 
 impl InsuranceFund {
@@ -143,6 +510,30 @@ impl InsuranceFund {
         initial_balance: i128,
         config: InsuranceFundConfig,
     ) -> Result<Self, LiquidationError> {
+        Self::with_config_and_capacity(initial_balance, config, 0)
+    }
+
+    /// Initializes an insurance fund with `initial_balance >= 0` and default configuration,
+    /// preallocating open-addressing earmark storage for at least `capacity` concurrent accounts.
+    ///
+    /// # Errors
+    /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
+    /// overflows addressable table sizing.
+    pub fn with_capacity(initial_balance: i128, capacity: usize) -> Result<Self, LiquidationError> {
+        Self::with_config_and_capacity(initial_balance, InsuranceFundConfig::default(), capacity)
+    }
+
+    /// Initializes an insurance fund with `initial_balance >= 0`, explicit `config`, and
+    /// preallocated open-addressing earmark storage for at least `capacity` concurrent accounts.
+    ///
+    /// # Errors
+    /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
+    /// overflows addressable table sizing.
+    pub fn with_config_and_capacity(
+        initial_balance: i128,
+        config: InsuranceFundConfig,
+        capacity: usize,
+    ) -> Result<Self, LiquidationError> {
         if initial_balance < 0 {
             return Err(LiquidationError::InvalidParameters(
                 "initial insurance balance must be non-negative",
@@ -151,21 +542,9 @@ impl InsuranceFund {
         Ok(Self {
             balance: initial_balance,
             config,
-            earmarks: BTreeMap::new(),
+            earmarks: EarmarkTable::with_capacity(capacity)?,
             total_earmarked: 0,
         })
-    }
-
-    /// Initializes an insurance fund with `initial_balance >= 0` and default configuration,
-    /// accepting a capacity hint for earmark storage.
-    ///
-    /// # Errors
-    /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0`.
-    pub fn with_capacity(
-        initial_balance: i128,
-        _capacity: usize,
-    ) -> Result<Self, LiquidationError> {
-        Self::new(initial_balance, InsuranceFundConfig::default())
     }
 
     /// Total settled insurance fund balance in quote quanta.
@@ -179,7 +558,7 @@ impl InsuranceFund {
     #[inline]
     #[must_use]
     pub fn earmark_of(&self, account: u64) -> i128 {
-        self.earmarks.get(&account).copied().unwrap_or(0)
+        self.earmarks.get(account).unwrap_or(0)
     }
 
     /// Free balance available to `account`: `max(0, balance - sum_{a != account} earmark(a))`.
@@ -194,7 +573,7 @@ impl InsuranceFund {
     /// Sets or updates `account`'s earmark (capped by `free_balance_for(account)`), returning
     /// [`LiquidationIntent::SetInsuranceEarmark`].
     ///
-    /// Updates for already-present accounts mutate in place with zero heap allocations.
+    /// Updates and insertions within preallocated capacity mutate in place with zero heap allocations.
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `amount < 0`.
@@ -209,30 +588,47 @@ impl InsuranceFund {
                 "earmark amount must be non-negative",
             ));
         }
-        let capped = match self.earmarks.entry(account) {
-            Entry::Occupied(mut occ) => {
-                let prev = *occ.get();
+        let capped = if !self.earmarks.slots.is_empty() {
+            let (idx, found) = self.earmarks.probe(account);
+            if found {
+                let prev = self.earmarks.slots[idx].earmark;
                 let other_earmarks = self.total_earmarked.saturating_sub(prev);
                 let free = self.balance.saturating_sub(other_earmarks).max(0);
                 let capped = amount.min(free);
                 if capped == 0 {
-                    occ.remove();
+                    self.earmarks.remove_at(idx);
                     self.total_earmarked -= prev;
                 } else {
-                    *occ.get_mut() = capped;
+                    self.earmarks.slots[idx].earmark = capped;
                     self.total_earmarked = other_earmarks + capped;
                 }
                 capped
-            }
-            Entry::Vacant(vac) => {
+            } else {
                 let free = self.balance.saturating_sub(self.total_earmarked).max(0);
                 let capped = amount.min(free);
                 if capped > 0 {
-                    vac.insert(capped);
+                    if self.earmarks.len >= max_load(self.earmarks.slots.len()) {
+                        self.earmarks.grow();
+                        self.earmarks.insert_new_absent(account, capped);
+                    } else {
+                        self.earmarks.slots[idx] = Slot {
+                            account,
+                            earmark: capped,
+                        };
+                        self.earmarks.len += 1;
+                    }
                     self.total_earmarked += capped;
                 }
                 capped
             }
+        } else {
+            let free = self.balance.saturating_sub(self.total_earmarked).max(0);
+            let capped = amount.min(free);
+            if capped > 0 {
+                self.earmarks.insert_new_absent(account, capped);
+                self.total_earmarked += capped;
+            }
+            capped
         };
         Ok(LiquidationIntent::SetInsuranceEarmark {
             intent_id,
@@ -243,23 +639,39 @@ impl InsuranceFund {
 
     /// Releases any active earmark belonging to `account`.
     pub fn release_earmark(&mut self, account: u64, intent_id: u64) -> Option<LiquidationIntent> {
-        self.earmarks.remove(&account).map(|prev| {
+        self.earmarks.remove(account).map(|prev| {
             self.total_earmarked -= prev;
             LiquidationIntent::ReleaseInsuranceEarmark { intent_id, account }
         })
     }
 
-    /// Executes a draw for `account` against `free_balance_for(account)`, releasing any prior
-    /// earmark held for `account` and emitting `DrawInsurance` when `drawn > 0`.
+    /// Executes a draw for `account` against `free_balance_for(account)`.
+    ///
+    /// When `shortfall <= 0`, any existing earmark for `account` is preserved and `(0, None)` is
+    /// returned. When `shortfall > 0`, any prior earmark for `account` is released, returning
+    /// `DrawInsurance` if `drawn > 0` or `ReleaseInsuranceEarmark` if `drawn == 0` and an earmark
+    /// was released.
     pub fn apply_draw(
         &mut self,
         account: u64,
         shortfall: i128,
         intent_id: u64,
     ) -> (InsuranceDraw, Option<LiquidationIntent>) {
-        if let Some(prev) = self.earmarks.remove(&account) {
-            self.total_earmarked -= prev;
+        if shortfall <= 0 {
+            return (
+                InsuranceDraw {
+                    drawn: 0,
+                    remaining_shortfall: 0,
+                },
+                None,
+            );
         }
+        let had_earmark = if let Some(prev) = self.earmarks.remove(account) {
+            self.total_earmarked -= prev;
+            true
+        } else {
+            false
+        };
         let free = self.balance.saturating_sub(self.total_earmarked).max(0);
         let draw = compute_insurance_draw(shortfall, free);
         self.balance -= draw.drawn;
@@ -269,6 +681,8 @@ impl InsuranceFund {
                 account,
                 amount: draw.drawn,
             })
+        } else if had_earmark {
+            Some(LiquidationIntent::ReleaseInsuranceEarmark { intent_id, account })
         } else {
             None
         };
@@ -307,5 +721,74 @@ impl InsuranceFund {
             amount,
             source,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_capacity_preallocates_without_reallocation_up_to_capacity() {
+        let mut fund = InsuranceFund::with_capacity(10_000_000, 4096).unwrap();
+        let initial_len = fund.earmarks.slots.len();
+        let initial_ptr = fund.earmarks.slots.as_ptr();
+        assert!(initial_len >= 4096 && initial_len.is_power_of_two());
+        assert!(max_load(initial_len) >= 4096);
+
+        for a in 0..4096_u64 {
+            fund.set_earmark(a, 10, a).unwrap();
+        }
+        assert_eq!(fund.earmarks.len, 4096);
+        assert_eq!(fund.earmarks.slots.len(), initial_len);
+        assert_eq!(fund.earmarks.slots.as_ptr(), initial_ptr);
+    }
+
+    #[test]
+    fn ten_wave_drain_and_refill_and_rolling_windows_never_reallocate() {
+        let mut fund = InsuranceFund::new(100_000_000, InsuranceFundConfig::default()).unwrap();
+        for a in 0..256_u64 {
+            fund.set_earmark(a, 10, a).unwrap();
+        }
+        let warm_len = fund.earmarks.slots.len();
+        let warm_ptr = fund.earmarks.slots.as_ptr();
+
+        // 10 waves of draining all 256 then refilling all 256.
+        for wave in 0..10_u64 {
+            for a in 0..256_u64 {
+                let (draw, _) = fund.apply_draw(a, 7, wave * 1_000 + a);
+                assert_eq!(draw.drawn, 7);
+            }
+            assert_eq!(fund.earmarks.len, 0);
+            for a in 0..256_u64 {
+                fund.set_earmark(a, 10, wave * 1_000 + 500 + a).unwrap();
+            }
+            assert_eq!(fund.earmarks.len, 256);
+            assert_eq!(fund.earmarks.slots.len(), warm_len);
+            assert_eq!(fund.earmarks.slots.as_ptr(), warm_ptr);
+        }
+
+        // Rolling window of 64 live earmarks over 10,000 steps after warm-up.
+        let mut rolling = InsuranceFund::with_capacity(100_000_000, 64).unwrap();
+        for a in 0..64_u64 {
+            rolling.set_earmark(a, 10, a).unwrap();
+        }
+        let r_len = rolling.earmarks.slots.len();
+        let r_ptr = rolling.earmarks.slots.as_ptr();
+        for step in 0..20_000_u64 {
+            assert!(rolling.release_earmark(step, step).is_some());
+            rolling.set_earmark(step + 64, 10, step + 100_000).unwrap();
+            assert_eq!(rolling.earmarks.len, 64);
+            assert_eq!(rolling.earmarks.slots.len(), r_len);
+            assert_eq!(rolling.earmarks.slots.as_ptr(), r_ptr);
+        }
+    }
+
+    #[test]
+    fn capacity_overflow_returns_invalid_parameters() {
+        assert!(matches!(
+            InsuranceFund::with_capacity(100, usize::MAX),
+            Err(LiquidationError::InvalidParameters(_))
+        ));
     }
 }

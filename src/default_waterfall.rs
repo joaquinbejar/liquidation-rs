@@ -38,7 +38,8 @@ pub struct SocializedLossSummary {
     pub ccp_absorbed: i128,
     /// Quanta still uncovered after applying `residual_policy`.
     pub remaining_uncovered: i128,
-    /// Number of [`LiquidationIntent::ApplySocializedHaircut`] intents emitted.
+    /// Number of socialized-loss intents emitted ([`LiquidationIntent::ApplySocializedHaircut`]
+    /// or [`LiquidationIntent::CcpSocializedResidual`]).
     pub intents_emitted: usize,
 }
 
@@ -126,11 +127,21 @@ pub fn plan_socialized_loss(
         SocializedResidualPolicy::CcpAbsorbs => (rounding_residual, structural_uncovered),
         SocializedResidualPolicy::RemainUncovered => (0, rounding_residual + structural_uncovered),
     };
-    if ccp_absorbed > 0
-        && let Some(LiquidationIntent::ApplySocializedHaircut { ccp_residual, .. }) =
+    if residual_policy == SocializedResidualPolicy::CcpAbsorbs && ccp_absorbed > 0 {
+        if let Some(LiquidationIntent::ApplySocializedHaircut { ccp_residual, .. }) =
             intents_out.get_mut(first_intent_idx)
-    {
-        *ccp_residual = ccp_absorbed;
+        {
+            *ccp_residual = ccp_absorbed;
+        } else {
+            let intent_id = *next_intent_id;
+            *next_intent_id = next_intent_id
+                .checked_add(1)
+                .ok_or(LiquidationError::ArithmeticOverflow)?;
+            intents_out.push(LiquidationIntent::CcpSocializedResidual {
+                intent_id,
+                amount: ccp_absorbed,
+            });
+        }
     }
 
     Ok(SocializedLossSummary {
