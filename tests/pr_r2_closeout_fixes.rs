@@ -854,6 +854,11 @@ fn issue_18_r1_position_indexed_monotone_and_duplicate_instrument_rows() {
 fn issue_29_n3_healthy_account_always_returns_recovered_for_all_targets() {
     let m = model(5, 10, 100);
     let positions = [pos(1, 1_000, 100)];
+    let healthy_above_im = AccountSnapshot::new(1_000, 12_000, 12_000, 10_000, 5_000);
+    assert_eq!(
+        assess_health(&healthy_above_im, None),
+        AccountHealth::Healthy
+    );
     // collateral 6000 >= mm 5000, cash/equity >= 0 -> Healthy (even though collateral < im 10_000).
     let healthy_snap = AccountSnapshot::new(1_000, 6_000, 6_000, 10_000, 5_000);
     assert_eq!(assess_health(&healthy_snap, None), AccountHealth::Healthy);
@@ -863,7 +868,7 @@ fn issue_29_n3_healthy_account_always_returns_recovered_for_all_targets() {
     };
     let mut scratch = LiquidationScratch::default();
 
-    for policy in [
+    let all_policies = [
         CloseoutPolicy::FullFlatten,
         sweep(CloseoutTarget::Flat),
         sweep(CloseoutTarget::Initial),
@@ -874,6 +879,49 @@ fn issue_29_n3_healthy_account_always_returns_recovered_for_all_targets() {
         },
         CloseoutPolicy::ProRataPortfolio {
             target: CloseoutTarget::Initial,
+            non_monotone_grid_steps: 4,
+        },
+        CloseoutPolicy::ProRataPortfolio {
+            target: CloseoutTarget::Maintenance,
+            non_monotone_grid_steps: 4,
+        },
+    ];
+
+    // collateral 12_000 >= im 10_000 returns Recovered for all policies including Initial.
+    for policy in all_policies {
+        let plan = plan_closeout_with_scratch(
+            1,
+            7,
+            1,
+            0,
+            &healthy_above_im,
+            None,
+            &positions,
+            &[],
+            &cfg(policy, 64, true, 0),
+            &m,
+            &book,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.outcome,
+            CloseoutOutcome::Recovered,
+            "policy {policy:?} liquidated a Healthy account above IM"
+        );
+        assert_eq!(plan.intents_count, 0);
+        assert_eq!(plan.evals_used, 0);
+        assert_eq!(plan.projected_remaining_positions, 1);
+    }
+
+    // collateral 6_000 (mm <= col < im) returns Recovered for Maintenance/Flat,
+    // and plans closeout to IM for Initial.
+    for policy in [
+        CloseoutPolicy::FullFlatten,
+        sweep(CloseoutTarget::Flat),
+        sweep(CloseoutTarget::Maintenance),
+        CloseoutPolicy::ProRataPortfolio {
+            target: CloseoutTarget::Flat,
             non_monotone_grid_steps: 4,
         },
         CloseoutPolicy::ProRataPortfolio {
@@ -899,14 +947,43 @@ fn issue_29_n3_healthy_account_always_returns_recovered_for_all_targets() {
         assert_eq!(
             plan.outcome,
             CloseoutOutcome::Recovered,
-            "policy {policy:?} liquidated a Healthy account"
+            "policy {policy:?} liquidated a Healthy account under Maintenance/Flat"
         );
         assert_eq!(plan.intents_count, 0);
         assert_eq!(plan.evals_used, 0);
         assert_eq!(plan.projected_remaining_positions, 1);
     }
 
-    // Stale marks (ReduceOnly) still liquidates under Initial/Flat/Maintenance.
+    for (policy, expected_lots) in [
+        (sweep(CloseoutTarget::Initial), 400),
+        (
+            CloseoutPolicy::ProRataPortfolio {
+                target: CloseoutTarget::Initial,
+                non_monotone_grid_steps: 4,
+            },
+            500,
+        ),
+    ] {
+        let plan = plan_closeout_with_scratch(
+            1,
+            7,
+            1,
+            0,
+            &healthy_snap,
+            None,
+            &positions,
+            &[],
+            &cfg(policy, 64, true, 0),
+            &m,
+            &book,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(plan.outcome, CloseoutOutcome::TargetMet);
+        assert_eq!(close_orders(&scratch), vec![(1, expected_lots, 100)]);
+    }
+
+    // Stale marks (ReduceOnly) still liquidates under explicit Flat policies.
     let stale_snap = AccountSnapshot {
         marks_known: false,
         ..healthy_snap

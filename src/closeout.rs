@@ -9,8 +9,8 @@ use crate::traits::{
 };
 use crate::types::{
     AccountHealth, AccountSnapshot, CloseTimeInForce, CloseoutOrdering, CloseoutOutcome,
-    CloseoutTarget, LiquidationError, LiquidationIntent, PlanHeader, PositionSnapshot,
-    ReferencePriceMode, position_digest,
+    CloseoutTarget, LiquidationError, LiquidationIntent, LiquidationPhase, PlanHeader,
+    PositionSnapshot, ReferencePriceMode, position_digest,
 };
 use crate::waterfall::{CollateralPriority, plan_collateral_waterfall};
 
@@ -150,8 +150,10 @@ pub fn plan_batch_with_scratch<'a>(
 /// later level, those Stage-3 intents are preserved and [`CloseoutOutcome::PartialCloseout`] is returned.
 ///
 /// # Errors
-/// Returns [`LiquidationError::InvalidParameters`] on invalid `CloseoutConfig` (including `duration_ns == 0`
-/// and `SteppedBookSweep` with `CloseoutOrdering::ProRata`),
+/// Returns [`LiquidationError::InvalidParameters`] on invalid `CloseoutConfig` (including `duration_ns == 0`,
+/// `SteppedBookSweep` with `CloseoutOrdering::ProRata`, and `ProRataPortfolio` with
+/// `allow_non_monotone_fallback` enabled and `non_monotone_grid_steps > max_search_evals` for
+/// non-`Flat` targets),
 /// [`LiquidationError::MarginModel`] if the margin model returns a failure (never masked as `BudgetExhausted`),
 /// or [`LiquidationError::ArithmeticOverflow`].
 #[allow(clippy::too_many_arguments)]
@@ -162,6 +164,91 @@ pub fn plan_closeout_with_scratch<M, B>(
     open_orders_count: u32,
     snapshot: &AccountSnapshot,
     previous_health: Option<AccountHealth>,
+    positions: &[PositionSnapshot],
+    collateral_priorities: &[CollateralPriority],
+    config: &CloseoutConfig,
+    model: &M,
+    book: &B,
+    scratch: &mut LiquidationScratch,
+) -> Result<CloseoutPlan, LiquidationError>
+where
+    M: MarginModel + ?Sized,
+    B: BookLiquidityView + ?Sized,
+{
+    plan_closeout_inner(
+        plan_id,
+        account_id,
+        confirmed_seq,
+        open_orders_count,
+        snapshot,
+        previous_health,
+        None,
+        positions,
+        collateral_priorities,
+        config,
+        model,
+        book,
+        scratch,
+    )
+}
+
+/// Phase-aware variant of [`plan_closeout_with_scratch`] allowing a host in
+/// [`LiquidationPhase::Active`] with [`CloseoutTarget::Flat`] to drive position flattening even
+/// after the account becomes [`AccountHealth::Healthy`].
+///
+/// # Errors
+/// Returns [`LiquidationError::InvalidParameters`] on invalid `CloseoutConfig` (including `duration_ns == 0`,
+/// `SteppedBookSweep` with `CloseoutOrdering::ProRata`, and `ProRataPortfolio` with
+/// `allow_non_monotone_fallback` enabled and `non_monotone_grid_steps > max_search_evals` for
+/// non-`Flat` targets),
+/// [`LiquidationError::MarginModel`] if the margin model returns a failure (never masked as `BudgetExhausted`),
+/// or [`LiquidationError::ArithmeticOverflow`].
+#[allow(clippy::too_many_arguments)]
+pub fn plan_closeout_for_phase_with_scratch<M, B>(
+    plan_id: u64,
+    account_id: u64,
+    confirmed_seq: u64,
+    open_orders_count: u32,
+    snapshot: &AccountSnapshot,
+    previous_health: Option<AccountHealth>,
+    phase: LiquidationPhase,
+    positions: &[PositionSnapshot],
+    collateral_priorities: &[CollateralPriority],
+    config: &CloseoutConfig,
+    model: &M,
+    book: &B,
+    scratch: &mut LiquidationScratch,
+) -> Result<CloseoutPlan, LiquidationError>
+where
+    M: MarginModel + ?Sized,
+    B: BookLiquidityView + ?Sized,
+{
+    plan_closeout_inner(
+        plan_id,
+        account_id,
+        confirmed_seq,
+        open_orders_count,
+        snapshot,
+        previous_health,
+        Some(phase),
+        positions,
+        collateral_priorities,
+        config,
+        model,
+        book,
+        scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_closeout_inner<M, B>(
+    plan_id: u64,
+    account_id: u64,
+    confirmed_seq: u64,
+    open_orders_count: u32,
+    snapshot: &AccountSnapshot,
+    previous_health: Option<AccountHealth>,
+    phase: Option<LiquidationPhase>,
     positions: &[PositionSnapshot],
     collateral_priorities: &[CollateralPriority],
     config: &CloseoutConfig,
@@ -194,7 +281,14 @@ where
     let target = policy_target(config.policy);
     let open_count = count_open(positions);
 
-    if health == AccountHealth::Healthy && snapshot.equity >= 0 {
+    let active_flat_needs_closeout = matches!(phase, Some(LiquidationPhase::Active))
+        && target == CloseoutTarget::Flat
+        && open_count > 0;
+    if health == AccountHealth::Healthy
+        && snapshot.equity >= 0
+        && !active_flat_needs_closeout
+        && (target != CloseoutTarget::Initial || snapshot.collateral >= snapshot.initial_margin)
+    {
         return Ok(CloseoutPlan {
             header,
             outcome: CloseoutOutcome::Recovered,
@@ -206,7 +300,40 @@ where
             evals_used: 0,
         });
     }
+    if !snapshot.marks_known
+        && matches!(
+            target,
+            CloseoutTarget::Maintenance | CloseoutTarget::Initial
+        )
+    {
+        return Ok(CloseoutPlan {
+            header,
+            outcome: CloseoutOutcome::MarksUnknown,
+            intents_count: 0,
+            projected_cash: snapshot.cash,
+            projected_collateral: snapshot.collateral,
+            projected_deficit: snapshot.equity.saturating_neg().max(0),
+            projected_remaining_positions: open_count,
+            evals_used: 0,
+        });
+    }
     let (init_im, init_mm) = model.margin_for(positions)?;
+    if health == AccountHealth::Healthy
+        && snapshot.equity >= 0
+        && target == CloseoutTarget::Initial
+        && snapshot.collateral >= init_im
+    {
+        return Ok(CloseoutPlan {
+            header,
+            outcome: CloseoutOutcome::Recovered,
+            intents_count: 0,
+            projected_cash: snapshot.cash,
+            projected_collateral: snapshot.collateral,
+            projected_deficit: 0,
+            projected_remaining_positions: open_count,
+            evals_used: 0,
+        });
+    }
     let target_already_met = is_target_met(
         snapshot.cash,
         snapshot.collateral,
@@ -293,29 +420,34 @@ where
     base_snap.collateral = proj_collateral;
     base_snap.equity = proj_equity;
 
+    let remaining_open = count_open(&scratch.positions_buf);
     let outcome = match config.policy {
         CloseoutPolicy::StartDutchAuction {
             auction_id,
             reserve_price_ticks,
             duration_ns,
         } => {
-            scratch.intents_buf.push(LiquidationIntent::StartAuction {
-                intent_id: next_intent_id,
-                account: account_id,
-                auction_id,
-                reserve_price_ticks,
-                duration_ns,
-            });
+            if remaining_open > 0 {
+                scratch.intents_buf.push(LiquidationIntent::StartAuction {
+                    intent_id: next_intent_id,
+                    account: account_id,
+                    auction_id,
+                    reserve_price_ticks,
+                    duration_ns,
+                });
+            }
             CloseoutOutcome::PartialCloseout
         }
         CloseoutPolicy::TransferToBackstop { backstop_pool_id } => {
-            scratch
-                .intents_buf
-                .push(LiquidationIntent::TransferToBackstop {
-                    intent_id: next_intent_id,
-                    account: account_id,
-                    backstop_pool_id,
-                });
+            if remaining_open > 0 {
+                scratch
+                    .intents_buf
+                    .push(LiquidationIntent::TransferToBackstop {
+                        intent_id: next_intent_id,
+                        account: account_id,
+                        backstop_pool_id,
+                    });
+            }
             CloseoutOutcome::PartialCloseout
         }
         CloseoutPolicy::FullFlatten => run_full_flatten(
@@ -408,6 +540,24 @@ const fn validate_config(cfg: &CloseoutConfig) -> Result<(), LiquidationError> {
         return Err(LiquidationError::InvalidParameters(
             "CloseoutOrdering::ProRata is unsupported for SteppedBookSweep; use CloseoutPolicy::ProRataPortfolio",
         ));
+    }
+    if let CloseoutPolicy::ProRataPortfolio {
+        target,
+        non_monotone_grid_steps,
+    } = cfg.policy
+        && cfg.allow_non_monotone_fallback
+        && !matches!(target, CloseoutTarget::Flat)
+    {
+        let effective_steps = if non_monotone_grid_steps == 0 {
+            1
+        } else {
+            non_monotone_grid_steps
+        };
+        if effective_steps > cfg.max_search_evals {
+            return Err(LiquidationError::InvalidParameters(
+                "non_monotone_grid_steps must not exceed max_search_evals when fallback is enabled",
+            ));
+        }
     }
     Ok(())
 }
@@ -1937,74 +2087,108 @@ where
         });
     }
 
-    let leg_count = scratch.pro_rata_legs_buf.len();
-    scratch
-        .pro_rata_contexts_buf
-        .resize(leg_count, DUMMY_PRO_RATA_LEG_CONTEXT);
-    let contexts_buf = core::mem::take(&mut scratch.pro_rata_contexts_buf);
-    let mut leg_iter_idx = 0_usize;
-    let mut contexts: Vec<ProRataLegContext<'_>> = contexts_buf
-        .into_iter()
-        .map(|_| {
-            let leg = scratch.pro_rata_legs_buf[leg_iter_idx];
-            let pos = &scratch.positions_buf[leg.pos_index];
-            leg_iter_idx += 1;
-            ProRataLegContext {
-                instrument_id: pos.instrument_id,
-                side_sign: if leg.is_sell { -1 } else { 1 },
-                available_levels: &scratch.pro_rata_levels_buf
-                    [leg.level_start..leg.level_start + leg.level_len],
-                lot_size: pos.lot_size,
-            }
-        })
-        .collect();
-    let guarantee = {
-        let ctx = PredicateContext {
-            snapshot: base_snap,
-            positions: &scratch.positions_buf,
-            target,
-            taker_fee_num: config.taker_fee_num,
-            taker_fee_den: config.taker_fee_den,
-            query: MonotonicityQuery::ProRataPortfolio { legs: &contexts },
-        };
-        model.monotone_domain(&ctx)
-    };
-    contexts.clear();
-    scratch.pro_rata_contexts_buf = contexts
-        .into_iter()
-        .map(|_| DUMMY_PRO_RATA_LEG_CONTEXT)
-        .collect();
-
-    let (chosen_num, chosen_den) = match guarantee {
-        MonotonicityGuarantee::PredicateMonotone => {
-            // Mandatory endpoint check at alpha = 1.0 (not charged against `max_search_evals`).
-            let full_cures = eval_pro_rata_alpha(
-                PRO_RATA_SCALE_BPS,
-                PRO_RATA_SCALE_BPS,
-                *proj_cash,
-                *proj_collateral,
-                base_snap.marks_known,
+    let (chosen_num, chosen_den) = if target == CloseoutTarget::Flat {
+        (PRO_RATA_SCALE_BPS, PRO_RATA_SCALE_BPS)
+    } else {
+        let leg_count = scratch.pro_rata_legs_buf.len();
+        scratch
+            .pro_rata_contexts_buf
+            .resize(leg_count, DUMMY_PRO_RATA_LEG_CONTEXT);
+        let contexts_buf = core::mem::take(&mut scratch.pro_rata_contexts_buf);
+        let mut leg_iter_idx = 0_usize;
+        let mut contexts: Vec<ProRataLegContext<'_>> = contexts_buf
+            .into_iter()
+            .map(|_| {
+                let leg = scratch.pro_rata_legs_buf[leg_iter_idx];
+                let pos = &scratch.positions_buf[leg.pos_index];
+                leg_iter_idx += 1;
+                ProRataLegContext {
+                    instrument_id: pos.instrument_id,
+                    side_sign: if leg.is_sell { -1 } else { 1 },
+                    available_levels: &scratch.pro_rata_levels_buf
+                        [leg.level_start..leg.level_start + leg.level_len],
+                    lot_size: pos.lot_size,
+                }
+            })
+            .collect();
+        let guarantee = {
+            let ctx = PredicateContext {
+                snapshot: base_snap,
+                positions: &scratch.positions_buf,
                 target,
-                config,
-                model,
-                scratch,
-            )?;
-            if !full_cures {
-                (PRO_RATA_SCALE_BPS, PRO_RATA_SCALE_BPS)
-            } else {
-                let mut left = 1_u64;
-                let mut right = PRO_RATA_SCALE_BPS;
-                while left < right {
-                    let mid = left + (right - left) / 2;
+                taker_fee_num: config.taker_fee_num,
+                taker_fee_den: config.taker_fee_den,
+                query: MonotonicityQuery::ProRataPortfolio { legs: &contexts },
+            };
+            model.monotone_domain(&ctx)
+        };
+        contexts.clear();
+        scratch.pro_rata_contexts_buf = contexts
+            .into_iter()
+            .map(|_| DUMMY_PRO_RATA_LEG_CONTEXT)
+            .collect();
+
+        match guarantee {
+            MonotonicityGuarantee::PredicateMonotone => {
+                // Mandatory endpoint check at alpha = 1.0 (not charged against `max_search_evals`).
+                let full_cures = eval_pro_rata_alpha(
+                    PRO_RATA_SCALE_BPS,
+                    PRO_RATA_SCALE_BPS,
+                    *proj_cash,
+                    *proj_collateral,
+                    base_snap.marks_known,
+                    target,
+                    config,
+                    model,
+                    scratch,
+                )?;
+                if !full_cures {
+                    (PRO_RATA_SCALE_BPS, PRO_RATA_SCALE_BPS)
+                } else {
+                    let mut left = 1_u64;
+                    let mut right = PRO_RATA_SCALE_BPS;
+                    while left < right {
+                        let mid = left + (right - left) / 2;
+                        if *evals_used >= config.max_search_evals {
+                            // Fall back to the smallest verified curing alpha (`right`).
+                            left = right;
+                            break;
+                        }
+                        *evals_used += 1;
+                        let cures = eval_pro_rata_alpha(
+                            mid,
+                            PRO_RATA_SCALE_BPS,
+                            *proj_cash,
+                            *proj_collateral,
+                            base_snap.marks_known,
+                            target,
+                            config,
+                            model,
+                            scratch,
+                        )?;
+                        if cures {
+                            right = mid;
+                        } else {
+                            left = mid + 1;
+                        }
+                    }
+                    (left, PRO_RATA_SCALE_BPS)
+                }
+            }
+            MonotonicityGuarantee::NotGuaranteed => {
+                if !config.allow_non_monotone_fallback {
+                    return Ok(CloseoutOutcome::UnsupportedNonMonotone);
+                }
+                let steps = u64::from(non_monotone_grid_steps.max(1));
+                let mut found_step: Option<u64> = None;
+                for step in 1..=steps {
                     if *evals_used >= config.max_search_evals {
-                        // Fall back to the smallest verified curing alpha (`right`).
-                        left = right;
-                        break;
+                        return Ok(CloseoutOutcome::BudgetExhausted);
                     }
                     *evals_used += 1;
                     let cures = eval_pro_rata_alpha(
-                        mid,
-                        PRO_RATA_SCALE_BPS,
+                        step,
+                        steps,
                         *proj_cash,
                         *proj_collateral,
                         base_snap.marks_known,
@@ -2014,42 +2198,12 @@ where
                         scratch,
                     )?;
                     if cures {
-                        right = mid;
-                    } else {
-                        left = mid + 1;
+                        found_step = Some(step);
+                        break;
                     }
                 }
-                (left, PRO_RATA_SCALE_BPS)
+                (found_step.unwrap_or(steps), steps)
             }
-        }
-        MonotonicityGuarantee::NotGuaranteed => {
-            if !config.allow_non_monotone_fallback {
-                return Ok(CloseoutOutcome::UnsupportedNonMonotone);
-            }
-            let steps = u64::from(non_monotone_grid_steps.max(1));
-            let mut found_step: Option<u64> = None;
-            for step in 1..=steps {
-                if *evals_used >= config.max_search_evals {
-                    return Ok(CloseoutOutcome::BudgetExhausted);
-                }
-                *evals_used += 1;
-                let cures = eval_pro_rata_alpha(
-                    step,
-                    steps,
-                    *proj_cash,
-                    *proj_collateral,
-                    base_snap.marks_known,
-                    target,
-                    config,
-                    model,
-                    scratch,
-                )?;
-                if cures {
-                    found_step = Some(step);
-                    break;
-                }
-            }
-            (found_step.unwrap_or(steps), steps)
         }
     };
 

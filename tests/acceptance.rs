@@ -597,8 +597,37 @@ fn pro_rata_portfolio_monotonicity_vs_non_monotone_fallback() {
     assert_eq!(res_fb.outcome, CloseoutOutcome::TargetMet);
     assert_eq!(res_fb.evals_used, 4);
 
-    // Case C: Too tight budget on stepped search -> BudgetExhausted (distinct from UnsupportedNonMonotone!).
+    // Case C: Too tight budget on stepped search -> BudgetExhausted (distinct from UnsupportedNonMonotone!),
+    // while ProRataPortfolio with non_monotone_grid_steps > max_search_evals rejects invalid config.
+    let invalid_grid_cfg = CloseoutConfig {
+        max_search_evals: 2,
+        ..fallback_cfg
+    };
+    let res_invalid_grid = plan_closeout_with_scratch(
+        3,
+        1,
+        1,
+        0,
+        &snap,
+        None,
+        &[p1, p2],
+        &[],
+        &invalid_grid_cfg,
+        &non_mono_model,
+        &book,
+        &mut scratch,
+    );
+    assert!(matches!(
+        res_invalid_grid,
+        Err(LiquidationError::InvalidParameters(_))
+    ));
+
+    let neg_cash_snap = AccountSnapshot::new(-1, 120, 120, 400, 200);
     let budget_cfg = CloseoutConfig {
+        policy: CloseoutPolicy::SteppedBookSweep {
+            ordering: CloseoutOrdering::LargestMaintenance,
+            target: CloseoutTarget::Maintenance,
+        },
         max_search_evals: 2,
         ..fallback_cfg
     };
@@ -607,7 +636,7 @@ fn pro_rata_portfolio_monotonicity_vs_non_monotone_fallback() {
         1,
         1,
         0,
-        &snap,
+        &neg_cash_snap,
         None,
         &[p1, p2],
         &[],
