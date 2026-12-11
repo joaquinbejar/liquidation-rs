@@ -285,6 +285,9 @@ pub enum CloseoutOutcome {
     /// Monotone bisection required where [`crate::traits::MarginModel::monotone_domain`] returned `NotGuaranteed`
     /// and non-monotone fallback search is disabled.
     UnsupportedNonMonotone,
+    /// Marks are unknown (`!marks_known`) for a margin-based target (`Maintenance` or `Initial`);
+    /// no intents emitted and maps to [`XynthexOutcome::PlanUnavailable`].
+    MarksUnknown,
 }
 
 /// Outcome of a bounded monotone search over discrete lots or index ticks.
