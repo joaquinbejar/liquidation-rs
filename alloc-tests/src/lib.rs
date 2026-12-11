@@ -654,30 +654,81 @@ mod tests {
     }
 
     fn check_insurance_fund_warm_operations() {
-        let mut fund = InsuranceFund::new(1_000_000, InsuranceFundConfig::default()).unwrap();
-        // Warm up the internal earmarks Vec capacity up to 256 concurrent accounts.
-        for a in (0..256_u64).rev() {
-            let _ = fund.set_earmark(a, 10, a + 1).unwrap();
-        }
-
-        assert_zero_allocs("InsuranceFund warm operations", || {
-            // 1. Update existing earmarks and query balances.
-            for a in 0..256_u64 {
-                let _ = fund.earmark_of(a);
-                let _ = fund.free_balance_for(a);
-                let _ = fund.set_earmark(a, 12, a + 1_000).unwrap();
-            }
-            // 2. Apply draws (removing earmarks) and re-earmark within existing Vec capacity.
-            for a in 0..256_u64 {
-                let _ = fund.apply_draw(a, 7, a + 2_000);
-                let _ = fund.set_earmark(a, 10, a + 3_000).unwrap();
-            }
-            // 3. Release earmarks and re-earmark within existing Vec capacity.
-            for a in 0..128_u64 {
-                let _ = fund.release_earmark(a, a + 4_000);
-                let _ = fund.set_earmark(a, 10, a + 5_000).unwrap();
+        let mut fund = InsuranceFund::with_capacity(1_000_000, 256).unwrap();
+        // Preallocated open-addressing earmark table holds 256 concurrent accounts with 0 allocs.
+        assert_zero_allocs("InsuranceFund::with_capacity initial 256 earmarks", || {
+            for a in (0..256_u64).rev() {
+                let _ = fund.set_earmark(a, 10, a + 1).unwrap();
             }
         });
+
+        assert_zero_allocs(
+            "InsuranceFund warm 10-wave drain-and-refill (256 accounts)",
+            || {
+                // 1. Update existing earmarks and query balances.
+                for a in 0..256_u64 {
+                    let _ = fund.earmark_of(a);
+                    let _ = fund.free_balance_for(a);
+                    let _ = fund.set_earmark(a, 12, a + 1_000).unwrap();
+                }
+                // 2. 10-wave drain-and-refill: apply_draw all 256 then set_earmark same 256.
+                for wave in 0..10_u64 {
+                    let base = (wave + 1) * 1_000;
+                    for a in 0..256_u64 {
+                        let (draw, _) = fund.apply_draw(a, 7, base + a);
+                        assert_eq!(draw.drawn, 7);
+                    }
+                    for a in 0..256_u64 {
+                        let _ = fund.set_earmark(a, 10, base + 500 + a).unwrap();
+                    }
+                }
+                // 3. Release earmarks and re-earmark within preallocated open-addressing table.
+                for a in 0..128_u64 {
+                    let _ = fund.release_earmark(a, a + 20_000);
+                    let _ = fund.set_earmark(a, 10, a + 30_000).unwrap();
+                }
+            },
+        );
+
+        let mut rolling_release = InsuranceFund::with_capacity(10_000_000, 64).unwrap();
+        let mut rolling_draw =
+            InsuranceFund::with_config_and_capacity(10_000_000, InsuranceFundConfig::default(), 64)
+                .unwrap();
+        for i in 0..64_u64 {
+            let _ = rolling_release.set_earmark(i + 1, 10, i + 1).unwrap();
+        }
+        let mut id_seq = 0_u64;
+        let mut next_arbitrary_id = || -> u64 {
+            id_seq = id_seq.wrapping_add(1);
+            id_seq.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xbf58_476d_1ce4_e5b9
+        };
+        let mut draw_ids = [0_u64; 64];
+        for (i, slot) in draw_ids.iter_mut().enumerate() {
+            let id = next_arbitrary_id();
+            *slot = id;
+            let _ = rolling_draw.set_earmark(id, 10, i as u64 + 1).unwrap();
+        }
+
+        assert_zero_allocs(
+            "InsuranceFund 10,000-step rolling window of 64 live earmarks",
+            || {
+                for step in 0..10_000_u64 {
+                    let released = rolling_release.release_earmark(step + 1, step + 1_000);
+                    assert!(released.is_some());
+                    let _ = rolling_release
+                        .set_earmark(step + 65, 10, step + 20_000)
+                        .unwrap();
+
+                    let slot = (step as usize) & 63;
+                    let old_id = draw_ids[slot];
+                    let (draw, _) = rolling_draw.apply_draw(old_id, 5, step + 40_000);
+                    assert_eq!(draw.drawn, 5);
+                    let new_id = next_arbitrary_id();
+                    draw_ids[slot] = new_id;
+                    let _ = rolling_draw.set_earmark(new_id, 10, step + 60_000).unwrap();
+                }
+            },
+        );
     }
 
     fn check_pure_helpers_and_option_bisection() {
