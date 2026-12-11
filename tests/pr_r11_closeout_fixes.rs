@@ -1779,45 +1779,147 @@ fn issue_96_r8_2_c8_c11_and_fractional_mark_all_budgets_le_16_evals() {
         }
     }
 
-    // 2. N8-1 fractional mark (e_mod_cd != 0) with mm_drop_per_lot >= 1:
-    // mark = 1_000_000_001, 1/1_000_000 (e_mod_cd = 1, e_div_cd = 1_000 => 2.7 quanta/lot drop).
-    // Note: bid = mark + 1 has 0% net slope if fee = 27 bps, so check bid = mark + 2 (favorable)
-    // and verify TargetMet across small & unlimited budgets + DocWrapper parity on smaller qty.
-    let pos_frac = make_pos(1, 20_000_000, 1_000_000_001, 1, 1_000_000, 1, 0, &m);
-    let snap_frac = AccountSnapshot::new(
-        1_000_000_000_000,
-        pos_frac.maintenance_margin - 3,
-        pos_frac.maintenance_margin - 3,
-        pos_frac.initial_margin,
-        pos_frac.maintenance_margin,
-    );
-    let book_frac = MapBook::sell_only(vec![(1, vec![lvl(1_000_000_003, 20_000_000)])]);
-    for budget in [32_u32, 64, u32::MAX] {
-        let cfg = cfg_with(
-            sweep(CloseoutTarget::Maintenance),
-            5,
-            100,
-            27,
+    // 2. N8-1 & R9-1 fractional-mark shapes (e_mod_cd != 0):
+    // Generalized Euclidean plateau solver handles fractional marks with exact minimal lots
+    // and evals_used <= 32 across all budgets 32..=u32::MAX.
+    for (label, mark, cd, qty, dp, is_long, gap, expected_k) in [
+        (
+            "N8_1_frac_20M",
+            1_000_000_001_u128,
+            1_000_000_i128,
+            20_000_000_i64,
+            2_u128,
+            true,
+            3_i128,
+            1_500_001_u64,
+        ),
+        (
+            "N8_1_bench_100k",
+            10_000_001,
             10_000,
-            budget,
-        );
-        let plan = plan_closeout_for_phase_with_scratch(
-            2,
-            7,
+            100_000,
             1,
-            0,
-            &snap_frac,
-            None,
-            LiquidationPhase::Active,
-            &[pos_frac],
-            &[],
-            &cfg,
-            &m,
-            &book_frac,
-            &mut scratch,
-        )
-        .unwrap();
-        assert_eq!(plan.outcome, CloseoutOutcome::TargetMet, "frac b={budget}");
+            true,
+            2,
+            20_001,
+        ),
+        (
+            "R9_1_1e9_7_1e6_dp1",
+            1_000_000_007,
+            1_000_000,
+            20_000_000,
+            1,
+            true,
+            3,
+            3_000_001,
+        ),
+        (
+            "R9_1_1e9_7_1e6_dp2",
+            1_000_000_007,
+            1_000_000,
+            20_000_000,
+            2,
+            true,
+            3,
+            1_500_001,
+        ),
+        (
+            "R9_1_999999937_1e6_dp1",
+            999_999_937,
+            1_000_000,
+            20_000_000,
+            1,
+            true,
+            3,
+            3_000_002,
+        ),
+        (
+            "R9_1_short_1e9_7_1e6_dp1",
+            1_000_000_007,
+            1_000_000,
+            20_000_000,
+            1,
+            false,
+            3,
+            3_000_001,
+        ),
+        (
+            "R9_1_1e9_7_1e7_200M_dp1",
+            1_000_000_007,
+            10_000_000,
+            200_000_000,
+            1,
+            true,
+            3,
+            30_000_002,
+        ),
+        (
+            "R9_1_50000123_100k_5M_dp1",
+            50_000_123,
+            100_000,
+            5_000_000,
+            1,
+            true,
+            3,
+            300_002,
+        ),
+    ] {
+        let signed_qty = if is_long { qty } else { -qty };
+        let px = if is_long { mark + dp } else { mark - dp };
+        let pos_frac = make_pos(1, signed_qty, mark, 1, cd, 1, 0, &m);
+        let snap_frac = AccountSnapshot::new(
+            1_000_000_000_000,
+            pos_frac.maintenance_margin - gap,
+            pos_frac.maintenance_margin - gap,
+            pos_frac.initial_margin,
+            pos_frac.maintenance_margin,
+        );
+        let book_frac = if is_long {
+            MapBook::sell_only(vec![(1, vec![lvl(px, qty as u64)])])
+        } else {
+            MapBook::buy_only(vec![(1, vec![lvl(px, qty as u64)])])
+        };
+        for budget in [32_u32, 64, 1_024, 65_536, 1_000_000, u32::MAX] {
+            let cfg = cfg_with(
+                sweep(CloseoutTarget::Maintenance),
+                5,
+                100,
+                27,
+                10_000,
+                budget,
+            );
+            let plan = plan_closeout_for_phase_with_scratch(
+                2,
+                7,
+                1,
+                0,
+                &snap_frac,
+                None,
+                LiquidationPhase::Active,
+                &[pos_frac],
+                &[],
+                &cfg,
+                &m,
+                &book_frac,
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(
+                plan.outcome,
+                CloseoutOutcome::TargetMet,
+                "{label} b={budget}"
+            );
+            assert_eq!(
+                close_orders(&scratch),
+                vec![(1, is_long, expected_k, px)],
+                "{label} b={budget}"
+            );
+            assert!(
+                plan.evals_used <= 32,
+                "{label} b={budget} evals={} exceeded 32",
+                plan.evals_used
+            );
+        }
     }
 
     // Fractional-mark DocWrapper vs Direct vs Brute differential on small quantities.
@@ -2011,7 +2113,7 @@ fn issue_100_r8_1_probe_first_c4_c10_and_c1w_population() {
     );
     let b_c4 = MapBook::sell_only(vec![(10, vec![lvl(992_681, 30_000_000)])]);
     let ref_c4 = 2_632_600_u64;
-    let c4_max = (ref_c4 * 135) / 100;
+    let c4_max = (ref_c4 * 115) / 100;
     for budget in [32_u32, 64] {
         let cfg = cfg_with(
             sweep(CloseoutTarget::Maintenance),
@@ -2215,4 +2317,401 @@ fn issue_100_r8_1_probe_first_c4_c10_and_c1w_population() {
         total_b64_lots * 100 <= total_ref_lots * 105,
         "total over-close ratio too high: {total_b64_lots} vs {total_ref_lots}"
     );
+}
+
+#[test]
+fn issue_100_r9_2_budget_sweep_monotonicity_and_ratio() {
+    let mut scratch = LiquidationScratch::default();
+    let budgets = [
+        32_u32, 64, 128, 256, 1_024, 8_192, 16_384, 65_536, 524_288, 1_000_000,
+    ];
+
+    struct SweepRow {
+        label: &'static str,
+        target: CloseoutTarget,
+        mm_num: i128,
+        im_num: i128,
+        rate_den: i128,
+        fee_num: i128,
+        fee_den: i128,
+        qty: i64,
+        mark: u128,
+        c_n: i128,
+        c_d: i128,
+        lot_size: u64,
+        px: u128,
+        gap: i128,
+        ref_lots: u64,
+    }
+
+    let rows = [
+        SweepRow {
+            label: "R9_2_short_20M_1e9_7",
+            target: CloseoutTarget::Maintenance,
+            mm_num: 27,
+            im_num: 54,
+            rate_den: 10_000,
+            fee_num: 27,
+            fee_den: 10_000,
+            qty: -20_000_000,
+            mark: 1_000_000_007,
+            c_n: 1,
+            c_d: 1_000_000,
+            lot_size: 1,
+            px: 1_000_000_006,
+            gap: 3,
+            ref_lots: 3_000_001,
+        },
+        SweepRow {
+            label: "R9_2_long_200k_1e6_7",
+            target: CloseoutTarget::Maintenance,
+            mm_num: 27,
+            im_num: 54,
+            rate_den: 10_000,
+            fee_num: 27,
+            fee_den: 10_000,
+            qty: 200_000,
+            mark: 1_000_007,
+            c_n: 1,
+            c_d: 1_000,
+            lot_size: 1,
+            px: 1_000_008,
+            gap: 3,
+            ref_lots: 3_004,
+        },
+        SweepRow {
+            label: "R9_2_C10_adverse_99269000",
+            target: CloseoutTarget::Maintenance,
+            mm_num: 1,
+            im_num: 2,
+            rate_den: 100,
+            fee_num: 27,
+            fee_den: 10_000,
+            qty: 20_000_000,
+            mark: 100_000_000,
+            c_n: 1,
+            c_d: 1_000_000,
+            lot_size: 1,
+            px: 99_269_000,
+            gap: 3,
+            ref_lots: 3_119,
+        },
+        SweepRow {
+            label: "R9_2_C10_d731975",
+            target: CloseoutTarget::Maintenance,
+            mm_num: 1,
+            im_num: 2,
+            rate_den: 100,
+            fee_num: 27,
+            fee_den: 10_000,
+            qty: 20_000_000,
+            mark: 100_000_000,
+            c_n: 1,
+            c_d: 1_000_000,
+            lot_size: 1,
+            px: 99_268_025,
+            gap: 3,
+            ref_lots: 2_252_025,
+        },
+        SweepRow {
+            label: "R9_2_c4_10M",
+            target: CloseoutTarget::Maintenance,
+            mm_num: 1,
+            im_num: 2,
+            rate_den: 100,
+            fee_num: 27,
+            fee_den: 10_000,
+            qty: 10_000_000,
+            mark: 1_000_000,
+            c_n: 1,
+            c_d: 1_000_000,
+            lot_size: 1,
+            px: 992_681,
+            gap: 2,
+            ref_lots: 2_632_600,
+        },
+        SweepRow {
+            label: "R9_2_E1_iter_18844",
+            target: CloseoutTarget::Initial,
+            mm_num: 25,
+            im_num: 50,
+            rate_den: 10_000,
+            fee_num: 50,
+            fee_den: 10_000,
+            qty: 4_834,
+            mark: 227_424,
+            c_n: 3,
+            c_d: 1_000,
+            lot_size: 1,
+            px: 227_426,
+            gap: 1,
+            ref_lots: 167,
+        },
+        SweepRow {
+            label: "N9_1b_short_1374_27bps",
+            target: CloseoutTarget::Maintenance,
+            mm_num: 27,
+            im_num: 54,
+            rate_den: 10_000,
+            fee_num: 27,
+            fee_den: 10_000,
+            qty: -1_374,
+            mark: 24_808,
+            c_n: 3,
+            c_d: 10_000,
+            lot_size: 7,
+            px: 24_807,
+            gap: 1,
+            ref_lots: 479,
+        },
+        SweepRow {
+            label: "N9_1c_short_19639_27bps",
+            target: CloseoutTarget::Maintenance,
+            mm_num: 27,
+            im_num: 54,
+            rate_den: 10_000,
+            fee_num: 27,
+            fee_den: 10_000,
+            qty: -19_639,
+            mark: 5_104_691,
+            c_n: 3,
+            c_d: 100_000,
+            lot_size: 3,
+            px: 5_104_689,
+            gap: 1,
+            ref_lots: 366,
+        },
+    ];
+
+    for row in &rows {
+        let m = linear_model(row.mm_num, row.im_num, row.rate_den);
+        let pos = make_pos(1, row.qty, row.mark, row.c_n, row.c_d, row.lot_size, 0, &m);
+        let req = match row.target {
+            CloseoutTarget::Maintenance => pos.maintenance_margin,
+            CloseoutTarget::Initial => pos.initial_margin,
+            CloseoutTarget::Flat => 0,
+        };
+        let snap = AccountSnapshot::new(
+            1_000_000_000_000,
+            req - row.gap,
+            req - row.gap,
+            pos.initial_margin,
+            pos.maintenance_margin,
+        );
+        let abs_q = row.qty.unsigned_abs();
+        let book = if row.qty > 0 {
+            MapBook::sell_only(vec![(1, vec![lvl(row.px, abs_q)])])
+        } else {
+            MapBook::buy_only(vec![(1, vec![lvl(row.px, abs_q)])])
+        };
+
+        let mut prev_lots = u64::MAX;
+        for &budget in &budgets {
+            let cfg = cfg_with(sweep(row.target), 5, 100, row.fee_num, row.fee_den, budget);
+            let plan = plan_closeout_for_phase_with_scratch(
+                10,
+                7,
+                1,
+                0,
+                &snap,
+                None,
+                LiquidationPhase::Active,
+                &[pos],
+                &[],
+                &cfg,
+                &m,
+                &book,
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(
+                plan.outcome,
+                CloseoutOutcome::TargetMet,
+                "{} b={budget}",
+                row.label
+            );
+            let closed: u64 = close_orders(&scratch).iter().map(|o| o.2).sum();
+            assert!(
+                closed >= row.ref_lots,
+                "{} b={budget} under-closed {closed} < {}",
+                row.label,
+                row.ref_lots
+            );
+            assert!(
+                closed <= prev_lots,
+                "{} non-monotone budget sweep: b={budget} closed={closed} > prev={prev_lots}",
+                row.label
+            );
+            let max_allowed = (u128::from(row.ref_lots) * 125) / 100;
+            assert!(
+                u128::from(closed) <= max_allowed,
+                "{} b={budget} ratio too high: closed={closed} > {max_allowed} (ref={})",
+                row.label,
+                row.ref_lots
+            );
+            if budget == 1_000_000 {
+                assert_eq!(
+                    closed, row.ref_lots,
+                    "{} at 1M budget should hit exact ref",
+                    row.label
+                );
+            }
+            prev_lots = closed;
+        }
+    }
+}
+
+#[test]
+fn issue_76_r9_3_c1w_4716_and_never_curing_upper_sampling() {
+    let mut scratch = LiquidationScratch::default();
+
+    // 1. C1w iter 4716: non-monotone interior cure window (246_875..=279_517) on level 1
+    // where close_cap (279_522) does NOT cure -> reserved upper-window sampling finds cure
+    // across all budgets [32, 64, 128, 256, 512] with zero BudgetExhausted stalls.
+    let m_c1w = linear_model(2, 4, 100);
+    let pos_c1w = make_pos(1, 363_657, 677_501, 1, 100_000, 1, 0, &m_c1w);
+    let snap_c1w = AccountSnapshot::new(
+        1_000_000_000_000,
+        49_271,
+        49_271,
+        pos_c1w.initial_margin,
+        pos_c1w.maintenance_margin,
+    );
+    let book_c1w = MapBook::sell_only(vec![(
+        1,
+        vec![
+            lvl(664_285, 279_522),
+            lvl(664_284, 202_134),
+            lvl(664_284, 136_457),
+        ],
+    )]);
+    for budget in [32_u32, 64, 128, 256, 512] {
+        let cfg = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            5,
+            100,
+            5,
+            10_000,
+            budget,
+        );
+        let plan = plan_closeout_for_phase_with_scratch(
+            4716,
+            7,
+            1,
+            0,
+            &snap_c1w,
+            None,
+            LiquidationPhase::Active,
+            &[pos_c1w],
+            &[],
+            &cfg,
+            &m_c1w,
+            &book_c1w,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.outcome,
+            CloseoutOutcome::TargetMet,
+            "C1w 4716 b={budget} stalled"
+        );
+        let orders = close_orders(&scratch);
+        assert_eq!(orders.len(), 1, "C1w 4716 b={budget}");
+        let closed = orders[0].2;
+        assert!(
+            (246_875..=279_517).contains(&closed),
+            "C1w 4716 b={budget} closed={closed} outside interior cure range"
+        );
+    }
+
+    // 2. Non-monotone never-curing level (upper == close_cap, best_verified_k == None,
+    // zero cures in 1..=close_cap): upper-window sampling MUST NEVER produce false TargetMet.
+    let m_never = linear_model(1, 2, 100);
+    let pos_never = make_pos(10, 10_000_000, 1_000_000, 1, 1_000_000, 1, 0, &m_never);
+    let snap_never = AccountSnapshot::new(
+        1_000_000_000_000,
+        pos_never.maintenance_margin - 2,
+        pos_never.maintenance_margin - 2,
+        pos_never.initial_margin,
+        pos_never.maintenance_margin,
+    );
+    let book_never = MapBook::sell_only(vec![(10, vec![lvl(992_681, 2_630_000)])]);
+    for budget in [32_u32, 64, 128, 256] {
+        let cfg = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            5,
+            100,
+            27,
+            10_000,
+            budget,
+        );
+        let plan = plan_closeout_for_phase_with_scratch(
+            8442,
+            7,
+            1,
+            0,
+            &snap_never,
+            None,
+            LiquidationPhase::Active,
+            &[pos_never],
+            &[],
+            &cfg,
+            &m_never,
+            &book_never,
+            &mut scratch,
+        )
+        .unwrap();
+        if budget <= 64 {
+            assert_eq!(
+                plan.outcome,
+                CloseoutOutcome::BudgetExhausted,
+                "never-curing b={budget} must return BudgetExhausted"
+            );
+            assert_eq!(plan.intents_count, 0);
+        } else {
+            assert_eq!(
+                plan.outcome,
+                CloseoutOutcome::PartialCloseout,
+                "never-curing b={budget} completes walk and returns PartialCloseout"
+            );
+            assert_eq!(close_orders(&scratch), vec![(10, true, 2_630_000, 992_681)]);
+        }
+    }
+
+    // 3. Fractional-mark non-monotone never-curing level (Initial target, E4s-style)
+    // where upper == close_cap and eval_cap fails: never returns false TargetMet.
+    let m_frac_never = linear_model(27, 54, 10_000);
+    let pos_frac_never = make_pos(1, 1_896, 813_928, 1, 10_000, 3, 0, &m_frac_never);
+    let snap_frac_never = AccountSnapshot::new(
+        1_250,
+        1_250,
+        1_250,
+        pos_frac_never.initial_margin,
+        pos_frac_never.maintenance_margin,
+    );
+    let book_frac_never = MapBook::sell_only(vec![(1, vec![lvl(813_929, 1_009)])]);
+    for budget in [32_u32, 64, 128, 256, 512] {
+        let cfg = cfg_with(sweep(CloseoutTarget::Initial), 5, 100, 27, 10_000, budget);
+        let plan = plan_closeout_for_phase_with_scratch(
+            8443,
+            7,
+            1,
+            0,
+            &snap_frac_never,
+            None,
+            LiquidationPhase::Active,
+            &[pos_frac_never],
+            &[],
+            &cfg,
+            &m_frac_never,
+            &book_frac_never,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_ne!(
+            plan.outcome,
+            CloseoutOutcome::TargetMet,
+            "frac never-curing b={budget} must never return false TargetMet"
+        );
+    }
 }

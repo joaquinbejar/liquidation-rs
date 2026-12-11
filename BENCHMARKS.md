@@ -1,6 +1,6 @@
 # Benchmarks (`liquidation-rs`)
 
-This document tracks latency and throughput baselines for `liquidation-rs` at `v0.4.0` (including `#44`, `#76`, `#79`, `#85`, `#88`, `#93`, `#94`, `#95`, `#96`, `#100`, and `#101`), documents benchmark methodology, and records honest status against design targets.
+This document tracks latency and throughput baselines for `liquidation-rs` at `v0.4.0` (including `#44`, `#76`, `#79`, `#85`, `#88`, `#93`, `#94`, `#95`, `#96`, `#100`, `#101`, and `#103`), documents benchmark methodology, and records honest status against design targets.
 
 ## Environment & Profile
 
@@ -20,7 +20,7 @@ cargo bench --all-features --bench core_bench
 make alloc-test
 ```
 
-## Results (`v0.4.0`, `R12` closeout + `ProRata`, `Apple M5 Max`, `--all-features`)
+## Results (`v0.4.0`, `R13` closeout + `ProRata`, `Apple M5 Max`, `--all-features`)
 
 ### Per-Batch Mean Latency & Sustained Throughput (`throughput_bench`)
 
@@ -48,15 +48,17 @@ make alloc-test
 | `flat_sweep_64pos_partial` | 4 | 6520.75 | 6562.50 | 6729.25 | 8989.50 | 6529.97 | 0.15 M ops/s |
 | `waterfall_long_interval_nonmonotone` | 1024 | 498.13 | 504.88 | 510.58 | 517.42 | 498.80 | 2.00 M ops/s |
 | `stepped_book_sweep_5pos_10lvl_gapped_not_guaranteed` | 16 | 1908.88 | 1937.50 | 1997.38 | 2572.94 | 1914.08 | 0.52 M ops/s |
-| `stepped_book_sweep_affine_band_2m_fractional` | 64 | 520.84 | 527.34 | 539.72 | 657.55 | 521.84 | 1.91 M ops/s |
-| `stepped_book_sweep_affine_band_pos_slope_jitter_scan` | 64 | 552.09 | 560.55 | 578.12 | 730.47 | 553.54 | 1.81 M ops/s |
-| `stepped_book_sweep_affine_band_pos_slope_jitter_scan_budget32` | 64 | 551.42 | 557.28 | 569.66 | 721.34 | 552.02 | 1.81 M ops/s |
-| `stepped_book_sweep_affine_band_c4_1m_budget32` | 64 | 1906.25 | 1926.44 | 2004.56 | 2162.75 | 1909.47 | 0.52 M ops/s |
-| `stepped_book_sweep_affine_band_c4_1m_budget1024` | 64 | 5091.80 | 5156.25 | 5216.14 | 5371.09 | 5097.70 | 0.20 M ops/s |
-| `stepped_book_sweep_affine_band_c7_1m_never_curing_budget32` | 64 | 349.61 | 352.86 | 362.62 | 505.22 | 349.96 | 2.85 M ops/s |
-| `stepped_book_sweep_affine_band_c8_favorable_1m_budget1e6` | 64 | 494.14 | 500.00 | 511.08 | 663.42 | 495.23 | 2.02 M ops/s |
-| `stepped_book_sweep_affine_band_c11_favorable_1e9_1m_budget1e6` | 64 | 500.66 | 505.20 | 514.97 | 641.28 | 501.46 | 1.99 M ops/s |
-| `stepped_book_sweep_affine_band_n8_1_fractional_mark_scan` | 1 | 231917.00 | 234750.00 | 236417.00 | 241083.00 | 230236.85 | 0.00 M ops/s |
+| `stepped_book_sweep_affine_band_2m_fractional` | 64 | 525.39 | 543.62 | 752.59 | 6580.08 | 546.98 | 1.83 M ops/s |
+| `stepped_book_sweep_affine_band_pos_slope_jitter_scan` | 64 | 557.94 | 602.86 | 724.61 | 1231.77 | 565.61 | 1.77 M ops/s |
+| `stepped_book_sweep_affine_band_pos_slope_jitter_scan_budget32` | 64 | 561.20 | 573.56 | 598.30 | 1665.36 | 565.98 | 1.77 M ops/s |
+| `stepped_book_sweep_affine_band_c4_1m_budget32` | 64 | 2049.48 | 2102.86 | 2205.73 | 2708.98 | 2053.78 | 0.49 M ops/s |
+| `stepped_book_sweep_affine_band_c4_1m_budget1024` | 64 | 4903.00 | 5113.28 | 6131.52 | 7351.56 | 4939.40 | 0.20 M ops/s |
+| `stepped_book_sweep_affine_band_c7_1m_never_curing_budget32` | 64 | 348.95 | 361.33 | 365.88 | 495.44 | 350.80 | 2.85 M ops/s |
+| `stepped_book_sweep_affine_band_c8_favorable_1m_budget1e6` | 64 | 505.86 | 542.97 | 610.67 | 737.62 | 509.56 | 1.96 M ops/s |
+| `stepped_book_sweep_affine_band_c11_favorable_1e9_1m_budget1e6` | 64 | 505.20 | 694.66 | 820.97 | 1358.06 | 531.24 | 1.88 M ops/s |
+| `stepped_book_sweep_affine_band_n8_1_fractional_mark_scan` | 64 | 599.61 | 652.98 | 842.45 | 2502.61 | 613.87 | 1.63 M ops/s |
+| `stepped_book_sweep_affine_band_r9_1_fractional_1e9_7_budget1e6` | 64 | 602.22 | 656.25 | 708.98 | 824.22 | 608.02 | 1.64 M ops/s |
+| `stepped_book_sweep_affine_band_n8_1_hoisted_adverse_scan` | 1 | 43584.00 | 44125.00 | 47000.00 | 56667.00 | 40647.17 | 0.02 M ops/s |
 | `insurance_fund_set_earmark_4096` | 4096 | 5.85 | 5.88 | 6.08 | 15.02 | 5.88 | 170.04 M ops/s |
 | `insurance_fund_apply_draw_rolling_4096` | 4096 | 42.54 | 43.00 | 43.54 | 46.33 | 42.58 | 23.48 M ops/s |
 | `insurance_fund_set_earmark_6144_load_075` | 4096 | 6.69 | 6.90 | 8.17 | 17.75 | 6.67 | 149.86 M ops/s |
@@ -77,7 +79,7 @@ make alloc-test
 | `cascade_interior_zero_levels_0` | 1 | 4916.00 | 5042.00 | 5250.00 | 5333.00 | 4921.66 | 0.20 M ops/s |
 | `cascade_interior_zero_levels_10000` | 1 | 7333.00 | 7584.00 | 11292.00 | 14917.00 | 7416.05 | 0.13 M ops/s |
 
-### Criterion Microbenchmarks (`core_bench`, `v0.4.0`, `R12`, `Apple M5 Max`, `--all-features`)
+### Criterion Microbenchmarks (`core_bench`, `v0.4.0`, `R13` closeout rows refreshed, `Apple M5 Max`, `--all-features`)
 
 | Benchmark | Point Estimate | 95% Confidence Interval |
 |---|---:|---|
@@ -106,15 +108,17 @@ make alloc-test
 | `cascade_interior_zero_levels_0` | **4.8428 µs** | `[4.8340 µs, 4.8543 µs]` |
 | `cascade_interior_zero_levels_10000` | **7.5758 µs** | `[7.2820 µs, 8.0069 µs]` |
 | `stepped_book_sweep_5pos_10lvl_gapped_not_guaranteed` | **1.8989 µs** | `[1.8970 µs, 1.9014 µs]` |
-| `stepped_book_sweep_affine_band_2m_fractional` | **518.33 ns** | `[517.43 ns, 519.35 ns]` |
-| `stepped_book_sweep_affine_band_pos_slope_jitter_scan` | **558.62 ns** | `[545.99 ns, 576.83 ns]` |
-| `stepped_book_sweep_affine_band_pos_slope_jitter_scan_budget32` | **543.97 ns** | `[542.39 ns, 546.07 ns]` |
-| `stepped_book_sweep_affine_band_c4_1m_budget32` | **1.8773 µs** | `[1.8704 µs, 1.8840 µs]` |
-| `stepped_book_sweep_affine_band_c4_1m_budget1024` | **5.0058 µs** | `[4.9812 µs, 5.0342 µs]` |
-| `stepped_book_sweep_affine_band_c7_1m_never_curing_budget32` | **333.38 ns** | `[332.15 ns, 334.89 ns]` |
-| `stepped_book_sweep_affine_band_c8_favorable_1m_budget1e6` | **470.40 ns** | `[469.10 ns, 471.90 ns]` |
-| `stepped_book_sweep_affine_band_c11_favorable_1e9_1m_budget1e6` | **478.16 ns** | `[476.41 ns, 480.06 ns]` |
-| `stepped_book_sweep_affine_band_n8_1_fractional_mark_scan` | **230.77 µs** | `[228.49 µs, 233.74 µs]` |
+| `stepped_book_sweep_affine_band_2m_fractional` | **557.05 ns** | `[548.29 ns, 567.01 ns]` |
+| `stepped_book_sweep_affine_band_pos_slope_jitter_scan` | **580.70 ns** | `[580.20 ns, 581.19 ns]` |
+| `stepped_book_sweep_affine_band_pos_slope_jitter_scan_budget32` | **581.65 ns** | `[579.50 ns, 585.53 ns]` |
+| `stepped_book_sweep_affine_band_c4_1m_budget32` | **2.2597 µs** | `[2.2484 µs, 2.2803 µs]` |
+| `stepped_book_sweep_affine_band_c4_1m_budget1024` | **5.7680 µs** | `[5.7585 µs, 5.7782 µs]` |
+| `stepped_book_sweep_affine_band_c7_1m_never_curing_budget32` | **360.36 ns** | `[351.14 ns, 372.11 ns]` |
+| `stepped_book_sweep_affine_band_c8_favorable_1m_budget1e6` | **498.23 ns** | `[496.24 ns, 500.39 ns]` |
+| `stepped_book_sweep_affine_band_c11_favorable_1e9_1m_budget1e6` | **581.16 ns** | `[559.79 ns, 609.14 ns]` |
+| `stepped_book_sweep_affine_band_n8_1_fractional_mark_scan` | **616.39 ns** | `[614.43 ns, 618.77 ns]` |
+| `stepped_book_sweep_affine_band_r9_1_fractional_1e9_7_budget1e6` | **622.61 ns** | `[621.55 ns, 623.93 ns]` |
+| `stepped_book_sweep_affine_band_n8_1_hoisted_adverse_scan` | **35.411 µs** | `[35.361 µs, 35.477 µs]` |
 | `insurance_fund_set_earmark_4096` | **7.6646 ns** | `[7.2016 ns, 8.2584 ns]` |
 | `insurance_fund_apply_draw_rolling_4096` | **40.126 ns** | `[39.893 ns, 40.376 ns]` |
 | `insurance_fund_set_earmark_6144_load_075` | **6.7118 ns** | `[6.6693 ns, 6.7656 ns]` |
@@ -186,12 +190,12 @@ cargo bench --all-features --bench core_bench -- pro_rata
      - `stepped_book_sweep_5pos_10lvl_full` asserts `PartialCloseout` and `50` intents; `stepped_book_sweep_5pos_10lvl_gapped_not_guaranteed` asserts `PartialCloseout`, `50` intents, and `evals_used == 0`; `flat_sweep_*` asserts `64`, `256`, `512`, and `262` intents.
      - `stepped_book_sweep_affine_band_2m_fractional` asserts a `SingleLegStepCertificate::AffineBand` with `margin_slope_num > 0 && cash_slope_num < 0`, `TargetMet`, `1` intent (`1_022` lots at `9_953`), `projected_cash == 89`, and `projected_collateral == 2_998_467`.
      - `stepped_book_sweep_affine_band_pos_slope_jitter_scan` (`max_search_evals = 2_048`) and `_budget32` (`max_search_evals = 32`) both assert `margin_slope_num > 0 && cash_slope_num > 0`, `TargetMet`, and `1` intent (`1_367` lots at `329`).
-     - `stepped_book_sweep_affine_band_c4_1m_budget32` and `_budget1024` assert `TargetMet` (`(2_632_600..=3_554_010)` lots at `budget = 32` — `3_471_200` lots, `<= 1.35x` ref, never whole-level — and exact `2_632_600` lots at `budget = 1_024` on `992_681`); `stepped_book_sweep_affine_band_c7_1m_never_curing_budget32` asserts `PartialCloseout`, `1_000_000` lots on `992_681`, and `evals_used == 0`; `stepped_book_sweep_affine_band_c8_favorable_1m_budget1e6` and `_c11_favorable_1e9_1m_budget1e6` assert `TargetMet`, exact `4_000_000` lots, and `evals_used <= 16` (`3` evals each); `stepped_book_sweep_affine_band_n8_1_fractional_mark_scan` asserts `TargetMet` and `evals_used >= 1_000` (`9,732` evals).
+     - `stepped_book_sweep_affine_band_c4_1m_budget32` and `_budget1024` assert `TargetMet` (`(2_632_600..=3_027_490)` lots at `budget = 32` — `2_916_900` lots, `1.108x <= 1.15x` ref, never whole-level — and exact `2_632_600` lots at `budget = 1_024` on `992_681`); `stepped_book_sweep_affine_band_c7_1m_never_curing_budget32` asserts `PartialCloseout`, `1_000_000` lots on `992_681`, and `evals_used == 0`; `stepped_book_sweep_affine_band_c8_favorable_1m_budget1e6` and `_c11_favorable_1e9_1m_budget1e6` assert `TargetMet`, exact `4_000_000` lots, and `evals_used <= 16` (`3` evals each); `stepped_book_sweep_affine_band_n8_1_fractional_mark_scan` asserts `TargetMet`, exact `20_001` lots, and `evals_used <= 32` (`4` evals); `stepped_book_sweep_affine_band_r9_1_fractional_1e9_7_budget1e6` (`mark = 1_000_000_007, 1/1e6, qty = 20_000_000`) asserts `TargetMet`, exact `3_000_001` lots, and `evals_used <= 16` (`4` evals); `stepped_book_sweep_affine_band_n8_1_hoisted_adverse_scan` asserts `TargetMet`, exact `4_004` lots, and `evals_used >= 1_000` (`1,233` evals).
      - `insurance_fund_set_earmark_*` and `insurance_fund_apply_draw_rolling_*` assert active earmarks, free balance, and `drawn == 1` across `E = 4,096` (`0.50` load), `E = 6,144` (`0.75` load), `E = 49,152` (`0.75` load), and `E = 786,432` (`0.75` load, `1,048,576` slots); `insurance_fund_consecutive_home_40k_set_release` asserts `hash_seed() == 0`, live consecutive-run earmark preservation, and `set_earmark`/`release_earmark` round-trip; `insurance_fund_absent_honest_bucket_10k_overflow` / `insurance_fund_present_overflow_10k` assert `0` on `4,096` non-colliding absent IDs and `42` on spilled `OverflowTree` keys.
      - `waterfall_long_interval_nonmonotone` asserts `intents_emitted == 1` and `net_collateral_gain == 3`; `waterfall_credited_collateral_10lvl` and `waterfall_credited_collateral_10lvl_distinct_prices` assert `level_proceeds` crossing (`0` at `4,998` lots, `1` at `4,999` lots), `intents_emitted == 0`, and `net_collateral_gain == 0`.
      - `cascade_simulator_500_accounts` asserts `accounts_liquidated == 275` and `rounds_to_converge == 3`; `cascade_simulator_multi_round_1000_accounts` asserts `accounts_liquidated == 500` and `rounds_to_converge == 501`; `cascade_full_replenish_deep_then_shallow_*` assert `accounts_liquidated == 201` and `rounds_to_converge == 202`; `cascade_interior_zero_levels_{0,10000}` assert `accounts_liquidated == 200` and `rounds_to_converge == 201`.
 3. **Key algorithmic complexity & Wave-1 optimizations present at `9b32acb`**:
-   - **Probe-first + shrink-only `AffineBand` refinement, hoisted `AffineBreakContext`, & `O(log D)` Euclidean net-breakpoint solver (`#76`, `#43`, `#94`, `#95`, `#96`, `#100`, `#101`)**: `PerPositionLinearModel` provides additive running margin tracking, position-indexed `SingleLegCloseAtIndex` hooks (including blanket `&M` / `Box<M>` delegation), `exact_single_leg_cure_bounds` (returning `None` immediately for provably never-curing levels such as `c7` in `0` evals), `supports_next_margin_drop() -> true`, `next_margin_drop_k`, and `single_leg_linear_margin_rate`. `solve_affine_band_level` probes `k0` / `k_cert` up front (and runs sound shrink-only midpoint probes on wide windows without ever discarding `[k, mid]` on failure, keeping `#94` non-monotone soundness 100% intact while eliminating `#100` whole-level over-closes), hoists per-level PnL/margin constants and incremental PnL remainder into `AffineBreakContext` (`#101`, skipping `next_margin_drop_k` when `margin_drop_per_lot >= 1` for **`23.7–23.8 ns/lot`** on `N8-1`), and uses an `O(log D)` Euclidean modular-range solver (`min_k_with_mod_in_range`) inside constant-PnL favourable plateaus (`#96` `R8-2`, cutting both `C8` and `C11` to **`3` evals / `470–501 ns`**). Models where `supports_next_margin_drop()` is `false` step `k + 1` on margin without unsound pruning. `BoundedStep` continues to skip provably non-increasing gapped levels with `0` search evals (**1.90–1.91 µs**).
+   - **Generalized Euclidean plateau solver (`e_mod_cd != 0`), budget-monotone shrink bisection, reserved upper-window sampling, & hoisted `AffineBreakContext` (`#76`, `#43`, `#94`, `#95`, `#96`, `#100`, `#101`, `#103`)**: `PerPositionLinearModel` provides additive running margin tracking, position-indexed `SingleLegCloseAtIndex` hooks (including blanket `&M` / `Box<M>` delegation), `exact_single_leg_cure_bounds` (returning `None` immediately for provably never-curing levels such as `c7` in `0` evals), `supports_next_margin_drop() -> true`, `next_margin_drop_k`, and `single_leg_linear_margin_rate`. `solve_affine_band_level` probes `k0` / `k_cert` up front, runs budget-monotone Phase 1 walk + Phase 2 reserved shrink-only bisection (`shrink_reserve` bounded by `rem / 2` and `O(log span)`, skipping `mid <= k_reached` in `0` evals) when a verified cure exists (`c4` budget-32 drops to `2_916_900` = `1.108x` ref), reserves up to `8` upper-window dyadic samples when `best_verified_k.is_none()` and `upper == close_cap` (`#76` `R9-3`, curing `C1w iter 4716` across all budgets without false `TargetMet` on never-curing levels), hoists per-level PnL/margin constants into `AffineBreakContext` (`#101`, skipping `next_margin_drop_k` when `margin_drop_per_lot >= 1` for **`~28.7 ns/eval`** (`35.4 µs / 1,233` evals) on non-Euclid adverse `n8_1_hoisted_adverse_scan`), and generalizes the `O(log D)` Euclidean modular-range solver (`min_k_with_mod_in_range` modulo `c_d * d_raw`) to fractional marks (`e_mod_cd != 0`, cutting both `N8-1` and `R9-1` `1_000_000_007` to **`4` evals / `608–623 ns`**, a **`>370x`–`25,000x`** speedup over lot-by-lot walking). Models where `supports_next_margin_drop()` is `false` step `k + 1` on margin without unsound pruning. `BoundedStep` continues to skip provably non-increasing gapped levels with `0` search evals (**1.89–1.91 µs**).
    - **2-choice 8-slot bucket `InsuranceFund` with per-bucket `overflow_count` gating (`#44`, `#88`)**: Replaces Robin Hood probing and backward-shift deletion with 2-choice fixed-size 8-slot buckets (`O(1)` worst-case primary lookup and in-bucket swap-remove, zero inter-bucket displacement chains, zero full-table rehashes) plus an arena-backed AVL `OverflowTree` (`O(log K)` per-bucket overflow descent gated strictly on `b1.overflow_count > 0`). Consecutive-home 40,000-ID head churn stays `O(1)` at **11.11–11.82 ns**, absent lookups on non-colliding buckets skip the `10,000`-node `OverflowTree` completely in **7.40–10.29 ns** (`O(1)`) vs **50.23–55.34 ns** (`O(log K)`) for present overflow keys, and load-`0.75` rolling `apply_draw` + `set_earmark` improves to **43.91–67.55 ns** batch p50 (`44.99–73.56 ns` Criterion) up to `1,048,576` primary slots.
    - **Exact `O(log D)` Stage-2 waterfall & monotone price-bound cache**: `plan_collateral_waterfall` uses an `O(log D)` Euclidean first-crossing solver (**498–501 ns** on a 10M-lot non-monotone interval) and caches per-asset `(best_no_pos_col_price_ticks, no_pos_col_max_k)` bounds across both identical-price (**291–296 ns**) and distinct descending-price (**299–300 ns**) thin levels.
    - **Geometric chunk ADL selection & compact ranking keys**: `plan_adl_with_scratch` precomputes compact `(tier, num, den, account_id)` keys and expands selection with geometric chunk doubling (`plan_adl_1000_all_needed`: **51.73–53.81 µs**).
