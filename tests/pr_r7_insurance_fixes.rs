@@ -1,6 +1,7 @@
-//! Regression tests for Round 7 insurance fixes:
-//! - Issue #44 (R4-P2): Deterministic seed rotation and rehash when probe steps exceed 64,
-//!   bounding adversarial `hash_account` collisions (for seed 0 or a leaked custom seed) to O(1).
+//! Regression tests for Round 7 insurance fixes (updated for Round 8 Robin Hood + AVL overflow):
+//! - Issue #44 (R4-P2 / R5-P2): Adversarial `hash_account` collisions (for seed 0 or a leaked
+//!   custom seed) are bounded without `hash_seed` rotation or full-table rehashes via Robin Hood
+//!   probing + deterministic arena AVL overflow tree.
 //! - Issue #67 (N4-1): Fixed 4-field `InsuranceFund` serialization so non-self-describing
 //!   sequential binary formats (bincode/postcard-style) round-trip for `hash_seed == 0`
 //!   standalone and embedded in structs/tuples without trailing-field misalignment.
@@ -121,26 +122,26 @@ fn issue_44_r4_p2_colliding_ids_for_seed_zero_and_known_seed_stay_o1() {
     // 2. Preallocated default-seed fund attacked with 2-round inverse IDs for seed 0.
     let mut cap_zero_fund = InsuranceFund::with_capacity(initial_balance, count).unwrap();
     let cap_zero_elapsed = exercise_fund_ops(&mut cap_zero_fund, &ids_seed_0, initial_balance);
-    assert_ne!(
+    assert_eq!(
         cap_zero_fund.hash_seed(),
         0,
-        "excessive probe cluster must rotate hash_seed away from 0"
+        "hash_seed must remain immutable under collision overflow"
     );
 
     // 3. Zero-capacity dynamic-growth default-seed fund attacked with 2-round inverse IDs for seed 0.
     let mut dyn_zero_fund =
         InsuranceFund::new(initial_balance, InsuranceFundConfig::default()).unwrap();
     let dyn_zero_elapsed = exercise_fund_ops(&mut dyn_zero_fund, &ids_seed_0, initial_balance);
-    assert_ne!(dyn_zero_fund.hash_seed(), 0);
+    assert_eq!(dyn_zero_fund.hash_seed(), 0);
 
     // 4. Custom-seeded fund attacked with IDs crafted for that leaked custom_seed.
     let mut leaked_seed_fund =
         InsuranceFund::with_hash_seed(initial_balance, count, custom_seed).unwrap();
     let leaked_elapsed = exercise_fund_ops(&mut leaked_seed_fund, &ids_custom, initial_balance);
-    assert_ne!(
+    assert_eq!(
         leaked_seed_fund.hash_seed(),
         custom_seed,
-        "excessive probe cluster must rotate leaked custom seed"
+        "custom hash_seed must remain immutable under collision overflow"
     );
 
     // O(E^2) clustering took >250ms-1.3s at 20k-40k; O(1) with bounded probes runs in a few ms.
@@ -622,19 +623,19 @@ mod binary_serde_tests {
     }
 
     #[test]
-    fn issue_44_and_67_rotated_seed_roundtrips_through_binary_serde() {
+    fn issue_44_and_67_overflow_entries_roundtrip_through_binary_serde_with_immutable_seed() {
         let count = 200_usize;
         let ids = super::colliding_ids_for_seed(count, 0);
         let mut fund = InsuranceFund::with_capacity(100_000, count).unwrap();
         for (i, &id) in ids.iter().enumerate() {
             fund.set_earmark(id, 100, i as u64).unwrap();
         }
-        assert_ne!(fund.hash_seed(), 0);
+        assert_eq!(fund.hash_seed(), 0);
 
         let bytes = BinSerializer::to_bytes(&fund).unwrap();
         let roundtrip: InsuranceFund = BinDeserializer::from_bytes(&bytes).unwrap();
         assert_eq!(roundtrip, fund);
-        assert_eq!(roundtrip.hash_seed(), fund.hash_seed());
+        assert_eq!(roundtrip.hash_seed(), 0);
         for &id in &ids {
             assert_eq!(roundtrip.earmark_of(id), 100);
         }
