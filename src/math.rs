@@ -127,84 +127,147 @@ impl U256 {
         Some(Self { lo: low.lo, hi })
     }
 
-    /// Shifts left by `1` bit, returning the shifted-out MSB (`bool`).
+    /// Normalized Knuth Algorithm D for 3-limb (`N = 3`) and 4-limb (`N = 4`) divisors
+    /// over 64-bit limbs. Caller must guarantee `self >= d` and `d[N - 1] != 0`
+    /// (and `d[3] == 0` when `N = 3`).
     #[inline]
-    const fn shl1_with_carry(self) -> (Self, bool) {
-        let msb = (self.hi >> 127) != 0;
-        let hi = (self.hi << 1) | (self.lo >> 127);
-        let lo = self.lo << 1;
-        (Self { lo, hi }, msb)
-    }
+    fn div_rem_knuth_wide<const N: usize>(n: [u64; 4], d: [u64; 4]) -> (Self, Self) {
+        const BASE64: u128 = 1_u128 << 64;
 
-    /// Returns bit index `idx` (`0..256`) counted from LSB.
-    #[inline]
-    const fn bit(self, idx: u32) -> bool {
-        if idx < 128 {
-            ((self.lo >> idx) & 1) != 0
+        let s = d[N - 1].leading_zeros();
+        let mut vn = [0_u64; 4];
+        let mut u = [0_u64; 5];
+        if s == 0 {
+            vn = d;
+            u[0] = n[0];
+            u[1] = n[1];
+            u[2] = n[2];
+            u[3] = n[3];
         } else {
-            ((self.hi >> (idx - 128)) & 1) != 0
+            let rs = 64 - s;
+            vn[0] = d[0] << s;
+            vn[1] = (d[1] << s) | (d[0] >> rs);
+            vn[2] = (d[2] << s) | (d[1] >> rs);
+            if N == 4 {
+                vn[3] = (d[3] << s) | (d[2] >> rs);
+            }
+            u[0] = n[0] << s;
+            u[1] = (n[1] << s) | (n[0] >> rs);
+            u[2] = (n[2] << s) | (n[1] >> rs);
+            u[3] = (n[3] << s) | (n[2] >> rs);
+            u[4] = n[3] >> rs;
         }
-    }
 
-    /// Sets bit `0` (LSB) to `1`.
-    #[inline]
-    const fn set_lsb(self) -> Self {
-        Self {
-            lo: self.lo | 1,
-            hi: self.hi,
+        let v1 = u128::from(vn[N - 1]);
+        let v2 = u128::from(vn[N - 2]);
+        let m = usize::from(N == 3 && n[3] != 0);
+        let mut q = [0_u64; 2];
+
+        for j in (0..=m).rev() {
+            let dividend_hi = (u128::from(u[j + N]) << 64) | u128::from(u[j + N - 1]);
+            let u_next = u128::from(u[j + N - 2]);
+            let mut qhat = dividend_hi / v1;
+            let mut rhat = dividend_hi - qhat * v1;
+            if qhat >= BASE64 {
+                qhat = BASE64 - 1;
+                rhat = dividend_hi - qhat * v1;
+            }
+            while rhat < BASE64 && qhat * v2 > ((rhat << 64) | u_next) {
+                qhat -= 1;
+                rhat += v1;
+            }
+
+            let mut mul_carry = 0_u128;
+            let mut sub_borrow = 0_u64;
+            for i in 0..N {
+                let prod = qhat * u128::from(vn[i]) + mul_carry;
+                let p_lo = prod as u64;
+                mul_carry = prod >> 64;
+
+                let (d1, b1) = u[j + i].overflowing_sub(p_lo);
+                let (d2, b2) = d1.overflowing_sub(sub_borrow);
+                u[j + i] = d2;
+                sub_borrow = u64::from(b1 || b2);
+            }
+            let (d1, b1) = u[j + N].overflowing_sub(mul_carry as u64);
+            let (d2, b2) = d1.overflowing_sub(sub_borrow);
+            u[j + N] = d2;
+
+            if b1 || b2 {
+                qhat -= 1;
+                let mut carry = 0_u64;
+                for i in 0..N {
+                    let (s1, c1) = u[j + i].overflowing_add(vn[i]);
+                    let (s2, c2) = s1.overflowing_add(carry);
+                    u[j + i] = s2;
+                    carry = u64::from(c1 || c2);
+                }
+                u[j + N] = u[j + N].wrapping_add(carry);
+            }
+            q[j] = qhat as u64;
         }
-    }
 
-    /// Number of leading zero bits in the 256-bit representation.
-    #[inline]
-    const fn leading_zeros(self) -> u32 {
-        if self.hi != 0 {
-            self.hi.leading_zeros()
+        let mut r = [0_u64; 4];
+        if s == 0 {
+            r[..N].copy_from_slice(&u[..N]);
         } else {
-            128 + self.lo.leading_zeros()
+            let ls = 64 - s;
+            for i in 0..(N - 1) {
+                r[i] = (u[i] >> s) | (u[i + 1] << ls);
+            }
+            r[N - 1] = u[N - 1] >> s;
         }
+
+        let quo = Self {
+            lo: (u128::from(q[1]) << 64) | u128::from(q[0]),
+            hi: 0,
+        };
+        let rem = Self {
+            lo: (u128::from(r[1]) << 64) | u128::from(r[0]),
+            hi: (u128::from(r[3]) << 64) | u128::from(r[2]),
+        };
+        (quo, rem)
     }
 
     /// Exact 256-by-256 unsigned division with remainder (`n = q * d + r`, `0 <= r < d`).
     ///
+    /// Delegates `d.hi == 0` to [`Self::div_rem_u128`], and uses normalized Knuth
+    /// Algorithm D over 64-bit limbs for 3-limb and 4-limb divisors (`d.hi != 0`).
+    ///
     /// # Errors
     /// Returns [`LiquidationError::DivisionByZero`] if `d == 0`.
+    #[inline]
     pub fn div_rem_u256(self, d: Self) -> Result<(Self, Self), LiquidationError> {
         if d.is_zero() {
             return Err(LiquidationError::DivisionByZero);
         }
-        if self < d {
-            return Ok((Self::ZERO, self));
+        match self.cmp(&d) {
+            core::cmp::Ordering::Less => return Ok((Self::ZERO, self)),
+            core::cmp::Ordering::Equal => return Ok((Self::ONE, Self::ZERO)),
+            core::cmp::Ordering::Greater => {}
         }
         if d.hi == 0 {
             let (q, r) = self.div_rem_u128(d.lo)?;
             return Ok((q, Self::from_u128(r)));
         }
 
-        let mut q = Self::ZERO;
-        let mut r = Self::ZERO;
-        let mut bit_idx = 256_u32 - self.leading_zeros();
-        while bit_idx > 0 {
-            bit_idx -= 1;
-            let (shifted_r, carry) = r.shl1_with_carry();
-            r = if self.bit(bit_idx) {
-                shifted_r.set_lsb()
-            } else {
-                shifted_r
-            };
-            (q, _) = q.shl1_with_carry();
-            if carry || r >= d {
-                // When carry == true, r wrapped mod 2^256 so (2^256 + r) - d == r.wrapping_sub(d).
-                r = Self {
-                    lo: r.lo.wrapping_sub(d.lo),
-                    hi: r
-                        .hi
-                        .wrapping_sub(d.hi)
-                        .wrapping_sub(u128::from(r.lo < d.lo)),
-                };
-                q = q.set_lsb();
-            }
-        }
+        let n = [
+            self.lo as u64,
+            (self.lo >> 64) as u64,
+            self.hi as u64,
+            (self.hi >> 64) as u64,
+        ];
+        let d_limbs = [
+            d.lo as u64,
+            (d.lo >> 64) as u64,
+            d.hi as u64,
+            (d.hi >> 64) as u64,
+        ];
+        let (q, r) = if d_limbs[3] != 0 {
+            Self::div_rem_knuth_wide::<4>(n, d_limbs)
+        } else {
+            Self::div_rem_knuth_wide::<3>(n, d_limbs)
+        };
         Ok((q, r))
     }
 
