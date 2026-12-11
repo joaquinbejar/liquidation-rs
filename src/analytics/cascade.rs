@@ -729,16 +729,26 @@ fn consume_depth(
     (notional, vwap)
 }
 
-fn replenish_levels(levels: &mut [DepthCursor], rho: f64, cursor: &mut usize, dirty_end: usize) {
-    if rho == 0.0 || dirty_end == 0 {
+fn replenish_levels(
+    levels: &mut [DepthCursor],
+    rho: f64,
+    cursor: &mut usize,
+    dirty_end: &mut usize,
+) {
+    if rho == 0.0 || *dirty_end == 0 {
         return;
     }
-    for level in &mut levels[..dirty_end] {
+    let mut new_dirty_end = 0_usize;
+    for (idx, level) in levels[..*dirty_end].iter_mut().enumerate() {
         let consumed = level.initial_qty - level.remaining_qty;
         if consumed > 0.0 {
             level.remaining_qty += rho * consumed;
+            if level.remaining_qty < level.initial_qty {
+                new_dirty_end = idx + 1;
+            }
         }
     }
+    *dirty_end = new_dirty_end;
     *cursor = 0;
 }
 
@@ -1180,13 +1190,13 @@ pub fn simulate_cascade(
             &mut bid_book,
             book.replenishment_rate,
             &mut bid_cursor,
-            bid_dirty_end,
+            &mut bid_dirty_end,
         );
         replenish_levels(
             &mut ask_book,
             book.replenishment_rate,
             &mut ask_cursor,
-            ask_dirty_end,
+            &mut ask_dirty_end,
         );
 
         if !current_mark.is_finite() {
@@ -1215,4 +1225,168 @@ pub fn simulate_cascade(
         rounds_to_converge: per_round_trace.len(),
         per_round_trace,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replenish_levels_resets_and_shrinks_dirty_end() {
+        // 1. Full replenishment (rho = 1.0) resets dirty_end to 0 and restores all touched levels.
+        let mut full_levels = vec![
+            DepthCursor {
+                price: 100.0,
+                initial_qty: 10.0,
+                remaining_qty: 0.0,
+            },
+            DepthCursor {
+                price: 99.0,
+                initial_qty: 10.0,
+                remaining_qty: 2.5,
+            },
+            DepthCursor {
+                price: 98.0,
+                initial_qty: 10.0,
+                remaining_qty: 10.0,
+            },
+            DepthCursor {
+                price: 97.0,
+                initial_qty: 10.0,
+                remaining_qty: 4.0,
+            },
+            DepthCursor {
+                price: 96.0,
+                initial_qty: 10.0,
+                remaining_qty: 10.0,
+            },
+        ];
+        let mut cursor = 3_usize;
+        let mut dirty_end = 4_usize;
+        replenish_levels(&mut full_levels, 1.0, &mut cursor, &mut dirty_end);
+        assert_eq!(dirty_end, 0);
+        assert_eq!(cursor, 0);
+        for level in &full_levels {
+            assert_eq!(level.remaining_qty.to_bits(), level.initial_qty.to_bits());
+        }
+
+        // Calling again with dirty_end == 0 is a no-op.
+        cursor = 1;
+        replenish_levels(&mut full_levels, 1.0, &mut cursor, &mut dirty_end);
+        assert_eq!(dirty_end, 0);
+        assert_eq!(cursor, 1);
+
+        // 2. Partial replenishment shrinks dirty_end to highest index still < initial_qty.
+        let mut partial_levels = vec![
+            DepthCursor {
+                price: 100.0,
+                initial_qty: 100.0,
+                remaining_qty: 50.0,
+            },
+            DepthCursor {
+                price: 99.0,
+                initial_qty: 100.0,
+                remaining_qty: 100.0,
+            },
+            DepthCursor {
+                price: 98.0,
+                initial_qty: 100.0,
+                remaining_qty: 20.0,
+            },
+            DepthCursor {
+                price: 97.0,
+                initial_qty: 100.0,
+                remaining_qty: 100.0,
+            },
+            DepthCursor {
+                price: 96.0,
+                initial_qty: 100.0,
+                remaining_qty: 100.0,
+            },
+        ];
+        let mut partial_cursor = 2_usize;
+        let mut partial_dirty_end = 4_usize;
+        replenish_levels(
+            &mut partial_levels,
+            0.5,
+            &mut partial_cursor,
+            &mut partial_dirty_end,
+        );
+        assert_eq!(partial_dirty_end, 3);
+        assert_eq!(partial_cursor, 0);
+        assert_eq!(partial_levels[0].remaining_qty, 75.0);
+        assert_eq!(partial_levels[1].remaining_qty, 100.0);
+        assert_eq!(partial_levels[2].remaining_qty, 60.0);
+        assert_eq!(partial_levels[3].remaining_qty, 100.0);
+
+        // Zero replenishment leaves dirty_end and cursor intact.
+        partial_cursor = 2;
+        replenish_levels(
+            &mut partial_levels,
+            0.0,
+            &mut partial_cursor,
+            &mut partial_dirty_end,
+        );
+        assert_eq!(partial_dirty_end, 3);
+        assert_eq!(partial_cursor, 2);
+
+        // 3. IEEE-754 1-ULP tie cases at rho = 1.0:
+        // Case A: initial_qty = 1.0 + EPSILON, remaining_qty = EPSILON / 2.0
+        // Round 1: consumed = 1.0 (tie to even), remaining_qty = 1.0 (< initial_qty by 1 ULP).
+        // Round 2: consumed = EPSILON, remaining_qty = initial_qty, dirty_end resets to 0.
+        let mut tie_plus = [DepthCursor {
+            price: 100.0,
+            initial_qty: 1.0 + f64::EPSILON,
+            remaining_qty: f64::EPSILON / 2.0,
+        }];
+        let mut tie_cursor = 1_usize;
+        let mut tie_dirty = 1_usize;
+        replenish_levels(&mut tie_plus, 1.0, &mut tie_cursor, &mut tie_dirty);
+        assert_eq!(tie_cursor, 0);
+        assert!(tie_plus[0].remaining_qty < tie_plus[0].initial_qty);
+        assert_eq!(tie_dirty, 1);
+        replenish_levels(&mut tie_plus, 1.0, &mut tie_cursor, &mut tie_dirty);
+        assert_eq!(
+            tie_plus[0].remaining_qty.to_bits(),
+            tie_plus[0].initial_qty.to_bits()
+        );
+        assert_eq!(tie_dirty, 0);
+
+        // Case B: initial_qty = 1.0 - EPSILON / 2.0, remaining_qty = EPSILON / 4.0 (0.5 ULP in [0.5, 1.0))
+        // Round 1: consumed rounds to 1.0 - EPSILON, remaining_qty = 1.0 - EPSILON (< initial_qty).
+        // Round 2: consumed = EPSILON / 2.0, remaining_qty = initial_qty, dirty_end resets to 0.
+        let mut tie_half = [DepthCursor {
+            price: 100.0,
+            initial_qty: 1.0 - f64::EPSILON / 2.0,
+            remaining_qty: f64::EPSILON / 4.0,
+        }];
+        tie_cursor = 1;
+        tie_dirty = 1;
+        replenish_levels(&mut tie_half, 1.0, &mut tie_cursor, &mut tie_dirty);
+        assert_eq!(tie_cursor, 0);
+        assert!(tie_half[0].remaining_qty < tie_half[0].initial_qty);
+        assert_eq!(tie_dirty, 1);
+        replenish_levels(&mut tie_half, 1.0, &mut tie_cursor, &mut tie_dirty);
+        assert_eq!(
+            tie_half[0].remaining_qty.to_bits(),
+            tie_half[0].initial_qty.to_bits()
+        );
+        assert_eq!(tie_dirty, 0);
+
+        // Case C: initial_qty = 1.0 - EPSILON, remaining_qty = EPSILON / 2.0 (exact in [0.5, 1.0))
+        let mut tie_minus = [DepthCursor {
+            price: 100.0,
+            initial_qty: 1.0 - f64::EPSILON,
+            remaining_qty: f64::EPSILON / 2.0,
+        }];
+        tie_cursor = 1;
+        tie_dirty = 1;
+        replenish_levels(&mut tie_minus, 1.0, &mut tie_cursor, &mut tie_dirty);
+        assert_eq!(tie_cursor, 0);
+        assert_eq!(
+            tie_minus[0].remaining_qty.to_bits(),
+            tie_minus[0].initial_qty.to_bits()
+        );
+        assert_eq!(tie_dirty, 0);
+    }
 }

@@ -1056,6 +1056,87 @@ fn bench_cascade_benches(c: &mut Criterion) {
             )
         });
     });
+
+    // Deep round-0 depletion followed by 200 shallow rounds at replenishment_rate = 1.0
+    // (issue #62), varying historical depth independently of shallow depth.
+    for (label, hist_levels, qty_per_level) in [
+        (
+            "cascade_full_replenish_deep_then_shallow_1000",
+            1_000_usize,
+            100_u64,
+        ),
+        (
+            "cascade_full_replenish_deep_then_shallow_10000",
+            10_000_usize,
+            10_u64,
+        ),
+    ] {
+        let shallow_rounds = 200_usize;
+        let deep_qty = (hist_levels as f64) * (qty_per_level as f64);
+        let deep_gamma = 0.0001_f64;
+        let mut deep_accounts = Vec::with_capacity(1 + shallow_rounds);
+        deep_accounts.push(SimulatedAccount {
+            account_id: 1,
+            initial_cash: 0.0,
+            position_qty: deep_qty,
+            entry_price: 100_000.0,
+            initial_margin_rate: 0.10,
+            maintenance_margin_rate: 0.05,
+        });
+        let post_r0_mark = 85_000.0 - deep_gamma * deep_qty;
+        for k in 0..shallow_rounds {
+            let p_k = post_r0_mark - (k as f64) * deep_gamma;
+            let threshold_cash = 100_000.0 - 0.95 * p_k;
+            deep_accounts.push(SimulatedAccount {
+                account_id: (k as u64) + 2,
+                initial_cash: threshold_cash - 0.00005,
+                position_qty: 1.0,
+                entry_price: 100_000.0,
+                initial_margin_rate: 0.10,
+                maintenance_margin_rate: 0.05,
+            });
+        }
+        let deep_book = BookDepthModel {
+            bid_levels: (0..hist_levels as u128)
+                .map(|lvl| LiquidityLevel {
+                    price_ticks: 85_000 - lvl,
+                    qty_lots: qty_per_level,
+                })
+                .collect(),
+            ask_levels: vec![LiquidityLevel {
+                price_ticks: 100_001,
+                qty_lots: 1_000,
+            }],
+            tick_scale: 1.0,
+            lot_scale: 1.0,
+            replenishment_rate: 1.0,
+        };
+        let deep_cfg = CascadeConfig {
+            initial_mark_price: 100_000.0,
+            initial_shock_pct: -0.15,
+            permanent_impact_gamma: deep_gamma,
+            max_unfilled_slippage_pct: 0.25,
+            closeout_fee_rate: 0.0005,
+            initial_insurance_fund: 1.0e12,
+            max_rounds: 500,
+        };
+        let deep_rep = simulate_cascade(&deep_accounts, &deep_book, &deep_cfg).unwrap();
+        assert_eq!(deep_rep.accounts_liquidated, 201, "{label}");
+        assert_eq!(deep_rep.rounds_to_converge, 202, "{label}");
+        assert_eq!(deep_rep.per_round_trace.len(), 202, "{label}");
+        c.bench_function(label, |b| {
+            b.iter(|| {
+                black_box(
+                    simulate_cascade(
+                        black_box(&deep_accounts),
+                        black_box(&deep_book),
+                        black_box(&deep_cfg),
+                    )
+                    .unwrap(),
+                )
+            });
+        });
+    }
 }
 
 criterion_group!(
