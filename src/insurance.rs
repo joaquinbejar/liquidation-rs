@@ -120,6 +120,7 @@ pub struct InsuranceFundConfig {
 }
 
 const MIN_TABLE_CAPACITY: usize = 16;
+const DEFAULT_HASH_SEED: u64 = 0;
 
 #[inline]
 const fn splitmix64(mut x: u64) -> u64 {
@@ -127,6 +128,12 @@ const fn splitmix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
+}
+
+#[inline]
+const fn hash_account(account: u64, seed: u64) -> u64 {
+    let h1 = splitmix64(account ^ seed);
+    splitmix64(h1 ^ seed.rotate_left(31) ^ 0x517c_c1b7_2722_0a95)
 }
 
 #[inline]
@@ -172,32 +179,14 @@ impl Slot {
     };
 }
 
-/// Deterministic open-addressing hash table (`account -> earmark > 0`) with SplitMix64 hashing,
-/// power-of-two capacity, and backward-shift deletion (no tombstones, zero `HashMap`).
+/// Deterministic open-addressing hash table (`account -> earmark > 0`) with a keyed
+/// 2-round SplitMix64 mixer, power-of-two capacity, and backward-shift deletion
+/// (no tombstones, zero `HashMap`).
 #[derive(Debug, Clone)]
 struct EarmarkTable {
     slots: Vec<Slot>,
     len: usize,
 }
-
-impl PartialEq for EarmarkTable {
-    fn eq(&self, other: &Self) -> bool {
-        if self.len != other.len {
-            return false;
-        }
-        if self.len == 0 {
-            return true;
-        }
-        for slot in &self.slots {
-            if slot.earmark > 0 && other.get(slot.account) != Some(slot.earmark) {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-impl Eq for EarmarkTable {}
 
 impl EarmarkTable {
     const fn new() -> Self {
@@ -218,10 +207,25 @@ impl EarmarkTable {
         })
     }
 
+    fn eq_with_seed(&self, other: &Self, seed: u64) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        if self.len == 0 {
+            return true;
+        }
+        for slot in &self.slots {
+            if slot.earmark > 0 && other.get(slot.account, seed) != Some(slot.earmark) {
+                return false;
+            }
+        }
+        true
+    }
+
     #[inline]
-    fn probe(&self, account: u64) -> (usize, bool) {
+    fn probe(&self, account: u64, seed: u64) -> (usize, bool) {
         let mask = self.slots.len() - 1;
-        let mut idx = (splitmix64(account) as usize) & mask;
+        let mut idx = (hash_account(account, seed) as usize) & mask;
         loop {
             let slot = self.slots[idx];
             if slot.earmark == 0 {
@@ -235,11 +239,11 @@ impl EarmarkTable {
     }
 
     #[inline]
-    fn get(&self, account: u64) -> Option<i128> {
+    fn get(&self, account: u64, seed: u64) -> Option<i128> {
         if self.len == 0 {
             return None;
         }
-        let (idx, found) = self.probe(account);
+        let (idx, found) = self.probe(account, seed);
         if found {
             Some(self.slots[idx].earmark)
         } else {
@@ -248,7 +252,7 @@ impl EarmarkTable {
     }
 
     #[cold]
-    fn grow(&mut self) {
+    fn grow(&mut self, seed: u64) {
         let new_len = if self.slots.is_empty() {
             MIN_TABLE_CAPACITY
         } else {
@@ -261,7 +265,7 @@ impl EarmarkTable {
         let mask = new_len - 1;
         for slot in &self.slots {
             if slot.earmark > 0 {
-                let mut idx = (splitmix64(slot.account) as usize) & mask;
+                let mut idx = (hash_account(slot.account, seed) as usize) & mask;
                 while new_slots[idx].earmark != 0 {
                     idx = (idx + 1) & mask;
                 }
@@ -271,12 +275,12 @@ impl EarmarkTable {
         self.slots = new_slots;
     }
 
-    fn insert_new_absent(&mut self, account: u64, earmark: i128) {
+    fn insert_new_absent(&mut self, account: u64, earmark: i128, seed: u64) {
         if self.slots.is_empty() || self.len >= max_load(self.slots.len()) {
-            self.grow();
+            self.grow(seed);
         }
         let mask = self.slots.len() - 1;
-        let mut idx = (splitmix64(account) as usize) & mask;
+        let mut idx = (hash_account(account, seed) as usize) & mask;
         while self.slots[idx].earmark != 0 {
             idx = (idx + 1) & mask;
         }
@@ -284,7 +288,7 @@ impl EarmarkTable {
         self.len += 1;
     }
 
-    fn remove_at(&mut self, mut hole: usize) -> i128 {
+    fn remove_at(&mut self, mut hole: usize, seed: u64) -> i128 {
         let removed = self.slots[hole].earmark;
         let mask = self.slots.len() - 1;
         let mut curr = (hole + 1) & mask;
@@ -295,7 +299,7 @@ impl EarmarkTable {
                 self.len -= 1;
                 return removed;
             }
-            let home = (splitmix64(slot.account) as usize) & mask;
+            let home = (hash_account(slot.account, seed) as usize) & mask;
             if (hole.wrapping_sub(home) & mask) < (curr.wrapping_sub(home) & mask) {
                 self.slots[hole] = slot;
                 hole = curr;
@@ -304,13 +308,13 @@ impl EarmarkTable {
         }
     }
 
-    fn remove(&mut self, account: u64) -> Option<i128> {
+    fn remove(&mut self, account: u64, seed: u64) -> Option<i128> {
         if self.len == 0 {
             return None;
         }
-        let (idx, found) = self.probe(account);
+        let (idx, found) = self.probe(account, seed);
         if found {
-            Some(self.remove_at(idx))
+            Some(self.remove_at(idx, seed))
         } else {
             None
         }
@@ -319,16 +323,29 @@ impl EarmarkTable {
 
 /// Deterministic insurance fund ledger supporting concurrent per-account earmarks (ADR 0005 §2).
 ///
-/// Stores earmarks in a deterministic preallocated open-addressing hash table (`SplitMix64`,
-/// power-of-two capacity, backward-shift deletion) with a running `total_earmarked` balance
-/// (zero `HashMap`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Stores earmarks in a deterministic preallocated open-addressing hash table using a keyed
+/// 2-round `SplitMix64` mixer (seeded by `hash_seed`), power-of-two capacity, and backward-shift
+/// deletion with a running `total_earmarked` balance (zero `HashMap`).
+#[derive(Debug, Clone)]
 pub struct InsuranceFund {
     balance: i128,
     config: InsuranceFundConfig,
     earmarks: EarmarkTable,
     total_earmarked: i128,
+    hash_seed: u64,
 }
+
+impl PartialEq for InsuranceFund {
+    fn eq(&self, other: &Self) -> bool {
+        self.balance == other.balance
+            && self.config == other.config
+            && self.total_earmarked == other.total_earmarked
+            && self.hash_seed == other.hash_seed
+            && self.earmarks.eq_with_seed(&other.earmarks, self.hash_seed)
+    }
+}
+
+impl Eq for InsuranceFund {}
 
 #[cfg(feature = "serde")]
 impl serde::Serialize for InsuranceFund {
@@ -341,10 +358,18 @@ impl serde::Serialize for InsuranceFund {
             }
         }
         earmarks.sort_unstable_by_key(|&(account, _)| account);
-        let mut state = serializer.serialize_struct("InsuranceFund", 3)?;
+        let field_count = if self.hash_seed == DEFAULT_HASH_SEED {
+            3
+        } else {
+            4
+        };
+        let mut state = serializer.serialize_struct("InsuranceFund", field_count)?;
         state.serialize_field("balance", &self.balance)?;
         state.serialize_field("config", &self.config)?;
         state.serialize_field("earmarks", &earmarks)?;
+        if self.hash_seed != DEFAULT_HASH_SEED {
+            state.serialize_field("hash_seed", &self.hash_seed)?;
+        }
         state.end()
     }
 }
@@ -359,6 +384,7 @@ impl<'de> serde::Deserialize<'de> for InsuranceFund {
             Balance,
             Config,
             Earmarks,
+            HashSeed,
             TotalEarmarked,
             Ignore,
         }
@@ -371,7 +397,9 @@ impl<'de> serde::Deserialize<'de> for InsuranceFund {
                     type Value = Field;
 
                     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        formatter.write_str("`balance`, `config`, `earmarks`, or `total_earmarked`")
+                        formatter.write_str(
+                            "`balance`, `config`, `earmarks`, `hash_seed`, or `total_earmarked`",
+                        )
                     }
 
                     fn visit_str<E: de::Error>(self, value: &str) -> Result<Field, E> {
@@ -379,6 +407,7 @@ impl<'de> serde::Deserialize<'de> for InsuranceFund {
                             "balance" => Ok(Field::Balance),
                             "config" => Ok(Field::Config),
                             "earmarks" => Ok(Field::Earmarks),
+                            "hash_seed" => Ok(Field::HashSeed),
                             "total_earmarked" => Ok(Field::TotalEarmarked),
                             _ => Ok(Field::Ignore),
                         }
@@ -393,6 +422,7 @@ impl<'de> serde::Deserialize<'de> for InsuranceFund {
             balance: i128,
             config: InsuranceFundConfig,
             earmarks: Vec<(u64, i128)>,
+            hash_seed: u64,
             claimed_total: Option<i128>,
         ) -> Result<InsuranceFund, E> {
             if balance < 0 {
@@ -408,13 +438,13 @@ impl<'de> serde::Deserialize<'de> for InsuranceFund {
                 if amount == 0 {
                     continue;
                 }
-                if table.get(account).is_some() {
+                if table.get(account, hash_seed).is_some() {
                     return Err(E::custom("duplicate earmark account"));
                 }
                 total_earmarked = total_earmarked
                     .checked_add(amount)
                     .ok_or_else(|| E::custom("total_earmarked arithmetic overflow"))?;
-                table.insert_new_absent(account, amount);
+                table.insert_new_absent(account, amount, hash_seed);
             }
             if let Some(claimed) = claimed_total
                 && claimed != total_earmarked
@@ -426,6 +456,7 @@ impl<'de> serde::Deserialize<'de> for InsuranceFund {
                 config,
                 earmarks: table,
                 total_earmarked,
+                hash_seed,
             })
         }
 
@@ -448,13 +479,15 @@ impl<'de> serde::Deserialize<'de> for InsuranceFund {
                 let earmarks = seq
                     .next_element()?
                     .ok_or_else(|| de::Error::invalid_length(2, &self))?;
-                build_fund(balance, config, earmarks, None)
+                let hash_seed = seq.next_element()?.unwrap_or(DEFAULT_HASH_SEED);
+                build_fund(balance, config, earmarks, hash_seed, None)
             }
 
             fn visit_map<V: MapAccess<'de>>(self, mut map: V) -> Result<InsuranceFund, V::Error> {
                 let mut balance: Option<i128> = None;
                 let mut config: Option<InsuranceFundConfig> = None;
                 let mut earmarks: Option<Vec<(u64, i128)>> = None;
+                let mut hash_seed: Option<u64> = None;
                 let mut total_earmarked: Option<i128> = None;
 
                 while let Some(key) = map.next_key()? {
@@ -477,6 +510,12 @@ impl<'de> serde::Deserialize<'de> for InsuranceFund {
                             }
                             earmarks = Some(map.next_value()?);
                         }
+                        Field::HashSeed => {
+                            if hash_seed.is_some() {
+                                return Err(de::Error::duplicate_field("hash_seed"));
+                            }
+                            hash_seed = Some(map.next_value()?);
+                        }
                         Field::TotalEarmarked => {
                             if total_earmarked.is_some() {
                                 return Err(de::Error::duplicate_field("total_earmarked"));
@@ -492,11 +531,12 @@ impl<'de> serde::Deserialize<'de> for InsuranceFund {
                 let balance = balance.ok_or_else(|| de::Error::missing_field("balance"))?;
                 let config = config.ok_or_else(|| de::Error::missing_field("config"))?;
                 let earmarks = earmarks.ok_or_else(|| de::Error::missing_field("earmarks"))?;
-                build_fund(balance, config, earmarks, total_earmarked)
+                let hash_seed = hash_seed.unwrap_or(DEFAULT_HASH_SEED);
+                build_fund(balance, config, earmarks, hash_seed, total_earmarked)
             }
         }
 
-        const FIELDS: &[&str] = &["balance", "config", "earmarks"];
+        const FIELDS: &[&str] = &["balance", "config", "earmarks", "hash_seed"];
         deserializer.deserialize_struct("InsuranceFund", FIELDS, InsuranceFundVisitor)
     }
 }
@@ -534,6 +574,42 @@ impl InsuranceFund {
         config: InsuranceFundConfig,
         capacity: usize,
     ) -> Result<Self, LiquidationError> {
+        Self::with_config_capacity_and_seed(initial_balance, config, capacity, DEFAULT_HASH_SEED)
+    }
+
+    /// Initializes an insurance fund with `initial_balance >= 0`, default configuration,
+    /// preallocated open-addressing earmark storage for at least `capacity` concurrent accounts,
+    /// and a deterministic per-fund `hash_seed` for the earmark hash table.
+    ///
+    /// # Errors
+    /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
+    /// overflows addressable table sizing.
+    pub fn with_hash_seed(
+        initial_balance: i128,
+        capacity: usize,
+        hash_seed: u64,
+    ) -> Result<Self, LiquidationError> {
+        Self::with_config_capacity_and_seed(
+            initial_balance,
+            InsuranceFundConfig::default(),
+            capacity,
+            hash_seed,
+        )
+    }
+
+    /// Initializes an insurance fund with `initial_balance >= 0`, explicit `config`,
+    /// preallocated open-addressing earmark storage for at least `capacity` concurrent accounts,
+    /// and a deterministic per-fund `hash_seed` for the earmark hash table.
+    ///
+    /// # Errors
+    /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
+    /// overflows addressable table sizing.
+    pub fn with_config_capacity_and_seed(
+        initial_balance: i128,
+        config: InsuranceFundConfig,
+        capacity: usize,
+        hash_seed: u64,
+    ) -> Result<Self, LiquidationError> {
         if initial_balance < 0 {
             return Err(LiquidationError::InvalidParameters(
                 "initial insurance balance must be non-negative",
@@ -544,7 +620,15 @@ impl InsuranceFund {
             config,
             earmarks: EarmarkTable::with_capacity(capacity)?,
             total_earmarked: 0,
+            hash_seed,
         })
+    }
+
+    /// Deterministic per-fund hash seed used by the earmark hash table.
+    #[inline]
+    #[must_use]
+    pub const fn hash_seed(&self) -> u64 {
+        self.hash_seed
     }
 
     /// Total settled insurance fund balance in quote quanta.
@@ -558,7 +642,7 @@ impl InsuranceFund {
     #[inline]
     #[must_use]
     pub fn earmark_of(&self, account: u64) -> i128 {
-        self.earmarks.get(account).unwrap_or(0)
+        self.earmarks.get(account, self.hash_seed).unwrap_or(0)
     }
 
     /// Free balance available to `account`: `max(0, balance - sum_{a != account} earmark(a))`.
@@ -588,15 +672,16 @@ impl InsuranceFund {
                 "earmark amount must be non-negative",
             ));
         }
+        let seed = self.hash_seed;
         let capped = if !self.earmarks.slots.is_empty() {
-            let (idx, found) = self.earmarks.probe(account);
+            let (idx, found) = self.earmarks.probe(account, seed);
             if found {
                 let prev = self.earmarks.slots[idx].earmark;
                 let other_earmarks = self.total_earmarked.saturating_sub(prev);
                 let free = self.balance.saturating_sub(other_earmarks).max(0);
                 let capped = amount.min(free);
                 if capped == 0 {
-                    self.earmarks.remove_at(idx);
+                    self.earmarks.remove_at(idx, seed);
                     self.total_earmarked -= prev;
                 } else {
                     self.earmarks.slots[idx].earmark = capped;
@@ -608,8 +693,8 @@ impl InsuranceFund {
                 let capped = amount.min(free);
                 if capped > 0 {
                     if self.earmarks.len >= max_load(self.earmarks.slots.len()) {
-                        self.earmarks.grow();
-                        self.earmarks.insert_new_absent(account, capped);
+                        self.earmarks.grow(seed);
+                        self.earmarks.insert_new_absent(account, capped, seed);
                     } else {
                         self.earmarks.slots[idx] = Slot {
                             account,
@@ -625,7 +710,7 @@ impl InsuranceFund {
             let free = self.balance.saturating_sub(self.total_earmarked).max(0);
             let capped = amount.min(free);
             if capped > 0 {
-                self.earmarks.insert_new_absent(account, capped);
+                self.earmarks.insert_new_absent(account, capped, seed);
                 self.total_earmarked += capped;
             }
             capped
@@ -639,7 +724,7 @@ impl InsuranceFund {
 
     /// Releases any active earmark belonging to `account`.
     pub fn release_earmark(&mut self, account: u64, intent_id: u64) -> Option<LiquidationIntent> {
-        self.earmarks.remove(account).map(|prev| {
+        self.earmarks.remove(account, self.hash_seed).map(|prev| {
             self.total_earmarked -= prev;
             LiquidationIntent::ReleaseInsuranceEarmark { intent_id, account }
         })
@@ -666,7 +751,7 @@ impl InsuranceFund {
                 None,
             );
         }
-        let had_earmark = if let Some(prev) = self.earmarks.remove(account) {
+        let had_earmark = if let Some(prev) = self.earmarks.remove(account, self.hash_seed) {
             self.total_earmarked -= prev;
             true
         } else {
