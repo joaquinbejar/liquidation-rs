@@ -2186,6 +2186,90 @@ fn main() {
         },
     ));
 
+    let mut p8s_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: -264_570_000,
+        mark_price_ticks: 1_000_000_007,
+        index_price_ticks: 1_000_000_007,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 1_000_000,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (p8s_im, p8s_mm) = c8_model.position_margin(&p8s_pos).unwrap();
+    p8s_pos.initial_margin = p8s_im;
+    p8s_pos.maintenance_margin = p8s_mm;
+    let p8s_snap = AccountSnapshot::new(1_000_000_000_000, p8s_mm - 1, p8s_mm - 1, p8s_im, p8s_mm);
+    let p8s_levels = [LiquidityLevel {
+        price_ticks: 1_000_000_006,
+        qty_lots: 3_000_000,
+    }];
+    let p8s_book = BuySliceBook {
+        levels: &p8s_levels,
+    };
+    let p8s_positions = [p8s_pos];
+    let p8s_plan = plan_closeout_with_scratch(
+        15,
+        7,
+        1,
+        0,
+        &p8s_snap,
+        None,
+        &p8s_positions,
+        &[],
+        &p1_cfg,
+        &c8_model,
+        &p8s_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(p8s_plan.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(p8s_plan.intents_count, 1);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 141_430,
+            limit_ticks: 1_000_000_006,
+            ..
+        }
+    ));
+    assert!(
+        p8s_plan.evals_used <= 64,
+        "p8 short j10000 evals={}",
+        p8s_plan.evals_used
+    );
+    let p8_short_evals_used = p8s_plan.evals_used;
+    rows.push(measure(
+        "stepped_book_sweep_affine_band_r12_2_p8_short_j10000_budget1k",
+        1,
+        64,
+        2_000,
+        || {
+            let _ = black_box(
+                plan_closeout_with_scratch(
+                    15,
+                    7,
+                    1,
+                    0,
+                    black_box(&p8s_snap),
+                    None,
+                    black_box(&p8s_positions),
+                    &[],
+                    black_box(&p1_cfg),
+                    &c8_model,
+                    &p8s_book,
+                    &mut affine_scratch,
+                )
+                .unwrap(),
+            );
+        },
+    ));
+
     // InsuranceFund earmark update & rolling draw+insert across load 0.50 and load 0.75
     // (8,192 / 65,536 / 1,048,576 primary slots under 2-choice 8-slot buckets + overflow_count + AVL overflow tree #44/#88).
     const LARGE_BALANCE: i128 = 1_000_000_000_000_000_000_000;
@@ -3181,6 +3265,6 @@ fn main() {
     }
     println!();
     println!(
-        "c4_b32_lots = {c4_b32_lots}, C8 evals_used = {c8_evals_used}, C11 evals_used = {c11_evals_used}, N8-1 evals_used = {n8_evals_used}, R9-1 evals_used = {r9_evals_used}, hoisted_adverse evals_used = {adv_evals_used}, R10-1 P1 gap1 evals_used = {p1_evals_used}, R11-1 P1 short evals_used = {p1_short_evals_used}, R11-1 Q1 short evals_used = {q1_short_evals_used}"
+        "c4_b32_lots = {c4_b32_lots}, C8 evals_used = {c8_evals_used}, C11 evals_used = {c11_evals_used}, N8-1 evals_used = {n8_evals_used}, R9-1 evals_used = {r9_evals_used}, hoisted_adverse evals_used = {adv_evals_used}, R10-1 P1 gap1 evals_used = {p1_evals_used}, R11-1 P1 short evals_used = {p1_short_evals_used}, R11-1 Q1 short evals_used = {q1_short_evals_used}, R12-2 P8 short j10000 evals_used = {p8_short_evals_used}"
     );
 }

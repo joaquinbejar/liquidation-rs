@@ -4310,3 +4310,326 @@ fn issue_112_and_margin_only_monotone_budget_exhaustion() {
         plan_mom.evals_used
     );
 }
+
+#[test]
+fn issue_114_r12_1_adverse_high_rate_no_skipped_cure() {
+    let mut scratch = LiquidationScratch::default();
+
+    // 1. 302-lot row: Long 302 @ 942, 1/1000, mm=im=fee=9/10, col=256, bid 230 x 302, slippage 99%.
+    let m_9_10 = linear_model(9, 9, 10);
+    let pos_302 = make_pos(1, 302, 942, 1, 1_000, 1, 0, &m_9_10);
+    let snap_302 = AccountSnapshot::new(
+        1_000_000_000_000,
+        256,
+        256,
+        pos_302.initial_margin,
+        pos_302.maintenance_margin,
+    );
+    let book_302 = MapBook::sell_only(vec![(1, vec![lvl(230, 302)])]);
+    for budget in [8_u32, 64, 1_000, 10_000_000] {
+        let cfg = cfg_with(sweep(CloseoutTarget::Maintenance), 99, 100, 9, 10, budget);
+        let plan = plan_closeout_for_phase_with_scratch(
+            1141,
+            7,
+            1,
+            0,
+            &snap_302,
+            None,
+            LiquidationPhase::Active,
+            &[pos_302],
+            &[],
+            &cfg,
+            &m_9_10,
+            &book_302,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.outcome,
+            CloseoutOutcome::TargetMet,
+            "302-lot row b={budget}"
+        );
+        assert_eq!(
+            close_orders(&scratch),
+            vec![(1, true, 4, 230)],
+            "302-lot row b={budget}"
+        );
+        assert!(plan.evals_used <= budget, "302-lot row b={budget}");
+    }
+
+    // 2. Extra rows verifying exact cure across adverse high equal-rate levels.
+    // Row A: 9/10, c_d=997, mark=919, px=182, long=17 -> 4.
+    let pos_a = make_pos(1, 17, 919, 1, 997, 1, 0, &m_9_10);
+    let snap_a = AccountSnapshot::new(
+        1_000_000_000_000,
+        pos_a.maintenance_margin - 1,
+        pos_a.maintenance_margin - 1,
+        pos_a.initial_margin,
+        pos_a.maintenance_margin,
+    );
+    let book_a = MapBook::sell_only(vec![(1, vec![lvl(182, 17)])]);
+
+    // Row B: 6/7, c_d=997, lot=2, mark=1_953, px=1_563, long=457 -> 5.
+    let m_6_7 = linear_model(6, 6, 7);
+    let pos_b = make_pos(1, 457, 1_953, 1, 997, 2, 0, &m_6_7);
+    let snap_b = AccountSnapshot::new(
+        1_000_000_000_000,
+        pos_b.maintenance_margin - 1,
+        pos_b.maintenance_margin - 1,
+        pos_b.initial_margin,
+        pos_b.maintenance_margin,
+    );
+    let book_b = MapBook::sell_only(vec![(1, vec![lvl(1_563, 457)])]);
+
+    // Row C: 9/10, c_d=13, c_n=3, mark=220, px=217, long=531 -> 10.
+    let pos_c = make_pos(1, 531, 220, 3, 13, 1, 0, &m_9_10);
+    let snap_c = AccountSnapshot::new(
+        1_000_000_000_000,
+        pos_c.maintenance_margin - 1,
+        pos_c.maintenance_margin - 1,
+        pos_c.initial_margin,
+        pos_c.maintenance_margin,
+    );
+    let book_c = MapBook::sell_only(vec![(1, vec![lvl(217, 531)])]);
+
+    let extra_rows = [
+        (
+            "row_a_9_10_cd997",
+            &pos_a,
+            &snap_a,
+            &book_a,
+            &m_9_10,
+            9_i128,
+            10_i128,
+            4_u64,
+            182_u128,
+        ),
+        (
+            "row_b_6_7_cd997",
+            &pos_b,
+            &snap_b,
+            &book_b,
+            &m_6_7,
+            6_i128,
+            7_i128,
+            5_u64,
+            1_563_u128,
+        ),
+        (
+            "row_c_9_10_cd13",
+            &pos_c,
+            &snap_c,
+            &book_c,
+            &m_9_10,
+            9_i128,
+            10_i128,
+            10_u64,
+            217_u128,
+        ),
+    ];
+
+    for (label, pos, snap, book, model, fn_num, fn_den, expected_lots, px) in extra_rows {
+        for budget in [8_u32, 64, 1_000, 10_000_000] {
+            let cfg = cfg_with(
+                sweep(CloseoutTarget::Maintenance),
+                99,
+                100,
+                fn_num,
+                fn_den,
+                budget,
+            );
+            let plan = plan_closeout_for_phase_with_scratch(
+                1142,
+                7,
+                1,
+                0,
+                snap,
+                None,
+                LiquidationPhase::Active,
+                core::slice::from_ref(pos),
+                &[],
+                &cfg,
+                model,
+                book,
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(
+                plan.outcome,
+                CloseoutOutcome::TargetMet,
+                "{label} b={budget}"
+            );
+            assert_eq!(
+                close_orders(&scratch),
+                vec![(1, true, expected_lots, px)],
+                "{label} b={budget}"
+            );
+            assert!(plan.evals_used <= budget, "{label} b={budget}");
+        }
+    }
+}
+
+#[test]
+fn issue_107_r12_2_256_exact_y_lift_p8_and_p7_short() {
+    let mut scratch = LiquidationScratch::default();
+    let m = linear_model(27, 54, 10_000);
+
+    // 1. P8 short j = 10,000 (99 queries -> exact y-lift under 256-entry cap).
+    let pos_p8_10k = make_pos(1, -264_570_000, 1_000_000_007, 1, 1_000_000, 1, 0, &m);
+    let snap_p8_10k = AccountSnapshot::new(
+        1_000_000_000_000,
+        pos_p8_10k.maintenance_margin - 1,
+        pos_p8_10k.maintenance_margin - 1,
+        pos_p8_10k.initial_margin,
+        pos_p8_10k.maintenance_margin,
+    );
+    let book_p8 = MapBook::buy_only(vec![(1, vec![lvl(1_000_000_006, 3_000_000)])]);
+    for budget in [64_u32, 1_000, 10_000] {
+        let cfg = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            5,
+            100,
+            27,
+            10_000,
+            budget,
+        );
+        let plan = plan_closeout_for_phase_with_scratch(
+            1071,
+            7,
+            1,
+            0,
+            &snap_p8_10k,
+            None,
+            LiquidationPhase::Active,
+            &[pos_p8_10k],
+            &[],
+            &cfg,
+            &m,
+            &book_p8,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.outcome,
+            CloseoutOutcome::TargetMet,
+            "P8 j=10k b={budget}"
+        );
+        assert_eq!(
+            close_orders(&scratch),
+            vec![(1, false, 141_430, 1_000_000_006)],
+            "P8 j=10k b={budget}"
+        );
+        assert!(
+            plan.evals_used <= 64,
+            "P8 j=10k b={budget} evals_used={}",
+            plan.evals_used
+        );
+    }
+
+    // 2. P8 short j = 3,000.
+    let pos_p8_3k = make_pos(1, -264_571_000, 1_000_000_007, 1, 1_000_000, 1, 0, &m);
+    let snap_p8_3k = AccountSnapshot::new(
+        1_000_000_000_000,
+        pos_p8_3k.maintenance_margin - 1,
+        pos_p8_3k.maintenance_margin - 1,
+        pos_p8_3k.initial_margin,
+        pos_p8_3k.maintenance_margin,
+    );
+    for budget in [64_u32, 1_000] {
+        let cfg = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            5,
+            100,
+            27,
+            10_000,
+            budget,
+        );
+        let plan = plan_closeout_for_phase_with_scratch(
+            1072,
+            7,
+            1,
+            0,
+            &snap_p8_3k,
+            None,
+            LiquidationPhase::Active,
+            &[pos_p8_3k],
+            &[],
+            &cfg,
+            &m,
+            &book_p8,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.outcome,
+            CloseoutOutcome::TargetMet,
+            "P8 j=3k b={budget}"
+        );
+        assert_eq!(
+            close_orders(&scratch),
+            vec![(1, false, 142_430, 1_000_000_006)],
+            "P8 j=3k b={budget}"
+        );
+        assert!(
+            plan.evals_used <= 64,
+            "P8 j=3k b={budget} evals_used={}",
+            plan.evals_used
+        );
+    }
+
+    // 3. P7 c_d = 1e9, 27 bps, j = 100,000, short, gap = 2 (208 queries -> exact y-lift path, no 10k fallback).
+    let pos_p7 = make_pos(
+        1,
+        -9_841_285_700_000,
+        1_000_000_000_007,
+        1,
+        1_000_000_000,
+        1,
+        0,
+        &m,
+    );
+    let snap_p7 = AccountSnapshot::new(
+        1_000_000_000_000,
+        pos_p7.maintenance_margin - 2,
+        pos_p7.maintenance_margin - 2,
+        pos_p7.initial_margin,
+        pos_p7.maintenance_margin,
+    );
+    let book_p7 = MapBook::buy_only(vec![(1, vec![lvl(1_000_000_000_006, 3_000_000_000)])]);
+    for budget in [64_u32, 1_000, 10_000] {
+        let cfg = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            5,
+            100,
+            27,
+            10_000,
+            budget,
+        );
+        let plan = plan_closeout_for_phase_with_scratch(
+            1073,
+            7,
+            1,
+            0,
+            &snap_p7,
+            None,
+            LiquidationPhase::Active,
+            &[pos_p7],
+            &[],
+            &cfg,
+            &m,
+            &book_p7,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.outcome,
+            CloseoutOutcome::TargetMet,
+            "P7 c_d=1e9 j=100k gap=2 b={budget}"
+        );
+        assert!(
+            plan.evals_used <= 64,
+            "P7 c_d=1e9 j=100k gap=2 b={budget} evals_used={}",
+            plan.evals_used
+        );
+    }
+}
