@@ -567,6 +567,59 @@ impl OverflowTree {
         }
         true
     }
+
+    fn link_sorted_range(nodes: &mut [AvlNode], lo: usize, hi: usize) -> (usize, u8) {
+        if lo >= hi {
+            return (NULL_NODE, 0);
+        }
+        let mid = lo + (hi - lo) / 2;
+        let (left, lh) = Self::link_sorted_range(nodes, lo, mid);
+        let (right, rh) = Self::link_sorted_range(nodes, mid + 1, hi);
+        let height = lh.max(rh) + 1;
+        nodes[mid].left = left;
+        nodes[mid].right = right;
+        nodes[mid].height = height;
+        (mid, height)
+    }
+
+    fn rebuild_from_sorted_nodes(&mut self, mut nodes: Vec<AvlNode>) {
+        if nodes.is_empty() {
+            self.nodes = nodes;
+            self.root = NULL_NODE;
+            self.free_head = NULL_NODE;
+            self.len = 0;
+            return;
+        }
+        debug_assert!(nodes.windows(2).all(|w| w[0].account < w[1].account));
+        let n = nodes.len();
+        let (root, _) = Self::link_sorted_range(&mut nodes, 0, n);
+        self.len = n;
+        self.root = root;
+        self.free_head = NULL_NODE;
+        self.nodes = nodes;
+    }
+}
+
+#[inline]
+fn try_insert_primary(
+    buckets: &mut [Bucket],
+    primary_len: &mut usize,
+    account: u64,
+    earmark: i128,
+    seed: u64,
+) -> Option<usize> {
+    let bucket_mask = buckets.len() - 1;
+    let (b1, b2) = bucket_pair(account, seed, bucket_mask);
+    let c1 = buckets[b1].count as usize;
+    let c2 = buckets[b2].count as usize;
+    if c1 < BUCKET_SLOTS || c2 < BUCKET_SLOTS {
+        let target = if c1 <= c2 { b1 } else { b2 };
+        buckets[target].push(account, earmark);
+        *primary_len += 1;
+        None
+    } else {
+        Some(b1)
+    }
 }
 
 fn insert_into_buckets_or_overflow(
@@ -577,21 +630,56 @@ fn insert_into_buckets_or_overflow(
     earmark: i128,
     seed: u64,
 ) {
-    let bucket_mask = buckets.len() - 1;
-    let (b1, b2) = bucket_pair(account, seed, bucket_mask);
-    let c1 = buckets[b1].count as usize;
-    let c2 = buckets[b2].count as usize;
-    if c1 < BUCKET_SLOTS || c2 < BUCKET_SLOTS {
-        let target = if c1 <= c2 { b1 } else { b2 };
-        buckets[target].push(account, earmark);
-        *primary_len += 1;
-    } else {
+    if let Some(b1) = try_insert_primary(buckets, primary_len, account, earmark, seed) {
         overflow.insert(account, earmark);
         buckets[b1].overflow_count = buckets[b1]
             .overflow_count
             .checked_add(1)
             .expect("bucket overflow_count overflow");
     }
+}
+
+#[inline]
+fn record_overflow_spill(
+    buckets: &mut [Bucket],
+    spills: &mut Vec<AvlNode>,
+    b1: usize,
+    account: u64,
+    earmark: i128,
+) {
+    buckets[b1].overflow_count = buckets[b1]
+        .overflow_count
+        .checked_add(1)
+        .expect("bucket overflow_count overflow");
+    spills.push(AvlNode {
+        account,
+        earmark,
+        left: NULL_NODE,
+        right: NULL_NODE,
+        height: 1,
+    });
+}
+
+fn merge_sorted_avl_nodes(a: Vec<AvlNode>, b: Vec<AvlNode>) -> Vec<AvlNode> {
+    let mut merged = Vec::with_capacity(a.len() + b.len());
+    let mut i = 0_usize;
+    let mut j = 0_usize;
+    while i < a.len() && j < b.len() {
+        if a[i].account <= b[j].account {
+            merged.push(a[i]);
+            i += 1;
+        } else {
+            merged.push(b[j]);
+            j += 1;
+        }
+    }
+    if i < a.len() {
+        merged.extend_from_slice(&a[i..]);
+    }
+    if j < b.len() {
+        merged.extend_from_slice(&b[j..]);
+    }
+    merged
 }
 
 /// Deterministic 2-choice fixed-size bucket hash table (`account -> earmark > 0`) with a keyed
@@ -688,42 +776,62 @@ impl EarmarkTable {
         };
         let mut new_buckets = vec![Bucket::EMPTY; new_bucket_count];
         let mut new_primary_len = 0_usize;
-
-        let overflow_entries = if self.overflow.is_empty() {
-            self.overflow.clear_retaining_capacity();
-            Vec::new()
-        } else {
-            let mut entries = Vec::with_capacity(self.overflow.len());
-            self.overflow.for_each_while(|account, earmark| {
-                entries.push((account, earmark));
-                true
-            });
-            self.overflow.clear_retaining_capacity();
-            entries
-        };
+        let mut primary_spills: Vec<AvlNode> = Vec::new();
 
         for bucket in &self.buckets {
             let len = (bucket.count as usize).min(BUCKET_SLOTS);
             for i in 0..len {
-                insert_into_buckets_or_overflow(
+                let account = bucket.accounts[i];
+                let earmark = bucket.earmarks[i];
+                if let Some(b1) = try_insert_primary(
                     &mut new_buckets,
-                    &mut self.overflow,
                     &mut new_primary_len,
-                    bucket.accounts[i],
-                    bucket.earmarks[i],
+                    account,
+                    earmark,
                     seed,
-                );
+                ) {
+                    record_overflow_spill(
+                        &mut new_buckets,
+                        &mut primary_spills,
+                        b1,
+                        account,
+                        earmark,
+                    );
+                }
             }
         }
-        for (account, earmark) in overflow_entries {
-            insert_into_buckets_or_overflow(
-                &mut new_buckets,
-                &mut self.overflow,
-                &mut new_primary_len,
-                account,
-                earmark,
-                seed,
-            );
+
+        let retained_nodes = if self.overflow.is_empty() {
+            Vec::new()
+        } else {
+            let mut retained = Vec::with_capacity(self.overflow.len());
+            self.overflow.for_each_while(|account, earmark| {
+                if let Some(b1) = try_insert_primary(
+                    &mut new_buckets,
+                    &mut new_primary_len,
+                    account,
+                    earmark,
+                    seed,
+                ) {
+                    record_overflow_spill(&mut new_buckets, &mut retained, b1, account, earmark);
+                }
+                true
+            });
+            retained
+        };
+
+        if retained_nodes.is_empty() && primary_spills.is_empty() {
+            self.overflow.clear_retaining_capacity();
+        } else if primary_spills.is_empty() {
+            self.overflow.rebuild_from_sorted_nodes(retained_nodes);
+        } else {
+            primary_spills.sort_unstable_by_key(|n| n.account);
+            let rebuilt = if retained_nodes.is_empty() {
+                primary_spills
+            } else {
+                merge_sorted_avl_nodes(retained_nodes, primary_spills)
+            };
+            self.overflow.rebuild_from_sorted_nodes(rebuilt);
         }
 
         self.buckets = new_buckets;
@@ -1583,7 +1691,10 @@ mod tests {
             assert_eq!(bucket.overflow_count, expected_ov_counts[b_idx]);
         }
 
-        // Verify AVL tree BST order, heights, balance factors, node count, and free list.
+        assert_valid_avl(&table.overflow);
+    }
+
+    fn assert_valid_avl(tree: &OverflowTree) {
         fn check_avl(
             tree: &OverflowTree,
             idx: usize,
@@ -1609,25 +1720,23 @@ mod tests {
             assert!((lh - rh).abs() <= 1);
             node.height as i8
         }
+
+        if tree.is_empty() {
+            assert_eq!(tree.root, NULL_NODE);
+        }
         let mut visited = 0_usize;
-        check_avl(
-            &table.overflow,
-            table.overflow.root,
-            None,
-            None,
-            &mut visited,
-        );
-        assert_eq!(visited, table.overflow.len());
+        check_avl(tree, tree.root, None, None, &mut visited);
+        assert_eq!(visited, tree.len());
 
         let mut free_count = 0_usize;
-        let mut f = table.overflow.free_head;
+        let mut f = tree.free_head;
         while f != NULL_NODE {
-            assert_eq!(table.overflow.nodes[f].earmark, 0);
+            assert_eq!(tree.nodes[f].earmark, 0);
             free_count += 1;
-            f = table.overflow.nodes[f].left;
-            assert!(free_count <= table.overflow.nodes.len());
+            f = tree.nodes[f].left;
+            assert!(free_count <= tree.nodes.len());
         }
-        assert_eq!(visited + free_count, table.overflow.nodes.len());
+        assert_eq!(visited + free_count, tree.nodes.len());
     }
 
     #[test]
@@ -1772,6 +1881,229 @@ mod tests {
         verify_table_invariants(&fund.earmarks, 0);
         for &id in &cluster {
             assert_eq!(fund.earmark_of(id), 10);
+        }
+    }
+
+    fn invert_hash_zero_seed(target: u64) -> u64 {
+        const M1: u64 = 0xbf58_476d_1ce4_e5b9;
+        const M2: u64 = 0x94d0_49bb_1331_11eb;
+        const C0: u64 = 0x9e37_79b9_7f4a_7c15;
+        const fn mod_inv_odd(a: u64) -> u64 {
+            let mut x = a;
+            let mut i = 0;
+            while i < 6 {
+                x = x.wrapping_mul(2_u64.wrapping_sub(a.wrapping_mul(x)));
+                i += 1;
+            }
+            x
+        }
+        const fn inv_xr(mut y: u64, shift: u32) -> u64 {
+            let mut s = shift;
+            while s < 64 {
+                y ^= y >> s;
+                s <<= 1;
+            }
+            y
+        }
+        const fn inv_sm(z: u64) -> u64 {
+            let x = inv_xr(z, 31).wrapping_mul(mod_inv_odd(M2));
+            let x = inv_xr(x, 27).wrapping_mul(mod_inv_odd(M1));
+            inv_xr(x, 30).wrapping_sub(C0)
+        }
+        let h1 = inv_sm(target) ^ 0x517c_c1b7_2722_0a95;
+        inv_sm(h1)
+    }
+
+    /// Generates `id` such that `b1 == 0` and `b2 == 1` for all bucket counts `<= 2^20`.
+    fn same_pair_0_1_id(index: usize) -> u64 {
+        let i = index as u64;
+        let lo12 = i & 0xfff;
+        let hi12 = (i >> 12) & 0xfff;
+        let target = (lo12 << 20) | (hi12 << 52);
+        invert_hash_zero_seed(target)
+    }
+
+    #[test]
+    fn rebuild_from_sorted_nodes_builds_optimal_valid_avl_across_sizes() {
+        let mut sizes: Vec<usize> = (0..=130).collect();
+        sizes.extend([511, 512, 513, 1023, 1024, 1025, 4095, 4096, 4097]);
+        for n in sizes {
+            let mut tree = OverflowTree::new();
+            // Seed with stale nodes + free-list entries first to verify complete replacement.
+            for k in [50_u64, 10, 90, 30, 70] {
+                tree.insert(k, 999);
+            }
+            let _ = tree.remove(10);
+            let _ = tree.remove(90);
+
+            // Include spare capacity on `nodes` when `n > 0` to verify `len` vs `capacity`.
+            let mut nodes = Vec::with_capacity(if n == 0 { 0 } else { n + 17 });
+            for i in 0..n {
+                nodes.push(AvlNode {
+                    account: (i as u64) * 3 + 7,
+                    earmark: i128::from((i as u64) + 1),
+                    left: NULL_NODE,
+                    right: NULL_NODE,
+                    height: 1,
+                });
+            }
+            tree.rebuild_from_sorted_nodes(nodes);
+            assert_eq!(tree.len(), n);
+            assert_eq!(tree.free_head, NULL_NODE);
+            assert_eq!(tree.nodes.len(), n);
+            assert_valid_avl(&tree);
+
+            if n > 0 {
+                let expected_height = (usize::BITS - n.leading_zeros()) as u8;
+                assert_eq!(tree.nodes[tree.root].height, expected_height);
+            }
+
+            for i in 0..n {
+                let k = (i as u64) * 3 + 7;
+                assert_eq!(tree.get(k), Some(i128::from((i as u64) + 1)));
+            }
+            // Verify subsequent inserts and deletes keep AVL invariants valid.
+            tree.insert(u64::MAX - 5, 777);
+            tree.insert(1, 888);
+            assert_valid_avl(&tree);
+            if n > 0 {
+                assert!(tree.remove(7).is_some());
+                assert_valid_avl(&tree);
+            }
+        }
+    }
+
+    #[test]
+    fn grow_with_populated_overflow_and_free_list_holes_rebuilds_bottom_up_avl() {
+        // Capacity 384 => 64 buckets (512 slots, max_load = 384).
+        let mut fund = InsuranceFund::with_capacity(100_000_000, 384).unwrap();
+        assert_eq!(fund.earmarks.buckets.len(), 64);
+
+        let mut live = Vec::new();
+        // Insert 500 keys all sharing (b1=0, b2=1) up to 2^20 buckets:
+        // 16 sit in buckets 0..=1, 484 sit in OverflowTree.
+        for i in 1..=500_usize {
+            let id = same_pair_0_1_id(i);
+            let amt = 10 + i128::from((i as u64) % 13);
+            fund.set_earmark(id, amt, i as u64).unwrap();
+            live.push((id, amt));
+        }
+        assert_eq!(fund.earmarks.buckets.len(), 128); // grew from 64 -> 128 on entry 385
+        assert_eq!(fund.earmarks.overflow.free_head, NULL_NODE);
+        assert_eq!(
+            fund.earmarks.overflow.nodes.len(),
+            fund.earmarks.overflow.len()
+        );
+        verify_table_invariants(&fund.earmarks, 0);
+
+        // Create free-list holes in OverflowTree by deleting every even-indexed entry.
+        let mut kept = Vec::new();
+        for (idx, &(id, amt)) in live.iter().enumerate() {
+            if idx % 2 == 0 {
+                assert!(fund.release_earmark(id, 10_000 + idx as u64).is_some());
+            } else {
+                kept.push((id, amt));
+            }
+        }
+        assert!(fund.earmarks.overflow.free_head != NULL_NODE);
+        verify_table_invariants(&fund.earmarks, 0);
+
+        // Add enough keys to force multiple grow() doublings (128 -> 256 -> 512 buckets).
+        for j in 501..=2_200_usize {
+            let id = same_pair_0_1_id(j);
+            let amt = 20 + i128::from((j as u64) % 7);
+            fund.set_earmark(id, amt, j as u64).unwrap();
+            kept.push((id, amt));
+        }
+        assert!(fund.earmarks.buckets.len() >= 512);
+        // Trigger one direct grow() call and assert clean compaction + exact invariants immediately after.
+        let prev_buckets = fund.earmarks.buckets.len();
+        fund.earmarks.grow(0);
+        assert_eq!(fund.earmarks.buckets.len(), prev_buckets * 2);
+        assert_eq!(fund.earmarks.overflow.free_head, NULL_NODE);
+        assert_eq!(
+            fund.earmarks.overflow.nodes.len(),
+            fund.earmarks.overflow.len()
+        );
+        let ov_sum: usize = fund
+            .earmarks
+            .buckets
+            .iter()
+            .map(|b| b.overflow_count as usize)
+            .sum();
+        assert_eq!(ov_sum, fund.earmarks.overflow.len());
+        verify_table_invariants(&fund.earmarks, 0);
+
+        for (id, amt) in kept {
+            assert_eq!(fund.earmark_of(id), amt);
+        }
+    }
+
+    #[test]
+    fn grow_with_both_primary_spills_and_retained_overflow_merges_and_rebuilds_valid_avl() {
+        // Construct a 4-bucket (mask = 3) EarmarkTable whose greedy Pass 1 reinsertion during
+        // grow() to 8 buckets (mask = 7) spills keys from primary bucket 2 AND retains existing
+        // overflow keys, exercising `merge_sorted_avl_nodes` + `rebuild_from_sorted_nodes`.
+        let id_0_2 = |k: u64| invert_hash_zero_seed((k << 35) | (2_u64 << 32));
+        let id_0_1 = |k: u64| invert_hash_zero_seed((k << 35) | (1_u64 << 32));
+
+        let mut table = EarmarkTable::with_capacity(24).unwrap();
+        assert_eq!(table.buckets.len(), 4);
+
+        let mut expected = Vec::new();
+        // Bucket 0: 8 keys with (0, 2) in both mask=3 and mask=7.
+        for k in 1..=8_u64 {
+            let id = id_0_2(k);
+            assert_eq!(bucket_pair(id, 0, 3), (0, 2));
+            assert_eq!(bucket_pair(id, 0, 7), (0, 2));
+            table.buckets[0].push(id, i128::from(k));
+            table.primary_len += 1;
+            expected.push((id, i128::from(k)));
+        }
+        // Bucket 1: 8 keys with (0, 1) in both mask=3 and mask=7.
+        for k in 100..=107_u64 {
+            let id = id_0_1(k);
+            assert_eq!(bucket_pair(id, 0, 3), (0, 1));
+            assert_eq!(bucket_pair(id, 0, 7), (0, 1));
+            table.buckets[1].push(id, i128::from(k));
+            table.primary_len += 1;
+            expected.push((id, i128::from(k)));
+        }
+        // Bucket 2: 8 keys with (0, 2) in both mask=3 and mask=7 (last 2 will spill on grow()).
+        for k in 200..=207_u64 {
+            let id = id_0_2(k);
+            assert_eq!(bucket_pair(id, 0, 3), (0, 2));
+            assert_eq!(bucket_pair(id, 0, 7), (0, 2));
+            table.buckets[2].push(id, i128::from(k));
+            table.primary_len += 1;
+            expected.push((id, i128::from(k)));
+        }
+        // Overflow: 5 keys with (0, 2) in both mask=3 and mask=7.
+        for k in 300..=304_u64 {
+            let id = id_0_2(k);
+            assert_eq!(bucket_pair(id, 0, 3), (0, 2));
+            assert_eq!(bucket_pair(id, 0, 7), (0, 2));
+            table.overflow.insert(id, i128::from(k));
+            table.buckets[0].overflow_count += 1;
+            expected.push((id, i128::from(k)));
+        }
+        verify_table_invariants(&table, 0);
+
+        table.grow(0);
+        assert_eq!(table.buckets.len(), 8);
+        assert_eq!(table.overflow.len(), 7); // 2 primary_spills + 5 retained_nodes
+        assert_eq!(table.overflow.free_head, NULL_NODE);
+        assert_eq!(table.overflow.nodes.len(), 7);
+        let ov_sum: usize = table
+            .buckets
+            .iter()
+            .map(|b| b.overflow_count as usize)
+            .sum();
+        assert_eq!(ov_sum, 7);
+        verify_table_invariants(&table, 0);
+
+        for (id, amt) in expected {
+            assert_eq!(table.get(id, 0), Some(amt));
         }
     }
 }
