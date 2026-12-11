@@ -2,21 +2,23 @@
 
 use liquidation_rs::{
     AccountHealth, AccountSnapshot, AdlInstrumentInput, AdlPolicy, Adr0014Ranking,
-    BookLiquidityView, CloseOutcome, CloseoutConfig, CloseoutOrdering, CloseoutOutcome,
-    CloseoutPolicy, CloseoutTarget, CollateralPriority, CounterpartyCandidate,
-    DefaultWaterfallPolicy, DeficitResolution, InstrumentMarginProfile, InsuranceFund,
-    InsuranceFundConfig, InsuranceInflowSource, InversePositionParams, LeftoverQuantaPolicy,
-    LinearInstrumentRates, LinearPositionParams, LiquidationError, LiquidationIntent,
-    LiquidationPhase, LiquidationPriceResult, LiquidationScratch, LiquidationStateTracker,
-    LiquidityLevel, MarginCallConfig, MarginMode, MarginModel, MonotonicityGuarantee,
-    OptionLiqParams, PerPositionLinearModel, PositionSnapshot, PredicateContext, ProfitableAccount,
-    ReferencePriceMode, ResidualDecision, SocializedResidualPolicy, SurvivorDfMember, TimestampNs,
-    ValidatedAdlCandidate, XynthexOutcome, assess_health, compute_insurance_draw, decide_residual,
-    evaluate_ccp_waterfall, inverse_bankruptcy_price, inverse_liquidation_price,
-    linear_bankruptcy_price, linear_liquidation_price, linear_liquidation_price_cross,
+    AuctionCancelReason, BookLiquidityView, CloseOutcome, CloseoutConfig, CloseoutOrdering,
+    CloseoutOutcome, CloseoutPolicy, CloseoutTarget, CollateralPriority, CounterpartyCandidate,
+    DefaultWaterfallPolicy, DeficitResolution, DutchAuctionConfig, InstrumentMarginProfile,
+    InsuranceFund, InsuranceFundConfig, InsuranceInflowSource, InversePositionParams,
+    LeftoverQuantaPolicy, LinearInstrumentRates, LinearPositionParams, LiquidationError,
+    LiquidationIntent, LiquidationPhase, LiquidationPriceResult, LiquidationScratch,
+    LiquidationStateTracker, LiquidityLevel, MarginCallConfig, MarginMode, MarginModel,
+    MonotonicityGuarantee, OptionLiqParams, PenaltySplitConfig, PerPositionLinearModel,
+    PositionSnapshot, PredicateContext, ProfitableAccount, ReferencePriceMode, ResidualDecision,
+    SocializedResidualPolicy, SurvivorDfMember, TimestampNs, ValidatedAdlCandidate, XynthexOutcome,
+    assess_health, cancel_auction_intent, compute_insurance_draw, decide_residual,
+    dutch_auction_clearing_price, dutch_auction_discount_bps, evaluate_ccp_waterfall,
+    inverse_bankruptcy_price, inverse_liquidation_price, linear_bankruptcy_price,
+    linear_liquidation_price, linear_liquidation_price_cross,
     linear_liquidation_price_cross_ceteris_paribus, option_liquidation_price,
     plan_adl_with_scratch, plan_batch_with_scratch, plan_closeout_with_scratch,
-    plan_socialized_loss,
+    plan_socialized_loss, settle_auction_bid, split_liquidation_penalty,
 };
 
 struct TestBook {
@@ -1237,4 +1239,112 @@ fn generic_prorata_and_socialized_loss_one_quantum_residual_and_ccp_waterfall() 
     assert_eq!(wf.survivors_df_drawn, 400);
     assert_eq!(wf.remaining_uncovered, 0);
     assert_eq!(debits, vec![(1, 100), (2, 300)]);
+}
+
+#[test]
+fn auction_dutch_curve_and_penalty_split() {
+    let sell_cfg = DutchAuctionConfig {
+        auction_id: 77,
+        account: 901,
+        start_ts: TimestampNs(1_000_000_000),
+        duration_ns: 60_000_000_000,
+        start_discount_bps: 50,
+        max_discount_bps: 650,
+        tick_size: 5,
+        is_sell: true,
+    };
+
+    assert_eq!(
+        dutch_auction_discount_bps(&sell_cfg, TimestampNs(1_000_000_000)).unwrap(),
+        50
+    );
+    assert_eq!(
+        dutch_auction_discount_bps(&sell_cfg, TimestampNs(31_000_000_000)).unwrap(),
+        350
+    );
+    assert_eq!(
+        dutch_auction_discount_bps(&sell_cfg, TimestampNs(61_000_000_000)).unwrap(),
+        650
+    );
+    // Clamped past auction end.
+    assert_eq!(
+        dutch_auction_discount_bps(&sell_cfg, TimestampNs(120_000_000_000)).unwrap(),
+        650
+    );
+
+    // Sell prices decay monotonically and align to tick_size = 5.
+    let p_start =
+        dutch_auction_clearing_price(&sell_cfg, 10_000, TimestampNs(1_000_000_000)).unwrap();
+    let p_mid =
+        dutch_auction_clearing_price(&sell_cfg, 10_000, TimestampNs(31_000_000_000)).unwrap();
+    let p_end =
+        dutch_auction_clearing_price(&sell_cfg, 10_000, TimestampNs(61_000_000_000)).unwrap();
+    assert_eq!(p_start, 9_950);
+    assert_eq!(p_mid, 9_650);
+    assert_eq!(p_end, 9_350);
+    assert!(p_start > p_mid && p_mid > p_end);
+    assert_eq!(p_mid % 5, 0);
+
+    // Short buyback climbs monotonically via ceil_to_tick.
+    let buy_cfg = DutchAuctionConfig {
+        is_sell: false,
+        ..sell_cfg
+    };
+    let b_start =
+        dutch_auction_clearing_price(&buy_cfg, 10_001, TimestampNs(1_000_000_000)).unwrap();
+    let b_mid =
+        dutch_auction_clearing_price(&buy_cfg, 10_001, TimestampNs(31_000_000_000)).unwrap();
+    let b_end =
+        dutch_auction_clearing_price(&buy_cfg, 10_001, TimestampNs(61_000_000_000)).unwrap();
+    assert!(b_start <= b_mid && b_mid <= b_end);
+    assert_eq!(b_start % 5, 0);
+    assert_eq!(b_end % 5, 0);
+
+    let settle =
+        settle_auction_bid(&sell_cfg, 10, 555, 10_000, TimestampNs(31_000_000_000)).unwrap();
+    assert_eq!(
+        settle,
+        LiquidationIntent::SettleAuction {
+            intent_id: 10,
+            account: 901,
+            auction_id: 77,
+            bidder_account: 555,
+            clearing_price_ticks: 9_650,
+        }
+    );
+
+    let cancel =
+        cancel_auction_intent(&sell_cfg, 11, AuctionCancelReason::AccountRecovered).unwrap();
+    assert_eq!(
+        cancel,
+        LiquidationIntent::CancelAuction {
+            intent_id: 11,
+            account: 901,
+            auction_id: 77,
+            reason: AuctionCancelReason::AccountRecovered,
+        }
+    );
+
+    // Penalty split conservation and remainder routing.
+    let split_ins_cfg = PenaltySplitConfig {
+        liquidator_bps: 3_333,
+        insurance_bps: 3_333,
+        venue_bps: 3_334,
+        insurance_inflows_enabled: true,
+    };
+    for total in [0_u128, 1, 7, 1_003, 999_999_999_997] {
+        let s = split_liquidation_penalty(total, &split_ins_cfg).unwrap();
+        assert_eq!(
+            s.liquidator_quanta + s.insurance_quanta + s.venue_quanta,
+            total
+        );
+    }
+
+    let split_no_ins_cfg = PenaltySplitConfig {
+        insurance_inflows_enabled: false,
+        ..split_ins_cfg
+    };
+    let s_no_ins = split_liquidation_penalty(1_003, &split_no_ins_cfg).unwrap();
+    assert_eq!(s_no_ins.insurance_quanta, 0);
+    assert_eq!(s_no_ins.liquidator_quanta + s_no_ins.venue_quanta, 1_003);
 }

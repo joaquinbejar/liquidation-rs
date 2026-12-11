@@ -1,6 +1,6 @@
 [package]
 name = "liquidation-rs"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -15,8 +15,10 @@ exclude = ["alloc-tests"]
 [features]
 default = []
 serde = ["dep:serde"]
+analytics = ["dep:libm"]
 
 [dependencies]
+libm = { version = "0.2", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 thiserror = "2"
 

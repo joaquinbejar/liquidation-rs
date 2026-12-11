@@ -2,6 +2,11 @@
 
 #![allow(missing_docs)]
 
+#[cfg(feature = "analytics")]
+use liquidation_rs::analytics::{
+    BookDepthModel, CascadeConfig, SimulatedAccount, simulate_cascade,
+};
+
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
@@ -264,6 +269,55 @@ fn bench_stepped_closeout_and_batch(c: &mut Criterion) {
                     &mut adl_scratch,
                 )
                 .unwrap(),
+            )
+        });
+    });
+
+    #[cfg(feature = "analytics")]
+    bench_cascade_simulator_500_accounts(c);
+}
+
+#[cfg(feature = "analytics")]
+#[allow(clippy::float_arithmetic)]
+fn bench_cascade_simulator_500_accounts(c: &mut Criterion) {
+    let accounts: Vec<SimulatedAccount> = (0..500_u64)
+        .map(|i| SimulatedAccount {
+            account_id: i + 1,
+            initial_cash: 800.0 + ((i % 20) as f64) * 150.0,
+            position_qty: 100.0,
+            entry_price: 100.0,
+            initial_margin_rate: 0.10,
+            maintenance_margin_rate: 0.05,
+        })
+        .collect();
+    let book = BookDepthModel {
+        bid_levels: (0..20_u128)
+            .map(|lvl| LiquidityLevel {
+                price_ticks: 90 - lvl,
+                qty_lots: 1_500,
+            })
+            .collect(),
+        ask_levels: vec![LiquidityLevel {
+            price_ticks: 101,
+            qty_lots: 10_000,
+        }],
+        tick_scale: 1.0,
+        lot_scale: 1.0,
+        replenishment_rate: 0.25,
+    };
+    let cfg = CascadeConfig {
+        initial_mark_price: 100.0,
+        initial_shock_pct: -0.15,
+        permanent_impact_gamma: 0.0002,
+        max_unfilled_slippage_pct: 0.25,
+        closeout_fee_rate: 0.0005,
+        initial_insurance_fund: 50_000.0,
+        max_rounds: 16,
+    };
+    c.bench_function("cascade_simulator_500_accounts", |b| {
+        b.iter(|| {
+            black_box(
+                simulate_cascade(black_box(&accounts), black_box(&book), black_box(&cfg)).unwrap(),
             )
         });
     });

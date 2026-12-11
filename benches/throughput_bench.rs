@@ -9,6 +9,11 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+#[cfg(feature = "analytics")]
+use liquidation_rs::analytics::{
+    BookDepthModel, CascadeConfig, SimulatedAccount, simulate_cascade,
+};
+
 use liquidation_rs::{
     AccountHealth, AccountSnapshot, AdlInstrumentInput, AdlPolicy, Adr0014Ranking,
     BookLiquidityView, CloseTimeInForce, CloseoutConfig, CloseoutOrdering, CloseoutPolicy,
@@ -315,11 +320,58 @@ fn main() {
         },
     );
 
+    #[allow(unused_mut)]
+    let mut rows = vec![s1, s2, s3, s4, s5, s6, s7, s8, s9, s10];
+
+    #[cfg(feature = "analytics")]
+    {
+        let accounts: Vec<SimulatedAccount> = (0..500_u64)
+            .map(|i| SimulatedAccount {
+                account_id: i + 1,
+                initial_cash: 800.0 + ((i % 20) as f64) * 150.0,
+                position_qty: 100.0,
+                entry_price: 100.0,
+                initial_margin_rate: 0.10,
+                maintenance_margin_rate: 0.05,
+            })
+            .collect();
+        let book = BookDepthModel {
+            bid_levels: (0..20_u128)
+                .map(|lvl| LiquidityLevel {
+                    price_ticks: 90 - lvl,
+                    qty_lots: 1_500,
+                })
+                .collect(),
+            ask_levels: vec![LiquidityLevel {
+                price_ticks: 101,
+                qty_lots: 10_000,
+            }],
+            tick_scale: 1.0,
+            lot_scale: 1.0,
+            replenishment_rate: 0.25,
+        };
+        let cfg = CascadeConfig {
+            initial_mark_price: 100.0,
+            initial_shock_pct: -0.15,
+            permanent_impact_gamma: 0.0002,
+            max_unfilled_slippage_pct: 0.25,
+            closeout_fee_rate: 0.0005,
+            initial_insurance_fund: 50_000.0,
+            max_rounds: 16,
+        };
+        let s11 = measure("cascade_simulator_500_accounts", 1, 1, 500, || {
+            let _ = black_box(
+                simulate_cascade(black_box(&accounts), black_box(&book), black_box(&cfg)).unwrap(),
+            );
+        });
+        rows.push(s11);
+    }
+
     println!(
         "| Benchmark | p50 (ns) | p95 (ns) | p99 (ns) | p99.9 (ns) | Mean (ns) | Throughput |"
     );
     println!("|---|---:|---:|---:|---:|---:|---:|");
-    for s in [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10] {
+    for s in rows {
         println!(
             "| {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.2} M ops/s |",
             s.name,

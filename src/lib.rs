@@ -10,6 +10,9 @@
 #![deny(missing_docs)]
 
 pub mod adl;
+#[cfg(feature = "analytics")]
+pub mod analytics;
+pub mod auction;
 pub mod closeout;
 pub mod default_waterfall;
 pub mod health;
@@ -25,6 +28,17 @@ pub use adl::{
     AdlInstrumentInput, AdlPlan, AdlPolicy, AdlRankingPolicy, AdlRecord, Adr0014Ranking,
     CounterpartyCandidate, LeftoverQuantaPolicy, PlannedAdlMatch, ValidatedAdlCandidate,
     plan_adl_with_scratch,
+};
+#[cfg(feature = "analytics")]
+pub use analytics::{
+    AlmgrenChrissParams, AnalyticsError, BookDepthModel, CascadeConfig, CascadeReport,
+    CascadeRoundSummary, OptimalSchedule, SimulatedAccount, TradeSlice,
+    calibrate_temporary_impact_eta, compute_optimal_schedule, simulate_cascade,
+};
+pub use auction::{
+    DutchAuctionConfig, PenaltySplit, PenaltySplitConfig, cancel_auction_intent,
+    dutch_auction_clearing_price, dutch_auction_discount_bps, settle_auction_bid,
+    split_liquidation_penalty,
 };
 pub use closeout::{
     CloseoutConfig, CloseoutPlan, CloseoutPolicy, plan_batch_with_scratch,
