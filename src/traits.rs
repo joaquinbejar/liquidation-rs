@@ -123,6 +123,42 @@ pub trait MarginModel {
     /// Declares whether the full target predicate is guaranteed monotone over `ctx`.
     fn monotone_domain(&self, ctx: &PredicateContext<'_>) -> MonotonicityGuarantee;
 
+    /// Declares whether the full target predicate is guaranteed monotone for the single-leg
+    /// close at `ctx.positions[position_index]` across `0..=level_lots` at `price_ticks`.
+    ///
+    /// Default implementation delegates to [`Self::monotone_domain`]. Models supporting `O(1)`
+    /// position-indexed lookups (such as [`PerPositionLinearModel`]) override this to avoid
+    /// scanning `ctx.positions` by `instrument_id` and to disambiguate duplicate instrument rows.
+    #[inline]
+    fn single_leg_monotone_for_position(
+        &self,
+        ctx: &PredicateContext<'_>,
+        _position_index: usize,
+        _price_ticks: u128,
+        _level_lots: u64,
+    ) -> MonotonicityGuarantee {
+        self.monotone_domain(ctx)
+    }
+
+    /// Declares whether the margin-only predicate (`collateral_after >= target_margin_after`) is
+    /// monotonically non-decreasing in closed lots for `ctx.positions[position_index]` across
+    /// `0..=level_lots` at `price_ticks` while per-lot cash delta is non-positive (`<= 0`).
+    ///
+    /// When `true` and [`Self::single_leg_monotone_for_position`] returns
+    /// [`MonotonicityGuarantee::NotGuaranteed`], stepped closeouts can bisect in `O(log k)` for
+    /// the minimal margin-curing lot count and check cash once at that point instead of running
+    /// a linear lot-by-lot scan.
+    #[inline]
+    fn single_leg_margin_only_monotone(
+        &self,
+        _ctx: &PredicateContext<'_>,
+        _position_index: usize,
+        _price_ticks: u128,
+        _level_lots: u64,
+    ) -> bool {
+        false
+    }
+
     /// Returns `true` when [`Self::margin_for`] equals the exact sum of [`Self::position_margin`]
     /// across all positions, enabling `O(1)` incremental updates during stepped sweeps.
     #[inline]
@@ -295,30 +331,27 @@ const fn validate_rates(r: LinearInstrumentRates) -> Result<(), LiquidationError
     Ok(())
 }
 
-fn single_leg_is_monotone(
+struct SingleLegStepBounds {
+    min_cash_delta_per_lot: i128,
+    max_cash_delta_per_lot: i128,
+    cash_delta_k1: i128,
+}
+
+fn single_leg_margin_step_bounds(
     ctx: &PredicateContext<'_>,
     pos: &PositionSnapshot,
     price_ticks: u128,
-    level_lots: u64,
     target_rate_num: i128,
     rate_den: i128,
-) -> bool {
-    let Ok(mark_i) = i128::try_from(pos.mark_price_ticks) else {
-        return false;
-    };
-    let Ok(exec_i) = i128::try_from(price_ticks) else {
-        return false;
-    };
-    let Some(units_contract) = i128::from(pos.lot_size).checked_mul(pos.contract_num) else {
-        return false;
-    };
-    let Some(price_diff) = (if pos.quantity_lots > 0 {
+) -> Option<SingleLegStepBounds> {
+    let mark_i = i128::try_from(pos.mark_price_ticks).ok()?;
+    let exec_i = i128::try_from(price_ticks).ok()?;
+    let units_contract = i128::from(pos.lot_size).checked_mul(pos.contract_num)?;
+    let price_diff = if pos.quantity_lots > 0 {
         exec_i.checked_sub(mark_i)
     } else {
         mark_i.checked_sub(exec_i)
-    }) else {
-        return false;
-    };
+    }?;
 
     // 1. Strict continuous inequality: margin release + favorable PnL strictly exceeds fee + slippage.
     let fee_den_u = ctx.taker_fee_den as u128;
@@ -330,99 +363,159 @@ fn single_leg_is_monotone(
     } else {
         if price_diff > 0 {
             let pnl_gain = crate::math::U256::mul_u128(price_diff.unsigned_abs(), rate_den_u);
-            let Some(sum) = gain_scaled.checked_add(pnl_gain) else {
-                return false;
-            };
-            gain_scaled = sum;
+            gain_scaled = gain_scaled.checked_add(pnl_gain)?;
         }
         0_u128
     };
-    let Some(gain_scaled) = gain_scaled.mul_u256_u128(fee_den_u) else {
-        return false;
-    };
+    let gain_scaled = gain_scaled.mul_u256_u128(fee_den_u)?;
     let rhs_fee = crate::math::U256::mul_u128(price_ticks, ctx.taker_fee_num as u128);
-    let Some(fee_scaled) = rhs_fee.mul_u256_u128(rate_den_u) else {
-        return false;
-    };
-    let Some(den_prod) = rate_den_u.checked_mul(fee_den_u) else {
-        return false;
-    };
+    let fee_scaled = rhs_fee.mul_u256_u128(rate_den_u)?;
+    let den_prod = rate_den_u.checked_mul(fee_den_u)?;
     let slip_scaled = crate::math::U256::mul_u128(slip, den_prod);
-    let Some(cost_scaled) = fee_scaled.checked_add(slip_scaled) else {
-        return false;
-    };
+    let cost_scaled = fee_scaled.checked_add(slip_scaled)?;
     if gain_scaled <= cost_scaled {
-        return false;
+        return None;
     }
 
     // 2. Exact discrete 1-lot step lower bound accounting for floor/ceil rounding.
-    let Ok(min_notional_per_lot) = mul_div_i128(
+    let min_notional_per_lot = mul_div_i128(
         units_contract,
         mark_i,
         pos.contract_den,
         RoundingMode::Floor,
-    ) else {
-        return false;
-    };
-    let Ok(min_margin_release_per_lot) = mul_div_i128(
+    )
+    .ok()?;
+    let min_margin_release_per_lot = mul_div_i128(
         min_notional_per_lot,
         target_rate_num,
         rate_den,
         RoundingMode::Floor,
-    ) else {
-        return false;
-    };
-    let Ok(min_pnl_per_lot) = mul_div_i128(
+    )
+    .ok()?;
+    let min_pnl_per_lot = mul_div_i128(
         units_contract,
         price_diff,
         pos.contract_den,
         RoundingMode::Floor,
-    ) else {
-        return false;
-    };
-    let Ok(max_gross_per_lot) =
-        mul_div_i128(units_contract, exec_i, pos.contract_den, RoundingMode::Up)
-    else {
-        return false;
-    };
-    let Ok(max_fee_per_lot) = mul_div_i128(
+    )
+    .ok()?;
+    let max_gross_per_lot =
+        mul_div_i128(units_contract, exec_i, pos.contract_den, RoundingMode::Up).ok()?;
+    let max_fee_per_lot = mul_div_i128(
         max_gross_per_lot,
         ctx.taker_fee_num,
         ctx.taker_fee_den,
         RoundingMode::Up,
-    ) else {
-        return false;
-    };
-    let Some(min_col_delta_per_lot) = min_pnl_per_lot.checked_sub(max_fee_per_lot) else {
-        return false;
-    };
-    let Some(min_net_margin_step) = min_margin_release_per_lot.checked_add(min_col_delta_per_lot)
-    else {
-        return false;
-    };
+    )
+    .ok()?;
+    let min_col_delta_per_lot = min_pnl_per_lot.checked_sub(max_fee_per_lot)?;
+    let min_net_margin_step = min_margin_release_per_lot.checked_add(min_col_delta_per_lot)?;
     if min_net_margin_step < 0 {
-        return false;
+        return None;
     }
 
-    // 3. Cash leg check: cash cannot decrease per lot, or stays >= 0 across 1..=k_max.
-    let Some(min_cash_delta_per_lot) = pos
+    // 3. Per-lot cash bounds + exact 1-lot best cash delta.
+    let min_cash_delta_per_lot = pos
         .estimated_cash_release_per_lot
-        .checked_add(min_col_delta_per_lot)
+        .checked_add(min_col_delta_per_lot)?;
+    let max_pnl_per_lot = mul_div_i128(
+        units_contract,
+        price_diff,
+        pos.contract_den,
+        RoundingMode::Up,
+    )
+    .ok()?;
+    let min_gross_per_lot = mul_div_i128(
+        units_contract,
+        exec_i,
+        pos.contract_den,
+        RoundingMode::Floor,
+    )
+    .ok()?;
+    let min_fee_per_lot = mul_div_i128(
+        min_gross_per_lot,
+        ctx.taker_fee_num,
+        ctx.taker_fee_den,
+        RoundingMode::Floor,
+    )
+    .ok()?;
+    let max_col_delta_per_lot = max_pnl_per_lot.checked_sub(min_fee_per_lot)?;
+    let max_cash_delta_per_lot = pos
+        .estimated_cash_release_per_lot
+        .checked_add(max_col_delta_per_lot)?;
+    let fee_k1 = mul_div_i128(
+        min_gross_per_lot,
+        ctx.taker_fee_num,
+        ctx.taker_fee_den,
+        RoundingMode::Up,
+    )
+    .ok()?;
+    let col_delta_k1 = min_pnl_per_lot.checked_sub(fee_k1)?;
+    let cash_delta_k1 = pos
+        .estimated_cash_release_per_lot
+        .checked_add(col_delta_k1)?;
+
+    Some(SingleLegStepBounds {
+        min_cash_delta_per_lot,
+        max_cash_delta_per_lot,
+        cash_delta_k1,
+    })
+}
+
+fn single_leg_is_monotone(
+    ctx: &PredicateContext<'_>,
+    pos: &PositionSnapshot,
+    price_ticks: u128,
+    level_lots: u64,
+    target_rate_num: i128,
+    rate_den: i128,
+) -> bool {
+    let Some(bounds) =
+        single_leg_margin_step_bounds(ctx, pos, price_ticks, target_rate_num, rate_den)
     else {
         return false;
     };
-    if min_cash_delta_per_lot >= 0 {
+
+    // Cash leg is non-decreasing per lot: cash >= 0 stays >= 0, cash < 0 can only improve.
+    if bounds.min_cash_delta_per_lot >= 0 {
+        return true;
+    }
+    // Cash leg is strictly negative across the entire level 1..=k_max (constantly false -> trivially monotone).
+    if bounds.max_cash_delta_per_lot <= 0
+        && ctx
+            .snapshot
+            .cash
+            .checked_add(bounds.cash_delta_k1)
+            .is_some_and(|c| c < 0)
+    {
         return true;
     }
     let k_max = level_lots.min(pos.quantity_lots.unsigned_abs());
     let k_max_i = i128::from(k_max);
-    let Some(worst_cash_delta) = k_max_i.checked_mul(min_cash_delta_per_lot) else {
+    let Some(worst_cash_delta) = k_max_i.checked_mul(bounds.min_cash_delta_per_lot) else {
         return false;
     };
     ctx.snapshot
         .cash
         .checked_add(worst_cash_delta)
         .is_some_and(|c| c >= 0)
+}
+
+fn single_leg_valid_ctx_and_pos(
+    ctx: &PredicateContext<'_>,
+    pos: &PositionSnapshot,
+    level_lots: u64,
+) -> bool {
+    level_lots > 0
+        && pos.quantity_lots != 0
+        && pos.mark_price_ticks > 0
+        && pos.lot_size > 0
+        && pos.contract_num > 0
+        && pos.contract_den > 0
+        && ctx.snapshot.marks_known
+        && ctx.taker_fee_den > 0
+        && ctx.taker_fee_num >= 0
+        && ctx.taker_fee_num < ctx.taker_fee_den
 }
 
 impl MarginModel for PerPositionLinearModel {
@@ -470,22 +563,12 @@ impl MarginModel for PerPositionLinearModel {
     }
 
     fn monotone_domain(&self, ctx: &PredicateContext<'_>) -> MonotonicityGuarantee {
-        if !ctx.snapshot.marks_known
-            || ctx.taker_fee_den <= 0
-            || ctx.taker_fee_num < 0
-            || ctx.taker_fee_num >= ctx.taker_fee_den
-        {
-            return MonotonicityGuarantee::NotGuaranteed;
-        }
         match ctx.query {
             MonotonicityQuery::SingleLegClose {
                 instrument_id,
                 price_ticks,
                 level_lots,
             } => {
-                if level_lots == 0 {
-                    return MonotonicityGuarantee::NotGuaranteed;
-                }
                 let Some(pos) = ctx
                     .positions
                     .iter()
@@ -493,34 +576,7 @@ impl MarginModel for PerPositionLinearModel {
                 else {
                     return MonotonicityGuarantee::NotGuaranteed;
                 };
-                if pos.quantity_lots == 0
-                    || pos.mark_price_ticks == 0
-                    || pos.lot_size == 0
-                    || pos.contract_num <= 0
-                    || pos.contract_den <= 0
-                {
-                    return MonotonicityGuarantee::NotGuaranteed;
-                }
-                let r = self.rates_for(instrument_id);
-                let target_rate_num = match ctx.target {
-                    CloseoutTarget::Maintenance => r.mm_rate_num,
-                    CloseoutTarget::Initial => r.im_rate_num,
-                    CloseoutTarget::Flat => {
-                        return MonotonicityGuarantee::PredicateMonotone;
-                    }
-                };
-                if single_leg_is_monotone(
-                    ctx,
-                    pos,
-                    price_ticks,
-                    level_lots,
-                    target_rate_num,
-                    r.rate_den,
-                ) {
-                    MonotonicityGuarantee::PredicateMonotone
-                } else {
-                    MonotonicityGuarantee::NotGuaranteed
-                }
+                self.single_leg_monotone_for_pos(ctx, pos, price_ticks, level_lots)
             }
             MonotonicityQuery::ProRataPortfolio { .. } => {
                 // Under additive linear margin with Flat target or per-leg monotone release >= cost,
@@ -531,6 +587,79 @@ impl MarginModel for PerPositionLinearModel {
                 // Pure linear model cannot price or certify non-linear option scenario shocks.
                 MonotonicityGuarantee::NotGuaranteed
             }
+        }
+    }
+
+    #[inline]
+    fn single_leg_monotone_for_position(
+        &self,
+        ctx: &PredicateContext<'_>,
+        position_index: usize,
+        price_ticks: u128,
+        level_lots: u64,
+    ) -> MonotonicityGuarantee {
+        let Some(pos) = ctx.positions.get(position_index) else {
+            return MonotonicityGuarantee::NotGuaranteed;
+        };
+        self.single_leg_monotone_for_pos(ctx, pos, price_ticks, level_lots)
+    }
+
+    #[inline]
+    fn single_leg_margin_only_monotone(
+        &self,
+        ctx: &PredicateContext<'_>,
+        position_index: usize,
+        price_ticks: u128,
+        level_lots: u64,
+    ) -> bool {
+        let Some(pos) = ctx.positions.get(position_index) else {
+            return false;
+        };
+        if !single_leg_valid_ctx_and_pos(ctx, pos, level_lots) {
+            return false;
+        }
+        let r = self.rates_for(pos.instrument_id);
+        let target_rate_num = match ctx.target {
+            CloseoutTarget::Maintenance => r.mm_rate_num,
+            CloseoutTarget::Initial => r.im_rate_num,
+            CloseoutTarget::Flat => return false,
+        };
+        single_leg_margin_step_bounds(ctx, pos, price_ticks, target_rate_num, r.rate_den)
+            .is_some_and(|b| b.max_cash_delta_per_lot <= 0)
+    }
+}
+
+impl PerPositionLinearModel {
+    #[inline]
+    fn single_leg_monotone_for_pos(
+        &self,
+        ctx: &PredicateContext<'_>,
+        pos: &PositionSnapshot,
+        price_ticks: u128,
+        level_lots: u64,
+    ) -> MonotonicityGuarantee {
+        if !single_leg_valid_ctx_and_pos(ctx, pos, level_lots) {
+            return MonotonicityGuarantee::NotGuaranteed;
+        }
+        let r = self.rates_for(pos.instrument_id);
+        let target_rate_num = match ctx.target {
+            CloseoutTarget::Maintenance => r.mm_rate_num,
+            CloseoutTarget::Initial => r.im_rate_num,
+            CloseoutTarget::Flat => {
+                return MonotonicityGuarantee::PredicateMonotone;
+            }
+        };
+        if single_leg_is_monotone(
+            ctx,
+            pos,
+            price_ticks,
+            level_lots,
+            target_rate_num,
+            r.rate_den,
+        ) {
+            MonotonicityGuarantee::PredicateMonotone
+        } else {
+            MonotonicityGuarantee::NotGuaranteed
         }
     }
 }

@@ -1,7 +1,19 @@
 //! Reusable caller-owned scratch workspace enabling zero-allocation closeout & ADL planning.
 
 use crate::adl::{PlannedAdlMatch, ValidatedAdlCandidate};
+use crate::traits::{LiquidityLevel, ProRataLegContext};
 use crate::types::{LiquidationIntent, PositionSnapshot};
+
+/// Precomputed per-position metadata and slice indices into [`LiquidationScratch::pro_rata_levels_buf`]
+/// for [`crate::closeout::CloseoutPolicy::ProRataPortfolio`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CachedProRataLeg {
+    pub(crate) pos_index: usize,
+    pub(crate) is_sell: bool,
+    pub(crate) abs_qty: u64,
+    pub(crate) level_start: usize,
+    pub(crate) level_len: usize,
+}
 
 /// Ranked closeout candidate index referencing [`LiquidationScratch::positions_buf`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +69,12 @@ pub struct LiquidationScratch {
     pub adl_keys_buf: Vec<AdlRankingKey>,
     /// Matched closeout pairs awaiting `N`/`N_all` shifted flow settlement in [`crate::adl::plan_adl_with_scratch`].
     pub adl_matches_buf: Vec<PlannedAdlMatch>,
+    /// Reusable cached per-leg execution metadata for `ProRataPortfolio` (no 64-position cliff).
+    pub(crate) pro_rata_legs_buf: Vec<CachedProRataLeg>,
+    /// Flattened visible book levels referenced by [`Self::pro_rata_legs_buf`].
+    pub(crate) pro_rata_levels_buf: Vec<LiquidityLevel>,
+    /// Reusable leg monotonicity context buffer backing `MonotonicityQuery::ProRataPortfolio`.
+    pub(crate) pro_rata_contexts_buf: Vec<ProRataLegContext<'static>>,
 }
 
 impl LiquidationScratch {
@@ -73,6 +91,9 @@ impl LiquidationScratch {
             adl_order_buf: Vec::with_capacity(accounts_cap),
             adl_keys_buf: Vec::with_capacity(accounts_cap),
             adl_matches_buf: Vec::with_capacity(accounts_cap),
+            pro_rata_legs_buf: Vec::with_capacity(positions_cap),
+            pro_rata_levels_buf: Vec::with_capacity(positions_cap.saturating_mul(4)),
+            pro_rata_contexts_buf: Vec::with_capacity(positions_cap),
         }
     }
 
@@ -88,5 +109,8 @@ impl LiquidationScratch {
         self.adl_order_buf.clear();
         self.adl_keys_buf.clear();
         self.adl_matches_buf.clear();
+        self.pro_rata_legs_buf.clear();
+        self.pro_rata_levels_buf.clear();
+        self.pro_rata_contexts_buf.clear();
     }
 }
