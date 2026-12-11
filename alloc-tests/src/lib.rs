@@ -1230,6 +1230,183 @@ mod tests {
                 ..
             })
         ));
+
+        // Verify cold `LiquidationScratch::default()` on R13-1 (A-8431 z-lift),
+        // R13-2 (P8 77/1e4 gap=2 chunked exact y-lift > 256), and R13-3 (LAS 6/7 adverse sell).
+        let run_cold_check = |label: &'static str,
+                              rates: LinearInstrumentRates,
+                              pos: PositionSnapshot,
+                              gap: i128,
+                              book_px: u128,
+                              book_qty: u64,
+                              is_sell: bool,
+                              expected_lots: u64| {
+            struct SingleBook {
+                is_sell: bool,
+                levels: [LiquidityLevel; 1],
+            }
+            impl BookLiquidityView for SingleBook {
+                fn opposite_levels(
+                    &self,
+                    _instrument_id: u64,
+                    is_sell_close: bool,
+                ) -> &[LiquidityLevel] {
+                    if is_sell_close == self.is_sell {
+                        &self.levels
+                    } else {
+                        &[]
+                    }
+                }
+            }
+            let model = PerPositionLinearModel::new([], rates).unwrap();
+            let (im, mm) = model.position_margin(&pos).unwrap();
+            let pos = PositionSnapshot {
+                initial_margin: im,
+                maintenance_margin: mm,
+                ..pos
+            };
+            let snap = AccountSnapshot::new(10_000_000_000_000, mm - gap, mm - gap, im, mm);
+            let book = SingleBook {
+                is_sell,
+                levels: [LiquidityLevel {
+                    price_ticks: book_px,
+                    qty_lots: book_qty,
+                }],
+            };
+            let mut sc = LiquidationScratch::default();
+            let w_cfg = CloseoutConfig {
+                taker_fee_num: i128::from(rates.mm_rate_num),
+                taker_fee_den: i128::from(rates.rate_den),
+                ..warm_cfg
+            };
+            let _ = plan_closeout_with_scratch(
+                10,
+                7,
+                1,
+                0,
+                &snap,
+                None,
+                &[pos],
+                &[],
+                &w_cfg,
+                &model,
+                &book,
+                &mut sc,
+            )
+            .unwrap();
+            let e_cfg = CloseoutConfig {
+                taker_fee_num: i128::from(rates.mm_rate_num),
+                taker_fee_den: i128::from(rates.rate_den),
+                ..euclid_cfg
+            };
+            let pl = assert_zero_allocs(label, || {
+                plan_closeout_with_scratch(
+                    11,
+                    7,
+                    1,
+                    0,
+                    &snap,
+                    None,
+                    &[pos],
+                    &[],
+                    &e_cfg,
+                    &model,
+                    &book,
+                    &mut sc,
+                )
+                .unwrap()
+            });
+            assert_eq!(pl.outcome, CloseoutOutcome::TargetMet);
+            assert!(matches!(
+                sc.intents_buf.first(),
+                Some(LiquidationIntent::SubmitCloseOrder { qty_lots, .. }) if *qty_lots == expected_lots
+            ));
+        };
+
+        run_cold_check(
+            "cold LiquidationScratch::default() #119 R13-1 A-8431 z-lift",
+            LinearInstrumentRates {
+                im_rate_num: 14,
+                mm_rate_num: 7,
+                rate_den: 300,
+            },
+            PositionSnapshot {
+                instrument_id: 1,
+                quantity_lots: 17_293,
+                mark_price_ticks: 21_420_001,
+                index_price_ticks: 21_420_001,
+                tick_size: 1,
+                contract_num: 1,
+                contract_den: 30_000,
+                lot_size: 7,
+                initial_margin: 0,
+                maintenance_margin: 0,
+                estimated_cash_release_per_lot: 0,
+                delta_notional: 0,
+                estimated_slippage_bps: 0,
+            },
+            1,
+            21_420_004,
+            17_293,
+            true,
+            1_432,
+        );
+        run_cold_check(
+            "cold LiquidationScratch::default() #107 R13-2 P8 77/1e4 chunked y-lift",
+            LinearInstrumentRates {
+                im_rate_num: 154,
+                mm_rate_num: 77,
+                rate_den: 10_000,
+            },
+            PositionSnapshot {
+                instrument_id: 1,
+                quantity_lots: -18_570_000,
+                mark_price_ticks: 1_000_000_007,
+                index_price_ticks: 1_000_000_007,
+                tick_size: 1,
+                contract_num: 1,
+                contract_den: 1_000_000,
+                lot_size: 1,
+                initial_margin: 0,
+                maintenance_margin: 0,
+                estimated_cash_release_per_lot: 0,
+                delta_notional: 0,
+                estimated_slippage_bps: 0,
+            },
+            2,
+            1_000_000_006,
+            3_000_000,
+            false,
+            1_998_577,
+        );
+        run_cold_check(
+            "cold LiquidationScratch::default() #120 R13-3 LAS 6/7 adverse sell",
+            LinearInstrumentRates {
+                im_rate_num: 12,
+                mm_rate_num: 6,
+                rate_den: 7,
+            },
+            PositionSnapshot {
+                instrument_id: 1,
+                quantity_lots: 1_269_423_061,
+                mark_price_ticks: 963_550_374_867,
+                index_price_ticks: 963_550_374_867,
+                tick_size: 1,
+                contract_num: 1,
+                contract_den: 1_000_000_000,
+                lot_size: 1,
+                initial_margin: 0,
+                maintenance_margin: 0,
+                estimated_cash_release_per_lot: 0,
+                delta_notional: 0,
+                estimated_slippage_bps: 0,
+            },
+            1,
+            963_550_374_866,
+            1_269_423_061,
+            true,
+            364_848_772,
+        );
     }
 
     #[test]

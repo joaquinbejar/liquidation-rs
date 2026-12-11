@@ -912,6 +912,11 @@ fn bench_gapped_closeout_insurance_and_waterfall(c: &mut Criterion) {
     assert_eq!(r5p3_plan.intents_count, 1);
     assert_eq!(r5p3_plan.projected_cash, 89);
     assert_eq!(r5p3_plan.projected_collateral, 2_998_467);
+    assert!(
+        r5p3_plan.evals_used <= 16,
+        "2m_fractional evals={}",
+        r5p3_plan.evals_used
+    );
     assert!(matches!(
         affine_scratch.intents_buf[0],
         LiquidationIntent::SubmitCloseOrder {
@@ -2152,6 +2157,297 @@ fn bench_gapped_closeout_insurance_and_waterfall(c: &mut Criterion) {
                         black_box(&s5_cfg),
                         &s5_model,
                         &s5_book,
+                        &mut affine_scratch,
+                    )
+                    .unwrap(),
+                )
+            });
+        },
+    );
+
+    // 1n. R13-1 A-8431 (7/300, c_d = 30_000, lot = 7, 244 y-entries) at budget 32.
+    let a8431_model = PerPositionLinearModel::new(
+        [],
+        LinearInstrumentRates {
+            im_rate_num: 14,
+            mm_rate_num: 7,
+            rate_den: 300,
+        },
+    )
+    .unwrap();
+    let mut a8431_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: 17_293,
+        mark_price_ticks: 21_420_001,
+        index_price_ticks: 21_420_001,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 30_000,
+        lot_size: 7,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (a8431_im, a8431_mm) = a8431_model.position_margin(&a8431_pos).unwrap();
+    a8431_pos.initial_margin = a8431_im;
+    a8431_pos.maintenance_margin = a8431_mm;
+    let a8431_snap = AccountSnapshot::new(
+        1_000_000_000_000,
+        a8431_mm - 1,
+        a8431_mm - 1,
+        a8431_im,
+        a8431_mm,
+    );
+    let a8431_levels = [LiquidityLevel {
+        price_ticks: 21_420_004,
+        qty_lots: 17_293,
+    }];
+    let a8431_book = SliceBook {
+        levels: &a8431_levels,
+    };
+    let a8431_positions = [a8431_pos];
+    let a8431_cfg = CloseoutConfig {
+        taker_fee_num: 7,
+        taker_fee_den: 300,
+        max_search_evals: 32,
+        ..p1_cfg
+    };
+    let a8431_plan = plan_closeout_with_scratch(
+        17,
+        7,
+        1,
+        0,
+        &a8431_snap,
+        None,
+        &a8431_positions,
+        &[],
+        &a8431_cfg,
+        &a8431_model,
+        &a8431_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(a8431_plan.outcome, CloseoutOutcome::TargetMet);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 1_432,
+            limit_ticks: 21_420_004,
+            ..
+        }
+    ));
+    assert!(
+        a8431_plan.evals_used <= 16,
+        "a8431 b32 evals={}",
+        a8431_plan.evals_used
+    );
+    c.bench_function("stepped_book_sweep_affine_band_r13_1_a8431_budget32", |b| {
+        b.iter(|| {
+            black_box(
+                plan_closeout_with_scratch(
+                    17,
+                    7,
+                    1,
+                    0,
+                    black_box(&a8431_snap),
+                    None,
+                    black_box(&a8431_positions),
+                    &[],
+                    black_box(&a8431_cfg),
+                    &a8431_model,
+                    &a8431_book,
+                    &mut affine_scratch,
+                )
+                .unwrap(),
+            )
+        });
+    });
+
+    // 1o. R13-2 P8 77/1e4 gap=2 (>256 expanded x-entries -> chunked exact y-lift) at budget 1,000.
+    let p8_77_model = PerPositionLinearModel::new(
+        [],
+        LinearInstrumentRates {
+            im_rate_num: 154,
+            mm_rate_num: 77,
+            rate_den: 10_000,
+        },
+    )
+    .unwrap();
+    let mut p8_77_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: -18_570_000,
+        mark_price_ticks: 1_000_000_007,
+        index_price_ticks: 1_000_000_007,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 1_000_000,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (p8_77_im, p8_77_mm) = p8_77_model.position_margin(&p8_77_pos).unwrap();
+    p8_77_pos.initial_margin = p8_77_im;
+    p8_77_pos.maintenance_margin = p8_77_mm;
+    let p8_77_snap = AccountSnapshot::new(
+        1_000_000_000_000,
+        p8_77_mm - 2,
+        p8_77_mm - 2,
+        p8_77_im,
+        p8_77_mm,
+    );
+    let p8_77_positions = [p8_77_pos];
+    let p8_77_cfg = CloseoutConfig {
+        taker_fee_num: 77,
+        taker_fee_den: 10_000,
+        ..p1_cfg
+    };
+    let p8_77_plan = plan_closeout_with_scratch(
+        18,
+        7,
+        1,
+        0,
+        &p8_77_snap,
+        None,
+        &p8_77_positions,
+        &[],
+        &p8_77_cfg,
+        &p8_77_model,
+        &p8s_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(p8_77_plan.outcome, CloseoutOutcome::TargetMet);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 1_998_577,
+            limit_ticks: 1_000_000_006,
+            ..
+        }
+    ));
+    assert!(
+        p8_77_plan.evals_used <= 64,
+        "p8_77 gap2 evals={}",
+        p8_77_plan.evals_used
+    );
+    c.bench_function(
+        "stepped_book_sweep_affine_band_r13_2_p8_77_1e4_gap2_budget1k",
+        |b| {
+            b.iter(|| {
+                black_box(
+                    plan_closeout_with_scratch(
+                        18,
+                        7,
+                        1,
+                        0,
+                        black_box(&p8_77_snap),
+                        None,
+                        black_box(&p8_77_positions),
+                        &[],
+                        black_box(&p8_77_cfg),
+                        &p8_77_model,
+                        &p8s_book,
+                        &mut affine_scratch,
+                    )
+                    .unwrap(),
+                )
+            });
+        },
+    );
+
+    // 1p. R13-3 LAS 6/7 c_d=1e9 adverse-sell borrow span-doubling at budget 1,000.
+    let las_model = PerPositionLinearModel::new(
+        [],
+        LinearInstrumentRates {
+            im_rate_num: 12,
+            mm_rate_num: 6,
+            rate_den: 7,
+        },
+    )
+    .unwrap();
+    let mut las_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: 1_269_423_061,
+        mark_price_ticks: 963_550_374_867,
+        index_price_ticks: 963_550_374_867,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 1_000_000_000,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (las_im, las_mm) = las_model.position_margin(&las_pos).unwrap();
+    las_pos.initial_margin = las_im;
+    las_pos.maintenance_margin = las_mm;
+    let las_snap = AccountSnapshot::new(10_000_000_000_000, las_mm - 1, las_mm - 1, las_im, las_mm);
+    let las_levels = [LiquidityLevel {
+        price_ticks: 963_550_374_866,
+        qty_lots: 1_269_423_061,
+    }];
+    let las_book = SliceBook {
+        levels: &las_levels,
+    };
+    let las_positions = [las_pos];
+    let las_cfg = CloseoutConfig {
+        taker_fee_num: 6,
+        taker_fee_den: 7,
+        ..p1_cfg
+    };
+    let las_plan = plan_closeout_with_scratch(
+        19,
+        7,
+        1,
+        0,
+        &las_snap,
+        None,
+        &las_positions,
+        &[],
+        &las_cfg,
+        &las_model,
+        &las_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(las_plan.outcome, CloseoutOutcome::TargetMet);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 364_848_772,
+            limit_ticks: 963_550_374_866,
+            ..
+        }
+    ));
+    assert!(
+        las_plan.evals_used <= 32,
+        "las 6/7 evals={}",
+        las_plan.evals_used
+    );
+    c.bench_function(
+        "stepped_book_sweep_affine_band_r13_3_las_6_7_1e9_budget1k",
+        |b| {
+            b.iter(|| {
+                black_box(
+                    plan_closeout_with_scratch(
+                        19,
+                        7,
+                        1,
+                        0,
+                        black_box(&las_snap),
+                        None,
+                        black_box(&las_positions),
+                        &[],
+                        black_box(&las_cfg),
+                        &las_model,
+                        &las_book,
                         &mut affine_scratch,
                     )
                     .unwrap(),
