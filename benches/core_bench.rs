@@ -13,11 +13,13 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use liquidation_rs::{
     AccountHealth, AccountSnapshot, AdlInstrumentInput, AdlPolicy, Adr0014Ranking,
     BookLiquidityView, CloseTimeInForce, CloseoutConfig, CloseoutOrdering, CloseoutPolicy,
-    CloseoutTarget, CounterpartyCandidate, InversePositionParams, LinearInstrumentRates,
-    LinearPositionParams, LiquidationScratch, LiquidityLevel, PerPositionLinearModel,
-    PositionSnapshot, ReferencePriceMode, assess_health, compute_insurance_draw,
-    inverse_liquidation_price, linear_liquidation_price, plan_adl_with_scratch,
-    plan_batch_with_scratch, plan_closeout_with_scratch,
+    CloseoutTarget, CounterpartyCandidate, InstrumentMarginProfile, InversePositionParams,
+    LinearInstrumentRates, LinearPositionParams, LiquidationError, LiquidationScratch,
+    LiquidityLevel, MarginModel, MonotonicityGuarantee, MonotonicityQuery, OptionLiqParams,
+    PerPositionLinearModel, PositionSnapshot, PredicateContext, ReferencePriceMode, assess_health,
+    compute_insurance_draw, inverse_liquidation_price, linear_liquidation_price,
+    option_liquidation_price, plan_adl_with_scratch, plan_batch_with_scratch,
+    plan_closeout_with_scratch,
 };
 
 struct BenchBook {
@@ -28,6 +30,42 @@ impl BookLiquidityView for BenchBook {
     fn opposite_levels(&self, _instrument_id: u64, is_sell_close: bool) -> &[LiquidityLevel] {
         if is_sell_close { &self.levels } else { &[] }
     }
+}
+
+struct OptionMonotoneModel {
+    inner: PerPositionLinearModel,
+}
+
+impl MarginModel for OptionMonotoneModel {
+    fn margin_for(&self, positions: &[PositionSnapshot]) -> Result<(i128, i128), LiquidationError> {
+        self.inner.margin_for(positions)
+    }
+
+    fn profile(&self, instrument_id: u64) -> InstrumentMarginProfile {
+        self.inner.profile(instrument_id)
+    }
+
+    fn monotone_domain(&self, ctx: &PredicateContext<'_>) -> MonotonicityGuarantee {
+        match ctx.query {
+            MonotonicityQuery::OptionLiquidationPrice { .. } => {
+                MonotonicityGuarantee::PredicateMonotone
+            }
+            _ => self.inner.monotone_domain(ctx),
+        }
+    }
+}
+
+fn shuffled_u64s(n: usize) -> Vec<u64> {
+    let mut state = 99_u64;
+    let mut out: Vec<u64> = (0..n as u64).collect();
+    for i in (1..n).rev() {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let j = ((state >> 33) as usize) % (i + 1);
+        out.swap(i, j);
+    }
+    out
 }
 
 fn build_accounts() -> Vec<(AccountSnapshot, Option<AccountHealth>)> {
@@ -55,37 +93,43 @@ fn build_accounts() -> Vec<(AccountSnapshot, Option<AccountHealth>)> {
 
 fn bench_assess_health_healthy(c: &mut Criterion) {
     let snap = AccountSnapshot::new(10_000, 12_000, 8_000, 4_000, 2_000);
+    let prevs = [
+        Some(AccountHealth::Healthy),
+        Some(AccountHealth::ReduceOnly),
+        Some(AccountHealth::Bankrupt),
+        None,
+    ];
+    let mut idx = 0_usize;
     c.bench_function("assess_health_healthy", |b| {
         b.iter(|| {
-            black_box(assess_health(
-                black_box(&snap),
-                Some(AccountHealth::Healthy),
-            ))
+            let prev = prevs[idx & 3];
+            idx = idx.wrapping_add(1);
+            black_box(assess_health(black_box(&snap), black_box(prev)))
         });
     });
 }
 
 fn bench_assess_health_reduce_only(c: &mut Criterion) {
     let snap = AccountSnapshot::new(1_500, 1_800, 1_800, 4_000, 2_000);
+    let prevs = [
+        Some(AccountHealth::Healthy),
+        Some(AccountHealth::ReduceOnly),
+    ];
+    let mut idx = 0_usize;
     c.bench_function("assess_health_reduce_only", |b| {
         b.iter(|| {
-            black_box(assess_health(
-                black_box(&snap),
-                Some(AccountHealth::Healthy),
-            ))
+            let prev = prevs[idx & 1];
+            idx = idx.wrapping_add(1);
+            black_box(assess_health(black_box(&snap), black_box(prev)))
         });
     });
 }
 
 fn bench_assess_health_bankrupt_hysteresis(c: &mut Criterion) {
     let snap = AccountSnapshot::new(100, 1_500, 1_500, 4_000, 2_000);
+    let prev = Some(AccountHealth::Bankrupt);
     c.bench_function("assess_health_bankrupt_hysteresis", |b| {
-        b.iter(|| {
-            black_box(assess_health(
-                black_box(&snap),
-                Some(AccountHealth::Bankrupt),
-            ))
-        });
+        b.iter(|| black_box(assess_health(black_box(&snap), black_box(prev))));
     });
 }
 
@@ -145,6 +189,58 @@ fn bench_linear_and_inverse_liquidation_price(c: &mut Criterion) {
     c.bench_function("inverse_liquidation_price", |b| {
         b.iter(|| black_box(inverse_liquidation_price(black_box(&inv))));
     });
+
+    let opt_model = OptionMonotoneModel {
+        inner: PerPositionLinearModel::new(
+            [],
+            LinearInstrumentRates {
+                im_rate_num: 10,
+                mm_rate_num: 5,
+                rate_den: 100,
+            },
+        )
+        .unwrap(),
+    };
+    let opt_snap = AccountSnapshot::new(500, 500, 500, 100, 50);
+    let opt_pos = [PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: -2,
+        mark_price_ticks: 20,
+        index_price_ticks: 50_000,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        lot_size: 10,
+        initial_margin: 100,
+        maintenance_margin: 50,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: -100_000,
+        estimated_slippage_bps: 0,
+    }];
+    let opt_params = OptionLiqParams {
+        instrument_id: 10,
+        is_call: true,
+        index_lo_ticks: 1,
+        index_hi_ticks: 1_000_000_000,
+        tick_size: 1,
+        taker_fee_num: 1,
+        taker_fee_den: 1_000,
+        max_search_evals: 32,
+    };
+    c.bench_function("option_liquidation_price", |b| {
+        b.iter(|| {
+            black_box(
+                option_liquidation_price(
+                    &opt_model,
+                    black_box(&opt_snap),
+                    black_box(&opt_pos),
+                    black_box(&opt_params),
+                    |idx| Ok(black_box(idx) >= 543_210_987),
+                )
+                .unwrap(),
+            )
+        });
+    });
 }
 
 fn bench_stepped_closeout_and_batch(c: &mut Criterion) {
@@ -196,11 +292,15 @@ fn bench_stepped_closeout_and_batch(c: &mut Criterion) {
         allow_non_monotone_fallback: false,
         tif: CloseTimeInForce::Ioc,
     };
-    let mut scratch = LiquidationScratch::with_capacity(16, 64, 64);
-    let due: Vec<u64> = (0..64).rev().collect();
+    let mut scratch = LiquidationScratch::with_capacity(16, 4_096, 4_096);
+    let due_64 = shuffled_u64s(64);
+    let due_4096 = shuffled_u64s(4_096);
 
     c.bench_function("plan_batch_64_accounts", |b| {
-        b.iter(|| black_box(plan_batch_with_scratch(black_box(&due), 1, &mut scratch).len()));
+        b.iter(|| black_box(plan_batch_with_scratch(black_box(&due_64), 1, &mut scratch).len()));
+    });
+    c.bench_function("plan_batch_4096_accounts", |b| {
+        b.iter(|| black_box(plan_batch_with_scratch(black_box(&due_4096), 1, &mut scratch).len()));
     });
     c.bench_function("stepped_book_sweep_5pos_10lvl", |b| {
         b.iter(|| {
@@ -223,6 +323,96 @@ fn bench_stepped_closeout_and_batch(c: &mut Criterion) {
             )
         });
     });
+
+    let full_book = BenchBook {
+        levels: core::array::from_fn(|i| LiquidityLevel {
+            price_ticks: 100 - (i as u128 / 2),
+            qty_lots: 2,
+        }),
+    };
+    let never_curing_snap =
+        AccountSnapshot::new(-1_000_000_000, -1_000_000_000, -1_000_000_000, 0, 0);
+    let full_cfg = CloseoutConfig {
+        max_search_evals: 1_024,
+        ..cfg
+    };
+    c.bench_function("stepped_book_sweep_5pos_10lvl_full", |b| {
+        b.iter(|| {
+            black_box(
+                plan_closeout_with_scratch(
+                    1,
+                    1,
+                    1,
+                    0,
+                    black_box(&never_curing_snap),
+                    None,
+                    black_box(&positions),
+                    &[],
+                    black_box(&full_cfg),
+                    &model,
+                    &full_book,
+                    &mut scratch,
+                )
+                .unwrap(),
+            )
+        });
+    });
+
+    for (label, n_pos, partial) in [
+        ("flat_sweep_16pos_10lvl", 16_u64, false),
+        ("flat_sweep_64pos_10lvl", 64_u64, false),
+        ("flat_sweep_128pos_10lvl", 128_u64, false),
+        ("flat_sweep_64pos_partial", 64_u64, true),
+    ] {
+        let flat_positions: Vec<PositionSnapshot> = (1..=n_pos)
+            .map(|id| PositionSnapshot {
+                instrument_id: id,
+                quantity_lots: if partial && id == n_pos { 200 } else { 20 },
+                mark_price_ticks: 100,
+                index_price_ticks: 100,
+                tick_size: 1,
+                contract_num: 1,
+                contract_den: 1,
+                lot_size: 1,
+                initial_margin: 200,
+                maintenance_margin: 100,
+                estimated_cash_release_per_lot: 0,
+                delta_notional: 2_000,
+                estimated_slippage_bps: 10,
+            })
+            .collect();
+        let flat_cfg = CloseoutConfig {
+            policy: CloseoutPolicy::SteppedBookSweep {
+                ordering: CloseoutOrdering::LargestMaintenance,
+                target: CloseoutTarget::Flat,
+            },
+            ..cfg
+        };
+        let mut flat_scratch =
+            LiquidationScratch::with_capacity(n_pos as usize, (n_pos * 10) as usize, 64);
+        let flat_snap = AccountSnapshot::new(100_000, 10_000, 10_000, 20_000, 10_000);
+        c.bench_function(label, |b| {
+            b.iter(|| {
+                black_box(
+                    plan_closeout_with_scratch(
+                        1,
+                        1,
+                        1,
+                        0,
+                        black_box(&flat_snap),
+                        None,
+                        black_box(&flat_positions),
+                        &[],
+                        black_box(&flat_cfg),
+                        &model,
+                        &book,
+                        &mut flat_scratch,
+                    )
+                    .unwrap(),
+                )
+            });
+        });
+    }
 
     let adl_candidates: Vec<CounterpartyCandidate> = (1..=1_000_u64)
         .map(|id| CounterpartyCandidate {
@@ -264,6 +454,61 @@ fn bench_stepped_closeout_and_batch(c: &mut Criterion) {
                     &[],
                     5_000,
                     black_box(&adl_inputs),
+                    adl_policy,
+                    &Adr0014Ranking,
+                    &mut adl_scratch,
+                )
+                .unwrap(),
+            )
+        });
+    });
+
+    let mut adl_rng = 42_u64;
+    let adl_all_needed_candidates: Vec<CounterpartyCandidate> = (1..=1_000_u64)
+        .map(|id| {
+            adl_rng = adl_rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let r1 = adl_rng >> 33;
+            adl_rng = adl_rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let r2 = adl_rng >> 33;
+            CounterpartyCandidate {
+                account_id: id + 10,
+                position_lots: -1,
+                mark_value_quanta: 500 + (r1 % 100_000) as i128,
+                basis_quanta: 450 + (r1 % 100_000) as i128,
+                upnl_quanta: (r2 % 1_000_000) as i128 - 250_000,
+                collateral_quanta: 1_000 + (r1 % 1_000_000) as i128,
+                equity_quanta: 1_000,
+                margin_quanta: 100,
+                in_liquidation: id % 20 == 0,
+                shortfall_x_quanta: 0,
+            }
+        })
+        .collect();
+    let adl_all_needed_inputs = [AdlInstrumentInput {
+        instrument_id: 1,
+        bankrupt_qty_lots: 1_000,
+        mark_price_ticks: 100,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        is_option: false,
+        candidates: &adl_all_needed_candidates,
+    }];
+    c.bench_function("plan_adl_1000_all_needed", |b| {
+        b.iter(|| {
+            black_box(
+                plan_adl_with_scratch(
+                    1,
+                    1,
+                    1,
+                    0,
+                    &[],
+                    5_000,
+                    black_box(&adl_all_needed_inputs),
                     adl_policy,
                     &Adr0014Ranking,
                     &mut adl_scratch,
