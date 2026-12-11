@@ -170,8 +170,8 @@ pub enum SingleLegStepCertificate {
 /// (`single_leg_monotone_for_position`, `single_leg_margin_only_monotone`,
 /// `single_leg_step_certificate`, `is_additive_per_position`, `position_margin`,
 /// `position_maintenance_margin`, `exact_single_leg_cure_bounds`, `supports_next_margin_drop`,
-/// and `next_margin_drop_k`) — or use `&M` / `Box<M>` directly — to preserve `O(1)`
-/// additive, exact-bounds, and position-indexed fast paths.
+/// `next_margin_drop_k`, and `single_leg_linear_margin_rate`) — or use `&M` / `Box<M>` directly —
+/// to preserve `O(1)` additive, exact-bounds, and position-indexed fast paths.
 pub trait MarginModel {
     /// Computes `(initial_margin, maintenance_margin)` in quote quanta across `positions`.
     ///
@@ -317,6 +317,18 @@ pub trait MarginModel {
     ) -> Option<u64> {
         None
     }
+
+    /// Returns `Some((rate_num, rate_den))` when this model uses a fixed positive linear target
+    /// margin rate `ceil(notional * rate_num / rate_den)` (`rate_num > 0 && rate_den > 0`) for
+    /// `instrument_id` under `target`, or `None` otherwise.
+    #[inline]
+    fn single_leg_linear_margin_rate(
+        &self,
+        _instrument_id: u64,
+        _target: CloseoutTarget,
+    ) -> Option<(u128, u128)> {
+        None
+    }
 }
 
 impl<M: MarginModel + ?Sized> MarginModel for &M {
@@ -419,6 +431,15 @@ impl<M: MarginModel + ?Sized> MarginModel for &M {
         close_cap: u64,
     ) -> Option<u64> {
         (*self).next_margin_drop_k(pos, target, k, close_cap)
+    }
+
+    #[inline]
+    fn single_leg_linear_margin_rate(
+        &self,
+        instrument_id: u64,
+        target: CloseoutTarget,
+    ) -> Option<(u128, u128)> {
+        (*self).single_leg_linear_margin_rate(instrument_id, target)
     }
 }
 
@@ -528,6 +549,15 @@ impl<M: MarginModel + ?Sized> MarginModel for Box<M> {
         close_cap: u64,
     ) -> Option<u64> {
         (**self).next_margin_drop_k(pos, target, k, close_cap)
+    }
+
+    #[inline]
+    fn single_leg_linear_margin_rate(
+        &self,
+        instrument_id: u64,
+        target: CloseoutTarget,
+    ) -> Option<(u128, u128)> {
+        (**self).single_leg_linear_margin_rate(instrument_id, target)
     }
 }
 
@@ -1492,6 +1522,26 @@ impl MarginModel for PerPositionLinearModel {
         };
         let k_next = q.saturating_sub(rem_max).max(k + 1);
         (k_next <= close_cap).then_some(k_next)
+    }
+
+    #[inline]
+    fn single_leg_linear_margin_rate(
+        &self,
+        instrument_id: u64,
+        target: CloseoutTarget,
+    ) -> Option<(u128, u128)> {
+        let r = self.rates_for(instrument_id);
+        let num = match target {
+            CloseoutTarget::Maintenance => r.mm_rate_num,
+            CloseoutTarget::Initial => r.im_rate_num,
+            CloseoutTarget::Flat => return None,
+        };
+        if num <= 0 || r.rate_den <= 0 {
+            return None;
+        }
+        let r_n = u128::try_from(num).ok()?;
+        let r_d = u128::try_from(r.rate_den).ok()?;
+        Some((r_n, r_d))
     }
 }
 

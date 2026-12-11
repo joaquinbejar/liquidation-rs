@@ -452,6 +452,14 @@ impl MarginModel for FullDocWrapper {
     ) -> Option<u64> {
         self.0.next_margin_drop_k(pos, target, k, close_cap)
     }
+
+    fn single_leg_linear_margin_rate(
+        &self,
+        instrument_id: u64,
+        target: CloseoutTarget,
+    ) -> Option<(u128, u128)> {
+        self.0.single_leg_linear_margin_rate(instrument_id, target)
+    }
 }
 
 struct Rng(u64);
@@ -1549,9 +1557,9 @@ fn issue_96_c8_favorable_affine_band_and_small_budget_reproducers() {
     // fee = 27 bps, contract 1/cd for cd in [1_000, 100_000, 1_000_000], col = mm - 3, cash = 1e12.
     let m_c8 = linear_model(27, 54, 10_000);
     for (cd, qty, expected_k, max_evals) in [
-        (1_000_i128, 200_000_i64, 4_000_u64, 1_100_u32),
-        (100_000, 2_000_000, 400_000, 3_000),
-        (1_000_000, 20_000_000, 4_000_000, 3_000),
+        (1_000_i128, 200_000_i64, 4_000_u64, 16_u32),
+        (100_000, 2_000_000, 400_000, 16),
+        (1_000_000, 20_000_000, 4_000_000, 16),
     ] {
         let pos = make_pos(1, qty, 1_000_000, 1, cd, 1, 0, &m_c8);
         let snap = AccountSnapshot::new(
@@ -1697,4 +1705,514 @@ fn issue_96_c8_favorable_affine_band_and_small_budget_reproducers() {
         assert_eq!(plan.projected_cash, ref_cash_2491, "2491 b={budget}");
         assert_eq!(plan.projected_collateral, ref_col_2491, "2491 b={budget}");
     }
+}
+
+#[test]
+fn issue_96_r8_2_c8_c11_and_fractional_mark_all_budgets_le_16_evals() {
+    let mut scratch = LiquidationScratch::default();
+    let m = linear_model(27, 54, 10_000);
+
+    // 1. C8 (mark=1e6, 1/1k, 1/100k, 1/1M) & C11 (mark=1e9, 1/1e6, 1/1e7):
+    // Exact cure lots AND evals_used <= 16 across budgets 32..=u32::MAX.
+    for (label, mark, cd, qty, expected_k) in [
+        ("C8_1k", 1_000_000_u128, 1_000_i128, 200_000_i64, 4_000_u64),
+        ("C8_100k", 1_000_000, 100_000, 2_000_000, 400_000),
+        ("C8_1M", 1_000_000, 1_000_000, 20_000_000, 4_000_000),
+        ("C11_1M", 1_000_000_000, 1_000_000, 20_000_000, 4_000_000),
+        (
+            "C11_10M",
+            1_000_000_000,
+            10_000_000,
+            200_000_000,
+            40_000_000,
+        ),
+    ] {
+        let pos = make_pos(1, qty, mark, 1, cd, 1, 0, &m);
+        let snap = AccountSnapshot::new(
+            1_000_000_000_000,
+            pos.maintenance_margin - 3,
+            pos.maintenance_margin - 3,
+            pos.initial_margin,
+            pos.maintenance_margin,
+        );
+        let book = MapBook::sell_only(vec![(1, vec![lvl(mark + 1, qty as u64)])]);
+        for budget in [32_u32, 64, 1_024, 65_536, 1_000_000, u32::MAX] {
+            let cfg = cfg_with(
+                sweep(CloseoutTarget::Maintenance),
+                5,
+                100,
+                27,
+                10_000,
+                budget,
+            );
+            let plan = plan_closeout_for_phase_with_scratch(
+                1,
+                7,
+                1,
+                0,
+                &snap,
+                None,
+                LiquidationPhase::Active,
+                &[pos],
+                &[],
+                &cfg,
+                &m,
+                &book,
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(
+                plan.outcome,
+                CloseoutOutcome::TargetMet,
+                "{label} b={budget}"
+            );
+            assert_eq!(
+                close_orders(&scratch),
+                vec![(1, true, expected_k, mark + 1)],
+                "{label} b={budget}"
+            );
+            assert!(
+                plan.evals_used <= 16,
+                "{label} b={budget} evals={} exceeded 16",
+                plan.evals_used
+            );
+        }
+    }
+
+    // 2. N8-1 fractional mark (e_mod_cd != 0) with mm_drop_per_lot >= 1:
+    // mark = 1_000_000_001, 1/1_000_000 (e_mod_cd = 1, e_div_cd = 1_000 => 2.7 quanta/lot drop).
+    // Note: bid = mark + 1 has 0% net slope if fee = 27 bps, so check bid = mark + 2 (favorable)
+    // and verify TargetMet across small & unlimited budgets + DocWrapper parity on smaller qty.
+    let pos_frac = make_pos(1, 20_000_000, 1_000_000_001, 1, 1_000_000, 1, 0, &m);
+    let snap_frac = AccountSnapshot::new(
+        1_000_000_000_000,
+        pos_frac.maintenance_margin - 3,
+        pos_frac.maintenance_margin - 3,
+        pos_frac.initial_margin,
+        pos_frac.maintenance_margin,
+    );
+    let book_frac = MapBook::sell_only(vec![(1, vec![lvl(1_000_000_003, 20_000_000)])]);
+    for budget in [32_u32, 64, u32::MAX] {
+        let cfg = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            5,
+            100,
+            27,
+            10_000,
+            budget,
+        );
+        let plan = plan_closeout_for_phase_with_scratch(
+            2,
+            7,
+            1,
+            0,
+            &snap_frac,
+            None,
+            LiquidationPhase::Active,
+            &[pos_frac],
+            &[],
+            &cfg,
+            &m,
+            &book_frac,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(plan.outcome, CloseoutOutcome::TargetMet, "frac b={budget}");
+    }
+
+    // Fractional-mark DocWrapper vs Direct vs Brute differential on small quantities.
+    let w_frac = DocWrapper(linear_model(27, 54, 10_000));
+    assert_eq!(
+        w_frac.single_leg_linear_margin_rate(1, CloseoutTarget::Maintenance),
+        None
+    );
+    assert_eq!(
+        m.single_leg_linear_margin_rate(1, CloseoutTarget::Maintenance),
+        Some((27, 10_000))
+    );
+    for (q, dp, gap) in [(5_000_i64, 1_u128, 2_i128), (5_000, 2, 3), (-5_000, 1, 2)] {
+        let mark = 1_000_000_001_u128;
+        let px = if q > 0 { mark + dp } else { mark - dp };
+        let p = make_pos(1, q, mark, 1, 1_000, 1, 0, &m);
+        let s = AccountSnapshot::new(
+            1_000_000_000_000,
+            p.maintenance_margin - gap,
+            p.maintenance_margin - gap,
+            p.initial_margin,
+            p.maintenance_margin,
+        );
+        let b = if q > 0 {
+            MapBook::sell_only(vec![(1, vec![lvl(px, q.unsigned_abs())])])
+        } else {
+            MapBook::buy_only(vec![(1, vec![lvl(px, q.unsigned_abs())])])
+        };
+        let cfg = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            5,
+            100,
+            27,
+            10_000,
+            u32::MAX,
+        );
+        let (bo, borders, bcash, bcol) = brute_sweep(
+            &[p],
+            s.cash,
+            s.collateral,
+            CloseoutTarget::Maintenance,
+            &b,
+            &cfg,
+            &m,
+        );
+        for (lbl, mdl) in [
+            ("direct", &m as &dyn MarginModel),
+            ("doc", &w_frac as &dyn MarginModel),
+        ] {
+            let pl = plan_closeout_for_phase_with_scratch(
+                3,
+                7,
+                1,
+                0,
+                &s,
+                None,
+                LiquidationPhase::Active,
+                &[p],
+                &[],
+                &cfg,
+                mdl,
+                &b,
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(pl.outcome, bo, "{lbl} q={q} dp={dp}");
+            assert_eq!(close_orders(&scratch), borders, "{lbl} q={q} dp={dp}");
+            assert_eq!(pl.projected_cash, bcash, "{lbl} q={q} dp={dp}");
+            assert_eq!(pl.projected_collateral, bcol, "{lbl} q={q} dp={dp}");
+        }
+    }
+}
+
+#[test]
+fn issue_96_r8_2_euclid_pnl_block_end_to_end_differential_vs_brute() {
+    let mut scratch = LiquidationScratch::default();
+    let mut checked = 0_u64;
+
+    for is_sell in [true, false] {
+        for (r_n, r_d, f_n, f_d) in [
+            (27_i128, 10_000_i128, 27_i128, 10_000_i128),
+            (1, 100, 1, 100),
+            (1, 7, 1, 7),
+            (1, 10, 2, 10),
+            (1, 8, 3, 16),
+            (3, 100, 1, 100),
+        ] {
+            let m = linear_model(r_n, r_n * 2, r_d);
+            for e_q in [1_u128, 3, 10, 50] {
+                for (a, c_d) in [(1_u128, 100_u128), (7, 100), (1, 1_000), (3, 1_000)] {
+                    let q = 1_500_i64;
+                    let mark = e_q * c_d;
+                    if !is_sell && a >= mark {
+                        continue;
+                    }
+                    let px = if is_sell { mark + a } else { mark - a };
+                    let pos = make_pos(
+                        1,
+                        if is_sell { q } else { -q },
+                        mark,
+                        1,
+                        c_d as i128,
+                        1,
+                        0,
+                        &m,
+                    );
+                    let book = if is_sell {
+                        MapBook::sell_only(vec![(1, vec![lvl(px, q as u64)])])
+                    } else {
+                        MapBook::buy_only(vec![(1, vec![lvl(px, q as u64)])])
+                    };
+                    for target in [CloseoutTarget::Maintenance, CloseoutTarget::Initial] {
+                        let req = if target == CloseoutTarget::Maintenance {
+                            pos.maintenance_margin
+                        } else {
+                            pos.initial_margin
+                        };
+                        for gap in [1_i128, 2, 3, 5] {
+                            let col0 = req - gap;
+                            if col0 < 0 {
+                                continue;
+                            }
+                            let snap = AccountSnapshot::new(
+                                1_000_000_000,
+                                col0,
+                                col0,
+                                pos.initial_margin,
+                                pos.maintenance_margin,
+                            );
+                            let cfg = cfg_with(sweep(target), 5, 100, f_n, f_d, 1_000_000);
+                            let (bo, borders, bcash, bcol) =
+                                brute_sweep(&[pos], snap.cash, col0, target, &book, &cfg, &m);
+                            let plan = plan_closeout_for_phase_with_scratch(
+                                1,
+                                7,
+                                1,
+                                0,
+                                &snap,
+                                None,
+                                LiquidationPhase::Active,
+                                &[pos],
+                                &[],
+                                &cfg,
+                                &m,
+                                &book,
+                                &mut scratch,
+                            )
+                            .unwrap();
+                            assert_eq!(
+                                (
+                                    plan.outcome,
+                                    close_orders(&scratch),
+                                    plan.projected_cash,
+                                    plan.projected_collateral,
+                                ),
+                                (bo, borders, bcash, bcol),
+                                "sell={is_sell} r={r_n}/{r_d} f={f_n}/{f_d} eq={e_q} a={a}/{c_d} gap={gap} target={target:?}"
+                            );
+                            if r_n * f_d == f_n * r_d {
+                                assert!(
+                                    plan.evals_used <= 16,
+                                    "euclid evals={} exceeded 16",
+                                    plan.evals_used
+                                );
+                            }
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked >= 400);
+}
+
+#[test]
+fn issue_100_r8_1_probe_first_c4_c10_and_c1w_population() {
+    let mut scratch = LiquidationScratch::default();
+
+    // 1. c4 (qty = level = 30_000_000, 1/1e6, mm 1%, fee 27 bps, gap 2, bid 992_681):
+    // Reference = 2_632_600. Both budget 32 and budget 64 MUST stay <= 1.35x reference
+    // (never returning whole-level 30_000_000).
+    let m_c4 = linear_model(1, 2, 100);
+    let p_c4 = make_pos(10, 30_000_000, 1_000_000, 1, 1_000_000, 1, 0, &m_c4);
+    let s_c4 = AccountSnapshot::new(
+        1_000_000_000_000,
+        p_c4.maintenance_margin - 2,
+        p_c4.maintenance_margin - 2,
+        p_c4.initial_margin,
+        p_c4.maintenance_margin,
+    );
+    let b_c4 = MapBook::sell_only(vec![(10, vec![lvl(992_681, 30_000_000)])]);
+    let ref_c4 = 2_632_600_u64;
+    let c4_max = (ref_c4 * 135) / 100;
+    for budget in [32_u32, 64] {
+        let cfg = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            5,
+            100,
+            27,
+            10_000,
+            budget,
+        );
+        let plan = plan_closeout_for_phase_with_scratch(
+            1,
+            7,
+            1,
+            0,
+            &s_c4,
+            None,
+            LiquidationPhase::Active,
+            &[p_c4],
+            &[],
+            &cfg,
+            &m_c4,
+            &b_c4,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(plan.outcome, CloseoutOutcome::TargetMet, "c4 b={budget}");
+        let orders = close_orders(&scratch);
+        assert_eq!(orders.len(), 1);
+        let closed = orders[0].2;
+        assert!(
+            (ref_c4..=c4_max).contains(&closed),
+            "c4 b={budget} closed={closed} not in {ref_c4}..={c4_max}"
+        );
+    }
+
+    // 2. C10 (adverse near break-even: mark 1e8, 1/1e6, d = 731_900 -> bid 99_268_100, qty 20M, gap 3):
+    // Reference = 39_489 at budget 1_024; budget 64 <= 1.35x reference (never 20_000_000).
+    let p_c10 = make_pos(10, 20_000_000, 100_000_000, 1, 1_000_000, 1, 0, &m_c4);
+    let s_c10 = AccountSnapshot::new(
+        1_000_000_000_000,
+        p_c10.maintenance_margin - 3,
+        p_c10.maintenance_margin - 3,
+        p_c10.initial_margin,
+        p_c10.maintenance_margin,
+    );
+    let b_c10 = MapBook::sell_only(vec![(10, vec![lvl(99_268_100, 20_000_000)])]);
+    let plan_c10_exact = plan_closeout_for_phase_with_scratch(
+        2,
+        7,
+        1,
+        0,
+        &s_c10,
+        None,
+        LiquidationPhase::Active,
+        &[p_c10],
+        &[],
+        &cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            5,
+            100,
+            27,
+            10_000,
+            1_024,
+        ),
+        &m_c4,
+        &b_c10,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(plan_c10_exact.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(close_orders(&scratch), vec![(10, true, 39_489, 99_268_100)]);
+
+    let plan_c10_b64 = plan_closeout_for_phase_with_scratch(
+        3,
+        7,
+        1,
+        0,
+        &s_c10,
+        None,
+        LiquidationPhase::Active,
+        &[p_c10],
+        &[],
+        &cfg_with(sweep(CloseoutTarget::Maintenance), 5, 100, 27, 10_000, 64),
+        &m_c4,
+        &b_c10,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(plan_c10_b64.outcome, CloseoutOutcome::TargetMet);
+    let c10_b64_closed = close_orders(&scratch)[0].2;
+    assert!(
+        (39_489..=((39_489 * 135) / 100)).contains(&c10_b64_closed),
+        "C10 b64 closed={c10_b64_closed}"
+    );
+
+    // 3. Multi-account randomized C1w-style wide-window population test at budget 64:
+    // Verifies zero whole-level blowups when interior k0/k_cert cures exist and tightly bounds total extra lots.
+    let mut rng = Rng(0xC100_0064_0000_0001);
+    let mut total_ref_lots = 0_u128;
+    let mut total_b64_lots = 0_u128;
+    let mut whole_level_blowups = 0_u32;
+    let mut tested_accounts = 0_u32;
+
+    for iter in 0..400_u64 {
+        let (mm_num, rden) =
+            [(1_i128, 100_i128), (2, 100), (27, 10_000), (15, 1_000)][(rng.next() % 4) as usize];
+        let m = linear_model(mm_num, mm_num * 2, rden);
+        let fee = [5_i128, 10, 27][(rng.next() % 3) as usize];
+        let long = (rng.next() & 1) == 0;
+        let q = rng.range(50_000, 500_000) as i64;
+        let mark = rng.range(50_000, 1_000_000) as u128;
+        let cd = [1_000_i128, 10_000, 100_000, 1_000_000][(rng.next() % 4) as usize];
+        let p = make_pos(10, if long { q } else { -q }, mark, 1, cd, 1, 0, &m);
+        let slip_off = rng.range(0, (mark as u64) / 50) as i64;
+        let px = if long {
+            (mark as i64 - slip_off).max(1) as u128
+        } else {
+            mark + slip_off as u128
+        };
+        let lvl_qty = q as u64;
+        let book = if long {
+            MapBook::sell_only(vec![(10, vec![lvl(px, lvl_qty)])])
+        } else {
+            MapBook::buy_only(vec![(10, vec![lvl(px, lvl_qty)])])
+        };
+        let gap = rng.range(1, (p.maintenance_margin as u64 / 4).max(1)) as i128;
+        let col0 = p.maintenance_margin - gap;
+        let snap = AccountSnapshot::new(
+            1_000_000_000_000,
+            col0,
+            col0,
+            p.initial_margin,
+            p.maintenance_margin,
+        );
+        let cfg_ref = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            5,
+            100,
+            fee,
+            10_000,
+            u32::MAX,
+        );
+        let plan_ref = plan_closeout_for_phase_with_scratch(
+            iter + 1,
+            7,
+            1,
+            0,
+            &snap,
+            None,
+            LiquidationPhase::Active,
+            &[p],
+            &[],
+            &cfg_ref,
+            &m,
+            &book,
+            &mut scratch,
+        )
+        .unwrap();
+        if plan_ref.outcome != CloseoutOutcome::TargetMet {
+            continue;
+        }
+        let ref_lots: u64 = close_orders(&scratch).iter().map(|o| o.2).sum();
+        if ref_lots == 0 || ref_lots * 2 >= lvl_qty {
+            continue;
+        }
+
+        let cfg_64 = cfg_with(sweep(CloseoutTarget::Maintenance), 5, 100, fee, 10_000, 64);
+        let plan_64 = plan_closeout_for_phase_with_scratch(
+            iter + 1,
+            7,
+            1,
+            0,
+            &snap,
+            None,
+            LiquidationPhase::Active,
+            &[p],
+            &[],
+            &cfg_64,
+            &m,
+            &book,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(plan_64.outcome, CloseoutOutcome::TargetMet, "iter {iter}");
+        let b64_lots: u64 = close_orders(&scratch).iter().map(|o| o.2).sum();
+        assert!(b64_lots >= ref_lots, "iter {iter} under-closed");
+        if b64_lots == lvl_qty {
+            whole_level_blowups += 1;
+        }
+        total_ref_lots += u128::from(ref_lots);
+        total_b64_lots += u128::from(b64_lots);
+        tested_accounts += 1;
+    }
+
+    assert!(tested_accounts >= 100);
+    assert_eq!(
+        whole_level_blowups, 0,
+        "probe-first should eliminate whole-level blowups"
+    );
+    assert!(
+        total_b64_lots * 100 <= total_ref_lots * 105,
+        "total over-close ratio too high: {total_b64_lots} vs {total_ref_lots}"
+    );
 }
