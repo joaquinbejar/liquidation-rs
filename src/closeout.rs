@@ -3,8 +3,8 @@
 use crate::health::assess_health;
 use crate::math::{RoundingMode, U256, ceil_to_tick, floor_to_tick, mul_div_i128};
 use crate::scratch::{
-    BookDepthCursor, CachedProRataLeg, CloseSide, EuclidModFrame, LiquidationScratch,
-    RankedCloseCandidate,
+    BookDepthCursor, CachedProRataLeg, CloseSide, EuclidModFrame, EuclidQueryEntry,
+    LiquidationScratch, RankedCloseCandidate,
 };
 use crate::traits::{
     BookLiquidityView, InstrumentMarginProfile, MarginModel, MonotonicityGuarantee,
@@ -80,7 +80,8 @@ pub struct CloseoutConfig {
     pub taker_fee_num: i128,
     /// Taker fee denominator (`>= 1`).
     pub taker_fee_den: i128,
-    /// Maximum bounded search evaluations (`>= 1`). Exhaustion returns [`CloseoutOutcome::BudgetExhausted`].
+    /// Maximum bounded search evaluations (`>= 1`; `>= 32` recommended for exact non-trivial
+    /// affine results). Exhaustion returns [`CloseoutOutcome::BudgetExhausted`].
     pub max_search_evals: u32,
     /// When `false` (strict monotone mode), any `NotGuaranteed` monotonicity check returns
     /// [`CloseoutOutcome::UnsupportedNonMonotone`]; when `true`, runs a bounded non-monotone search
@@ -3115,6 +3116,7 @@ fn exact_next_cure_in_pnl_block_inner(
     evals_used: &mut u32,
     eval_limit: u32,
     euclid_frames: &mut Vec<EuclidModFrame>,
+    euclid_queries: &mut Vec<EuclidQueryEntry>,
 ) -> EuclidBlockStep {
     if block_end <= k || e_u256.is_zero() || c_d == 0 || r_n == 0 || r_d == 0 {
         return EuclidBlockStep::Unsupported;
@@ -3933,31 +3935,10 @@ fn exact_next_cure_in_pnl_block_inner(
 
         const MAX_EXACT_Y_QUERIES: usize = 256;
 
-        #[derive(Clone, Copy)]
-        struct QueryEntry {
-            lo_mod: u128,
-            hi_mod: u128,
-            k_lo: u64,
-            k_hi: u64,
-            cached_hit: u64,
-            solved_from: u64,
-            mod_kind: u8,
-            is_borrow: bool,
+        euclid_queries.clear();
+        if euclid_queries.capacity() < MAX_EXACT_Y_QUERIES {
+            euclid_queries.reserve_exact(MAX_EXACT_Y_QUERIES);
         }
-        const {
-            assert!(core::mem::size_of::<QueryEntry>() <= 80);
-        }
-        let mut queries = [QueryEntry {
-            lo_mod: 0,
-            hi_mod: 0,
-            k_lo: 0,
-            k_hi: 0,
-            cached_hit: 0,
-            solved_from: 0,
-            mod_kind: 0,
-            is_borrow: false,
-        }; MAX_EXACT_Y_QUERIES];
-        let mut n_queries = 0_usize;
 
         let (m_mod, step_w, step_z) = if (n_full_cd as u128).saturating_add(expanded_x_total)
             <= MAX_EXACT_Y_QUERIES as u128
@@ -3979,41 +3960,48 @@ fn exact_next_cure_in_pnl_block_inner(
             for spec in &specs[..n_specs] {
                 for &(lx, rx) in &spec.ivs[..spec.n_ivs] {
                     if lx == 0 && rx == d_raw - 1 {
-                        if n_queries >= MAX_EXACT_Y_QUERIES {
+                        if euclid_queries.len() >= MAX_EXACT_Y_QUERIES {
                             return EuclidBlockStep::Unsupported;
                         }
-                        queries[n_queries] = QueryEntry {
+                        euclid_queries.push(EuclidQueryEntry {
                             lo_mod: spec.r_lo,
                             hi_mod: spec.r_hi,
+                            y_offset: 0,
+                            base_r_lo: spec.r_lo,
+                            base_r_hi: spec.r_hi,
                             k_lo: spec.k_lo,
                             k_hi: spec.k_hi,
+                            win_k_hi: 0,
                             cached_hit: 0,
                             solved_from: 0,
                             mod_kind: 0,
                             is_borrow: spec.is_borrow,
-                        };
-                        n_queries += 1;
+                        });
                     } else {
                         for x in lx..=rx {
-                            if n_queries >= MAX_EXACT_Y_QUERIES {
+                            if euclid_queries.len() >= MAX_EXACT_Y_QUERIES {
                                 return EuclidBlockStep::Unsupported;
                             }
                             let Ok((_, y)) = U256::mul_u128(x, inv_rn).div_rem_u128(d_raw) else {
                                 return EuclidBlockStep::Unsupported;
                             };
-                            let lo_w = y * c_d + spec.r_lo;
-                            let hi_w = y * c_d + spec.r_hi;
-                            queries[n_queries] = QueryEntry {
+                            let y_offset = y * c_d;
+                            let lo_w = y_offset + spec.r_lo;
+                            let hi_w = y_offset + spec.r_hi;
+                            euclid_queries.push(EuclidQueryEntry {
                                 lo_mod: lo_w,
                                 hi_mod: hi_w,
+                                y_offset,
+                                base_r_lo: spec.r_lo,
+                                base_r_hi: spec.r_hi,
                                 k_lo: spec.k_lo,
                                 k_hi: spec.k_hi,
+                                win_k_hi: 0,
                                 cached_hit: 0,
                                 solved_from: 0,
                                 mod_kind: 1,
                                 is_borrow: spec.is_borrow,
-                            };
-                            n_queries += 1;
+                            });
                         }
                     }
                 }
@@ -4032,20 +4020,23 @@ fn exact_next_cure_in_pnl_block_inner(
             for spec in &specs[..n_specs] {
                 for &(lx, rx) in &spec.ivs[..spec.n_ivs] {
                     if lx == 0 && rx == d_raw - 1 {
-                        if n_queries >= 16 {
+                        if euclid_queries.len() >= 16 {
                             return EuclidBlockStep::Unsupported;
                         }
-                        queries[n_queries] = QueryEntry {
+                        euclid_queries.push(EuclidQueryEntry {
                             lo_mod: spec.r_lo,
                             hi_mod: spec.r_hi,
+                            y_offset: 0,
+                            base_r_lo: spec.r_lo,
+                            base_r_hi: spec.r_hi,
                             k_lo: spec.k_lo,
                             k_hi: spec.k_hi,
+                            win_k_hi: 0,
                             cached_hit: 0,
                             solved_from: 0,
                             mod_kind: 0,
                             is_borrow: spec.is_borrow,
-                        };
-                        n_queries += 1;
+                        });
                     } else {
                         let lo_z = lx
                             .checked_mul(c_d)
@@ -4064,61 +4055,74 @@ fn exact_next_cure_in_pnl_block_inner(
                             let lo_mod = lo_z.unwrap() % m_mod;
                             let hi_mod = hi_z.unwrap() % m_mod;
                             if lo_mod <= hi_mod {
-                                if n_queries >= 16 {
+                                if euclid_queries.len() >= 16 {
                                     return EuclidBlockStep::Unsupported;
                                 }
-                                queries[n_queries] = QueryEntry {
+                                euclid_queries.push(EuclidQueryEntry {
                                     lo_mod,
                                     hi_mod,
+                                    y_offset: 0,
+                                    base_r_lo: spec.r_lo,
+                                    base_r_hi: spec.r_hi,
                                     k_lo: spec.k_lo,
                                     k_hi: spec.k_hi,
+                                    win_k_hi: 0,
                                     cached_hit: 0,
                                     solved_from: 0,
                                     mod_kind: 2,
                                     is_borrow: spec.is_borrow,
-                                };
-                                n_queries += 1;
+                                });
                             } else {
-                                if n_queries + 2 > 16 {
+                                if euclid_queries.len() + 2 > 16 {
                                     return EuclidBlockStep::Unsupported;
                                 }
-                                queries[n_queries] = QueryEntry {
+                                euclid_queries.push(EuclidQueryEntry {
                                     lo_mod,
                                     hi_mod: m_mod - 1,
+                                    y_offset: 0,
+                                    base_r_lo: spec.r_lo,
+                                    base_r_hi: spec.r_hi,
                                     k_lo: spec.k_lo,
                                     k_hi: spec.k_hi,
+                                    win_k_hi: 0,
                                     cached_hit: 0,
                                     solved_from: 0,
                                     mod_kind: 2,
                                     is_borrow: spec.is_borrow,
-                                };
-                                queries[n_queries + 1] = QueryEntry {
+                                });
+                                euclid_queries.push(EuclidQueryEntry {
                                     lo_mod: 0,
                                     hi_mod,
+                                    y_offset: 0,
+                                    base_r_lo: spec.r_lo,
+                                    base_r_hi: spec.r_hi,
                                     k_lo: spec.k_lo,
                                     k_hi: spec.k_hi,
+                                    win_k_hi: 0,
                                     cached_hit: 0,
                                     solved_from: 0,
                                     mod_kind: 2,
                                     is_borrow: spec.is_borrow,
-                                };
-                                n_queries += 2;
+                                });
                             }
                         } else {
-                            if n_queries >= 16 {
+                            if euclid_queries.len() >= 16 {
                                 return EuclidBlockStep::Unsupported;
                             }
-                            queries[n_queries] = QueryEntry {
+                            euclid_queries.push(EuclidQueryEntry {
                                 lo_mod: spec.r_lo,
                                 hi_mod: spec.r_hi,
+                                y_offset: 0,
+                                base_r_lo: spec.r_lo,
+                                base_r_hi: spec.r_hi,
                                 k_lo: spec.k_lo,
                                 k_hi: spec.k_hi,
+                                win_k_hi: 0,
                                 cached_hit: 0,
                                 solved_from: 0,
                                 mod_kind: 0,
                                 is_borrow: spec.is_borrow,
-                            };
-                            n_queries += 1;
+                            });
                         }
                     }
                 }
@@ -4126,13 +4130,13 @@ fn exact_next_cure_in_pnl_block_inner(
             (m_mod, 0_u128, step_z)
         };
 
+        let n_queries = euclid_queries.len();
         if n_queries == 0 {
             return EuclidBlockStep::Exact(k_pnl);
         }
 
-        let has_main = queries[..n_queries]
-            .iter()
-            .any(|q_entry| !q_entry.is_borrow);
+        let has_main = euclid_queries.iter().any(|q_entry| !q_entry.is_borrow);
+        let c_pnl_cd = U256::mul_u128(c_pnl, c_d);
         let mut cur_lo = k + 1;
         let mut borrow_lo = k + 1;
         let mut euclid_ops = 0_u32;
@@ -4145,7 +4149,7 @@ fn exact_next_cure_in_pnl_block_inner(
             let mut any_main_alive = false;
             let mut idx = 0_usize;
             while idx < n_queries {
-                let q_entry = &mut queries[idx];
+                let q_entry = &mut euclid_queries[idx];
                 let eff_lo = if q_entry.is_borrow {
                     cur_lo.max(borrow_lo).max(q_entry.k_lo)
                 } else {
@@ -4164,50 +4168,281 @@ fn exact_next_cure_in_pnl_block_inner(
                     idx += 1;
                     continue;
                 }
-                let hit = if q_entry.solved_from != 0
-                    && q_entry.solved_from <= eff_lo
-                    && (q_entry.cached_hit == 0 || q_entry.cached_hit >= eff_lo)
-                {
+                let is_windowed_fav_borrow = q_entry.is_borrow
+                    && q_entry.mod_kind != 2
+                    && dir == PnlDirection::Favorable
+                    && !is_sell;
+                let is_tight_adv_borrow = q_entry.is_borrow
+                    && q_entry.mod_kind != 2
+                    && dir == PnlDirection::Adverse
+                    && !is_sell;
+                let cache_valid = if is_windowed_fav_borrow {
+                    q_entry.solved_from != 0
+                        && q_entry.solved_from <= eff_lo
+                        && eff_lo <= q_entry.win_k_hi
+                        && ((q_entry.cached_hit != 0 && q_entry.cached_hit >= eff_lo)
+                            || (q_entry.cached_hit == 0 && q_entry.win_k_hi >= q_entry.k_hi))
+                } else {
+                    q_entry.solved_from != 0
+                        && q_entry.solved_from <= eff_lo
+                        && (q_entry.cached_hit == 0 || q_entry.cached_hit >= eff_lo)
+                };
+                let hit = if cache_valid {
                     (q_entry.cached_hit != 0 && q_entry.cached_hit <= q_entry.k_hi)
                         .then_some(q_entry.cached_hit)
                 } else {
-                    if *evals_used >= eval_limit {
-                        return EuclidBlockStep::LowerBound(cur_lo);
-                    }
                     let (modulus, step) = match q_entry.mod_kind {
                         0 => (c_d, e_mod_cd),
                         1 => (m_mod, step_w),
                         _ => (m_mod, step_z),
                     };
-                    let h = min_k_with_mod_in_range(
-                        eff_lo,
-                        q_entry.k_hi,
-                        step,
-                        modulus,
-                        q_entry.lo_mod,
-                        q_entry.hi_mod,
-                        euclid_frames,
-                    );
-                    q_entry.solved_from = eff_lo;
-                    q_entry.cached_hit = h.unwrap_or(0);
-                    euclid_ops += 1;
-                    if euclid_ops >= EUCLID_OPS_PER_EVAL {
-                        euclid_ops = 0;
-                        *evals_used += 1;
+                    if is_windowed_fav_borrow {
+                        let mut w_lo = if q_entry.solved_from != 0
+                            && q_entry.solved_from <= eff_lo
+                            && q_entry.cached_hit == 0
+                            && eff_lo <= q_entry.win_k_hi
+                        {
+                            q_entry.win_k_hi + 1
+                        } else {
+                            eff_lo
+                        };
+                        let solved_start = if w_lo == eff_lo {
+                            eff_lo
+                        } else {
+                            q_entry.solved_from
+                        };
+                        let mut hit_found: Option<u64> = None;
+                        let mut handled_full = false;
+                        // For mod_kind == 1 (exact y-lift modulo c_d * d_raw), each query covers
+                        // only 1/d_raw of residues; probe [w_lo, k_hi] once first so sparse empty
+                        // queries (e.g., P7 with 100+ borrow y-entries) finish in 1 Euclid call
+                        // instead of O(log c_d) windows, falling back to span-doubling from h+1
+                        // only if the hit is a false borrow candidate (r_k >= r_a).
+                        if q_entry.mod_kind == 1 && q_entry.win_k_hi == 0 && w_lo <= q_entry.k_hi {
+                            if *evals_used >= eval_limit {
+                                return EuclidBlockStep::LowerBound(cur_lo);
+                            }
+                            let h_full = min_k_with_mod_in_range(
+                                w_lo,
+                                q_entry.k_hi,
+                                step,
+                                modulus,
+                                q_entry.lo_mod,
+                                q_entry.hi_mod,
+                                euclid_frames,
+                            );
+                            euclid_ops += 1;
+                            if euclid_ops >= EUCLID_OPS_PER_EVAL {
+                                euclid_ops = 0;
+                                *evals_used += 1;
+                                if *evals_used >= eval_limit {
+                                    return EuclidBlockStep::LowerBound(cur_lo);
+                                }
+                            }
+                            match h_full {
+                                None => {
+                                    q_entry.win_k_hi = q_entry.k_hi;
+                                    q_entry.solved_from = solved_start;
+                                    q_entry.cached_hit = 0;
+                                    handled_full = true;
+                                }
+                                Some(h) => {
+                                    let is_genuine = U256::mul_u128(u128::from(h), e_mod_cd)
+                                        .div_rem_u128(c_d)
+                                        .ok()
+                                        .zip(U256::mul_u128(u128::from(h), a).checked_sub(c_pnl_cd))
+                                        .is_some_and(|((_, rk_h), ra_h)| {
+                                            ra_h.hi == 0 && rk_h < ra_h.lo
+                                        });
+                                    if is_genuine {
+                                        q_entry.win_k_hi = q_entry.k_hi;
+                                        q_entry.solved_from = solved_start;
+                                        q_entry.cached_hit = h;
+                                        hit_found = Some(h);
+                                        handled_full = true;
+                                    } else {
+                                        q_entry.win_k_hi = h;
+                                        q_entry.solved_from = solved_start;
+                                        q_entry.cached_hit = 0;
+                                        w_lo = h.saturating_add(1);
+                                    }
+                                }
+                            }
+                        }
+                        if !handled_full {
+                            loop {
+                                if w_lo > q_entry.k_hi || best.is_some_and(|b| w_lo >= b) {
+                                    break;
+                                }
+                                if *evals_used >= eval_limit {
+                                    return EuclidBlockStep::LowerBound(cur_lo);
+                                }
+                                let ra_s_u =
+                                    U256::mul_u128(u128::from(w_lo), a).checked_sub(c_pnl_cd);
+                                let span = match ra_s_u {
+                                    Some(v) if v.hi == 0 && v.lo > q_entry.base_r_lo => {
+                                        v.lo - q_entry.base_r_lo
+                                    }
+                                    _ => 1,
+                                };
+                                let ra_cap = q_entry
+                                    .base_r_lo
+                                    .saturating_add(
+                                        span.saturating_mul(2).max(span.saturating_add(a)),
+                                    )
+                                    .min(r_a_hi);
+                                let new_wkhi = c_pnl_cd
+                                    .checked_add(U256::from_u128(ra_cap))
+                                    .and_then(|num| num.div_rem_u128(a).ok())
+                                    .map_or(q_entry.k_hi, |(q_u, _)| {
+                                        if q_u.hi == 0 {
+                                            u64::try_from(q_u.lo).map_or(q_entry.k_hi, |v| {
+                                                v.clamp(w_lo, q_entry.k_hi)
+                                            })
+                                        } else {
+                                            q_entry.k_hi
+                                        }
+                                    });
+                                let win_r_hi = q_entry.base_r_hi.min(ra_cap.saturating_sub(1));
+                                let (lo_m, hi_m) = if win_r_hi >= q_entry.base_r_lo {
+                                    (
+                                        q_entry.y_offset + q_entry.base_r_lo,
+                                        q_entry.y_offset + win_r_hi,
+                                    )
+                                } else {
+                                    (q_entry.lo_mod, q_entry.hi_mod)
+                                };
+                                let hit_w = min_k_with_mod_in_range(
+                                    w_lo,
+                                    new_wkhi,
+                                    step,
+                                    modulus,
+                                    lo_m,
+                                    hi_m,
+                                    euclid_frames,
+                                );
+                                q_entry.win_k_hi = new_wkhi;
+                                q_entry.solved_from = solved_start;
+                                q_entry.cached_hit = hit_w.unwrap_or(0);
+                                euclid_ops += 1;
+                                if euclid_ops >= EUCLID_OPS_PER_EVAL {
+                                    euclid_ops = 0;
+                                    *evals_used += 1;
+                                    if *evals_used >= eval_limit {
+                                        return EuclidBlockStep::LowerBound(cur_lo);
+                                    }
+                                }
+                                if let Some(h) = hit_w {
+                                    hit_found = Some(h);
+                                    break;
+                                }
+                                if new_wkhi >= q_entry.k_hi {
+                                    break;
+                                }
+                                w_lo = new_wkhi + 1;
+                            }
+                        }
+                        hit_found
+                    } else if is_tight_adv_borrow {
+                        let rem_neg_eff_u =
+                            c_pnl_cd.checked_sub(U256::mul_u128(u128::from(eff_lo), a));
+                        match rem_neg_eff_u {
+                            Some(rn) if rn.hi == 0 && rn.lo <= q_entry.base_r_lo => {
+                                q_entry.solved_from = eff_lo;
+                                q_entry.cached_hit = 0;
+                                None
+                            }
+                            Some(rn) if rn.hi == 0 => {
+                                if *evals_used >= eval_limit {
+                                    return EuclidBlockStep::LowerBound(cur_lo);
+                                }
+                                let win_r_hi = q_entry.base_r_hi.min(rn.lo - 1);
+                                let lo_m = q_entry.y_offset + q_entry.base_r_lo;
+                                let hi_m = q_entry.y_offset + win_r_hi;
+                                let h = min_k_with_mod_in_range(
+                                    eff_lo,
+                                    q_entry.k_hi,
+                                    step,
+                                    modulus,
+                                    lo_m,
+                                    hi_m,
+                                    euclid_frames,
+                                );
+                                q_entry.solved_from = eff_lo;
+                                q_entry.cached_hit = h.unwrap_or(0);
+                                euclid_ops += 1;
+                                if euclid_ops >= EUCLID_OPS_PER_EVAL {
+                                    euclid_ops = 0;
+                                    *evals_used += 1;
+                                    if *evals_used >= eval_limit {
+                                        return EuclidBlockStep::LowerBound(cur_lo);
+                                    }
+                                }
+                                h
+                            }
+                            _ => {
+                                if *evals_used >= eval_limit {
+                                    return EuclidBlockStep::LowerBound(cur_lo);
+                                }
+                                let h = min_k_with_mod_in_range(
+                                    eff_lo,
+                                    q_entry.k_hi,
+                                    step,
+                                    modulus,
+                                    q_entry.lo_mod,
+                                    q_entry.hi_mod,
+                                    euclid_frames,
+                                );
+                                q_entry.solved_from = eff_lo;
+                                q_entry.cached_hit = h.unwrap_or(0);
+                                euclid_ops += 1;
+                                if euclid_ops >= EUCLID_OPS_PER_EVAL {
+                                    euclid_ops = 0;
+                                    *evals_used += 1;
+                                    if *evals_used >= eval_limit {
+                                        return EuclidBlockStep::LowerBound(cur_lo);
+                                    }
+                                }
+                                h
+                            }
+                        }
+                    } else {
                         if *evals_used >= eval_limit {
                             return EuclidBlockStep::LowerBound(cur_lo);
                         }
+                        let h = min_k_with_mod_in_range(
+                            eff_lo,
+                            q_entry.k_hi,
+                            step,
+                            modulus,
+                            q_entry.lo_mod,
+                            q_entry.hi_mod,
+                            euclid_frames,
+                        );
+                        q_entry.solved_from = eff_lo;
+                        q_entry.cached_hit = h.unwrap_or(0);
+                        euclid_ops += 1;
+                        if euclid_ops >= EUCLID_OPS_PER_EVAL {
+                            euclid_ops = 0;
+                            *evals_used += 1;
+                            if *evals_used >= eval_limit {
+                                return EuclidBlockStep::LowerBound(cur_lo);
+                            }
+                        }
+                        h
                     }
-                    h
                 };
+                let is_borrow = q_entry.is_borrow;
                 if let Some(h) = hit {
-                    if !q_entry.is_borrow {
+                    if !is_borrow {
                         any_main_alive = true;
                     }
                     best = Some(best.map_or(h, |p| p.min(h)));
                     if best == Some(cur_lo) {
-                        if !q_entry.is_borrow
-                            || queries[(idx + 1)..n_queries].iter().any(|q| !q.is_borrow)
+                        if !is_borrow
+                            || euclid_queries[(idx + 1)..n_queries]
+                                .iter()
+                                .any(|q| !q.is_borrow)
                         {
                             any_main_alive = true;
                         }
@@ -4341,6 +4576,7 @@ fn exact_next_cure_in_pnl_block(
 ) -> Option<Option<u64>> {
     let mut evals_used = 0_u32;
     let mut frames = Vec::with_capacity(192);
+    let mut queries = Vec::with_capacity(256);
     match exact_next_cure_in_pnl_block_inner(
         pos,
         k,
@@ -4359,6 +4595,7 @@ fn exact_next_cure_in_pnl_block(
         &mut evals_used,
         u32::MAX,
         &mut frames,
+        &mut queries,
     ) {
         EuclidBlockStep::Exact(res) => Some(res),
         EuclidBlockStep::LowerBound(_) | EuclidBlockStep::Unsupported => None,
@@ -4413,6 +4650,7 @@ fn advance_or_prune_affine_k<M: MarginModel + ?Sized>(
     evals_used: &mut u32,
     eval_limit: u32,
     euclid_frames: &mut Vec<EuclidModFrame>,
+    euclid_queries: &mut Vec<EuclidQueryEntry>,
 ) -> Option<u64> {
     if k >= bound_hi {
         return None;
@@ -4466,6 +4704,7 @@ fn advance_or_prune_affine_k<M: MarginModel + ?Sized>(
                                     evals_used,
                                     eval_limit,
                                     euclid_frames,
+                                    euclid_queries,
                                 ) {
                                     EuclidBlockStep::Exact(res) => {
                                         handled_by_euclid = true;
@@ -4499,6 +4738,7 @@ fn advance_or_prune_affine_k<M: MarginModel + ?Sized>(
                             evals_used,
                             eval_limit,
                             euclid_frames,
+                            euclid_queries,
                         ) {
                             EuclidBlockStep::Exact(res) => {
                                 handled_by_euclid = true;
@@ -4550,6 +4790,7 @@ fn advance_or_prune_affine_k<M: MarginModel + ?Sized>(
                                 evals_used,
                                 eval_limit,
                                 euclid_frames,
+                                euclid_queries,
                             ) {
                                 EuclidBlockStep::Exact(res) => {
                                     handled_by_euclid = true;
@@ -4912,6 +5153,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
         evals_used,
         pre_limit_lo,
         &mut scratch.euclid_frames_buf,
+        &mut scratch.euclid_queries_buf,
     ) else {
         return Ok(BandSearchOutcome::Found(best_verified_k));
     };
@@ -4984,6 +5226,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
                         evals_used,
                         pre_limit_p1,
                         &mut scratch.euclid_frames_buf,
+                        &mut scratch.euclid_queries_buf,
                     ) else {
                         return Ok(BandSearchOutcome::Found(best_verified_k));
                     };
@@ -5036,6 +5279,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
                                 evals_used,
                                 pre_limit_p2,
                                 &mut scratch.euclid_frames_buf,
+                                &mut scratch.euclid_queries_buf,
                             ) else {
                                 return Ok(BandSearchOutcome::Found(best_verified_k));
                             };
@@ -5129,6 +5373,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
                 evals_used,
                 walk_eval_limit,
                 &mut scratch.euclid_frames_buf,
+                &mut scratch.euclid_queries_buf,
             ) else {
                 return Ok(BandSearchOutcome::Found(Some(bk)));
             };
@@ -5227,6 +5472,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
                     evals_used,
                     config.max_search_evals,
                     &mut scratch.euclid_frames_buf,
+                    &mut scratch.euclid_queries_buf,
                 ) else {
                     return Ok(BandSearchOutcome::Found(Some(bk)));
                 };
@@ -5328,6 +5574,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
             evals_used,
             walk_eval_limit,
             &mut scratch.euclid_frames_buf,
+            &mut scratch.euclid_queries_buf,
         ) else {
             return Ok(BandSearchOutcome::Found(None));
         };
@@ -5462,6 +5709,7 @@ fn solve_affine_band_level<M: MarginModel + ?Sized>(
                 evals_used,
                 config.max_search_evals,
                 &mut scratch.euclid_frames_buf,
+                &mut scratch.euclid_queries_buf,
             ) else {
                 return Ok(BandSearchOutcome::Found(Some(bk)));
             };
@@ -6276,6 +6524,7 @@ mod tests {
         let mut exact_checked = 0_u64;
         let mut lower_bound_checked = 0_u64;
         let mut frames = Vec::with_capacity(192);
+        let mut queries = Vec::with_capacity(256);
         for _ in 0..40_000 {
             let is_sell = next_u64() % 2 == 0;
             let rates = [
@@ -6407,6 +6656,7 @@ mod tests {
                 &mut evals_used,
                 u32::MAX,
                 &mut frames,
+                &mut queries,
             ) {
                 EuclidBlockStep::Exact(got_opt) => {
                     assert_eq!(
@@ -6443,6 +6693,7 @@ mod tests {
 
         let mut checked_by_dir = [0_u64; 3];
         let mut frames = Vec::with_capacity(192);
+        let mut queries = Vec::with_capacity(256);
         for _ in 0..75_000 {
             let dir_idx = (next_u64() % 3) as usize;
             let dir = match dir_idx {
@@ -6620,6 +6871,7 @@ mod tests {
                 &mut evals_used,
                 u32::MAX,
                 &mut frames,
+                &mut queries,
             ) {
                 EuclidBlockStep::Exact(got_opt) => {
                     match got_opt {
@@ -6695,6 +6947,11 @@ mod tests {
     fn issue_112_default_scratch_and_small_frame_buffer_capacity() {
         let default_scratch = LiquidationScratch::default();
         assert!(default_scratch.euclid_frames_buf.capacity() >= 192);
+        assert!(default_scratch.euclid_queries_buf.capacity() >= 256);
+
+        let with_cap_scratch = LiquidationScratch::with_capacity(4, 16, 4);
+        assert!(with_cap_scratch.euclid_frames_buf.capacity() >= 192);
+        assert!(with_cap_scratch.euclid_queries_buf.capacity() >= 256);
 
         let mut small_frames = Vec::with_capacity(4);
         assert_eq!(small_frames.capacity(), 4);
@@ -6705,6 +6962,119 @@ mod tests {
             "cap={}",
             small_frames.capacity()
         );
+    }
+
+    #[test]
+    fn issue_115_borrow_span_doubling_and_tight_adverse_rem_neg() {
+        use crate::traits::{LinearInstrumentRates, PerPositionLinearModel};
+
+        // 1. Favorable short buy c_d = 1e9 (s5 2/33): resolves exact 230_532 in <= 8 evals
+        //    and grows a small euclid_queries buffer to capacity >= 256.
+        let model = PerPositionLinearModel::new(
+            [],
+            LinearInstrumentRates {
+                im_rate_num: 4,
+                mm_rate_num: 2,
+                rate_den: 33,
+            },
+        )
+        .unwrap();
+        let mut pos = PositionSnapshot {
+            instrument_id: 1,
+            quantity_lots: -37_211_951_833,
+            mark_price_ticks: 1_263_673_316_503,
+            index_price_ticks: 1_263_673_316_503,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1_000_000_000,
+            lot_size: 1,
+            initial_margin: 0,
+            maintenance_margin: 0,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: 0,
+            estimated_slippage_bps: 0,
+        };
+        let (im, mm) = model.position_margin(&pos).unwrap();
+        pos.initial_margin = im;
+        pos.maintenance_margin = mm;
+        let mut evals_used = 0_u32;
+        let mut frames = Vec::with_capacity(192);
+        let mut small_queries = Vec::with_capacity(4);
+        let step = exact_next_cure_in_pnl_block_inner(
+            &pos,
+            1,
+            999_999_999,
+            Some(1_000_000_000),
+            U256::from_u128(1_263_673_316_503),
+            PnlDirection::Favorable,
+            U256::from_u128(1),
+            1_000_000_000,
+            2,
+            33,
+            2,
+            33,
+            mm - 1,
+            0,
+            &mut evals_used,
+            64,
+            &mut frames,
+            &mut small_queries,
+        );
+        assert!(matches!(step, EuclidBlockStep::Exact(Some(230_532))));
+        assert!(evals_used <= 8, "evals_used={evals_used}");
+        assert!(small_queries.capacity() >= 256);
+
+        // 2. Adverse short buy with tight rem_neg_eff (c_adv * c_d - eff_lo * a) across c_d = 1e6.
+        let m_1_3 = PerPositionLinearModel::new(
+            [],
+            LinearInstrumentRates {
+                im_rate_num: 2,
+                mm_rate_num: 1,
+                rate_den: 3,
+            },
+        )
+        .unwrap();
+        let mut pos_adv = PositionSnapshot {
+            instrument_id: 1,
+            quantity_lots: -1_000_000,
+            mark_price_ticks: 1_000_003,
+            index_price_ticks: 1_000_003,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1_000_000,
+            lot_size: 1,
+            initial_margin: 0,
+            maintenance_margin: 0,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: 0,
+            estimated_slippage_bps: 0,
+        };
+        let (im_a, mm_a) = m_1_3.position_margin(&pos_adv).unwrap();
+        pos_adv.initial_margin = im_a;
+        pos_adv.maintenance_margin = mm_a;
+        let mut adv_evals = 0_u32;
+        let adv_step = exact_next_cure_in_pnl_block_inner(
+            &pos_adv,
+            500_000,
+            999_999,
+            Some(1_000_000),
+            U256::from_u128(1_000_003),
+            PnlDirection::Adverse,
+            U256::from_u128(1),
+            1_000_000,
+            1,
+            3,
+            1,
+            3,
+            mm_a - 1,
+            0,
+            &mut adv_evals,
+            64,
+            &mut frames,
+            &mut small_queries,
+        );
+        assert!(matches!(adv_step, EuclidBlockStep::Exact(_)));
+        assert!(adv_evals <= 8, "adv_evals={adv_evals}");
     }
 
     #[test]
@@ -6726,6 +7096,7 @@ mod tests {
         };
         let mut evals_used = 0_u32;
         let mut frames = Vec::with_capacity(192);
+        let mut queries = Vec::with_capacity(256);
         let step = exact_next_cure_in_pnl_block_inner(
             &pos,
             1_342,
@@ -6744,6 +7115,7 @@ mod tests {
             &mut evals_used,
             u32::MAX,
             &mut frames,
+            &mut queries,
         );
         assert!(matches!(step, EuclidBlockStep::Exact(Some(1_344))));
     }
@@ -6772,6 +7144,7 @@ mod tests {
         ];
         let mut exact_checked = 0_u64;
         let mut frames = Vec::with_capacity(192);
+        let mut queries = Vec::with_capacity(256);
 
         for _ in 0..80_000 {
             let is_sell = next_u64() % 2 == 0;
@@ -6890,6 +7263,7 @@ mod tests {
                 &mut evals_used,
                 u32::MAX,
                 &mut frames,
+                &mut queries,
             ) {
                 EuclidBlockStep::Exact(got_opt) => {
                     match got_opt {

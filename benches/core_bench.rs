@@ -2065,6 +2065,101 @@ fn bench_gapped_closeout_insurance_and_waterfall(c: &mut Criterion) {
         },
     );
 
+    // 1m. R12-3 S5 2/33 c_d = 1e9 short buy borrow span-doubling benchmark at budget 1,000.
+    let s5_model = PerPositionLinearModel::new(
+        [],
+        LinearInstrumentRates {
+            im_rate_num: 4,
+            mm_rate_num: 2,
+            rate_den: 33,
+        },
+    )
+    .unwrap();
+    let mut s5_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: -37_211_951_833,
+        mark_price_ticks: 1_263_673_316_503,
+        index_price_ticks: 1_263_673_316_503,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 1_000_000_000,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (s5_im, s5_mm) = s5_model.position_margin(&s5_pos).unwrap();
+    s5_pos.initial_margin = s5_im;
+    s5_pos.maintenance_margin = s5_mm;
+    let s5_snap = AccountSnapshot::new(10_000_000_000_000, s5_mm - 1, s5_mm - 1, s5_im, s5_mm);
+    let s5_levels = [LiquidityLevel {
+        price_ticks: 1_263_673_316_502,
+        qty_lots: 37_211_951_833,
+    }];
+    let s5_book = BuySliceBook { levels: &s5_levels };
+    let s5_positions = [s5_pos];
+    let s5_cfg = CloseoutConfig {
+        taker_fee_num: 2,
+        taker_fee_den: 33,
+        ..p1_cfg
+    };
+    let s5_plan = plan_closeout_with_scratch(
+        16,
+        7,
+        1,
+        0,
+        &s5_snap,
+        None,
+        &s5_positions,
+        &[],
+        &s5_cfg,
+        &s5_model,
+        &s5_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(s5_plan.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(s5_plan.intents_count, 1);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 230_532,
+            limit_ticks: 1_263_673_316_502,
+            ..
+        }
+    ));
+    assert!(
+        s5_plan.evals_used <= 64,
+        "s5_2_33 1e9 evals={}",
+        s5_plan.evals_used
+    );
+    c.bench_function(
+        "stepped_book_sweep_affine_band_r12_3_s5_2_33_1e9_budget1k",
+        |b| {
+            b.iter(|| {
+                black_box(
+                    plan_closeout_with_scratch(
+                        16,
+                        7,
+                        1,
+                        0,
+                        black_box(&s5_snap),
+                        None,
+                        black_box(&s5_positions),
+                        &[],
+                        black_box(&s5_cfg),
+                        &s5_model,
+                        &s5_book,
+                        &mut affine_scratch,
+                    )
+                    .unwrap(),
+                )
+            });
+        },
+    );
+
     // 2. InsuranceFund earmark update & rolling draw+insert across load 0.50 and load 0.75
     // (8,192 / 65,536 / 1,048,576 primary slots under 2-choice 8-slot buckets + overflow_count + AVL overflow tree #44/#88).
     const LARGE_BALANCE: i128 = 1_000_000_000_000_000_000_000;
