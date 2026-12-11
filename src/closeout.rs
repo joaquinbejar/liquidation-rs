@@ -2,9 +2,9 @@
 
 use crate::health::assess_health;
 use crate::math::{RoundingMode, U256, ceil_to_tick, floor_to_tick, mul_div_i128};
-use crate::scratch::{LiquidationScratch, RankedCloseCandidate};
+use crate::scratch::{CachedProRataLeg, LiquidationScratch, RankedCloseCandidate};
 use crate::traits::{
-    BookLiquidityView, InstrumentMarginProfile, LiquidityLevel, MarginModel, MonotonicityGuarantee,
+    BookLiquidityView, InstrumentMarginProfile, MarginModel, MonotonicityGuarantee,
     MonotonicityQuery, PredicateContext, ProRataLegContext,
 };
 use crate::types::{
@@ -15,7 +15,12 @@ use crate::types::{
 use crate::waterfall::{CollateralPriority, plan_collateral_waterfall};
 
 const PRO_RATA_SCALE_BPS: u64 = 10_000;
-const MAX_STACK_LEGS: usize = 64;
+const DUMMY_PRO_RATA_LEG_CONTEXT: ProRataLegContext<'static> = ProRataLegContext {
+    instrument_id: 0,
+    side_sign: 0,
+    available_levels: &[],
+    lot_size: 1,
+};
 
 /// Closeout execution policy selected for Stage 3 (ADR 0004 §1 Stage 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -137,8 +142,16 @@ pub fn plan_batch_with_scratch<'a>(
 /// confirmed ledger snapshot and real opposite-side book liquidity, reusing `scratch` with zero heap
 /// allocations after warm-up on native [`MarginModel`]s.
 ///
+/// Stage-2 spot collateral sale intents (if any) are committed before Stage 3 begins. Consequently, if
+/// Stage 3 later returns [`CloseoutOutcome::UnsupportedNonMonotone`] or [`CloseoutOutcome::BudgetExhausted`]
+/// (when no Stage-3 close orders were emitted before exhausting `max_search_evals`), any Stage-2 intents
+/// and their projections survive in `scratch.intents_buf` and the returned [`CloseoutPlan`]. If Stage 3
+/// already emitted close orders on earlier levels and exhausts `max_search_evals` during fallback on a
+/// later level, those Stage-3 intents are preserved and [`CloseoutOutcome::PartialCloseout`] is returned.
+///
 /// # Errors
-/// Returns [`LiquidationError::InvalidParameters`] on invalid `CloseoutConfig` (including `duration_ns == 0`),
+/// Returns [`LiquidationError::InvalidParameters`] on invalid `CloseoutConfig` (including `duration_ns == 0`
+/// and `SteppedBookSweep` with `CloseoutOrdering::ProRata`),
 /// [`LiquidationError::MarginModel`] if the margin model returns a failure (never masked as `BudgetExhausted`),
 /// or [`LiquidationError::ArithmeticOverflow`].
 #[allow(clippy::too_many_arguments)]
@@ -165,6 +178,9 @@ where
     scratch.ranked_buf.clear();
     scratch.intents_buf.clear();
     scratch.saved_qty_buf.clear();
+    scratch.pro_rata_legs_buf.clear();
+    scratch.pro_rata_levels_buf.clear();
+    scratch.pro_rata_contexts_buf.clear();
 
     let header = PlanHeader {
         plan_id,
@@ -179,16 +195,7 @@ where
     let open_count = count_open(positions);
 
     let (init_im, init_mm) = model.margin_for(positions)?;
-    let target_already_met = is_target_met(
-        snapshot.cash,
-        snapshot.collateral,
-        init_im,
-        init_mm,
-        snapshot.marks_known,
-        positions,
-        target,
-    );
-    if health == AccountHealth::Healthy && snapshot.equity >= 0 && target_already_met {
+    if health == AccountHealth::Healthy && snapshot.equity >= 0 {
         return Ok(CloseoutPlan {
             header,
             outcome: CloseoutOutcome::Recovered,
@@ -200,6 +207,15 @@ where
             evals_used: 0,
         });
     }
+    let target_already_met = is_target_met(
+        snapshot.cash,
+        snapshot.collateral,
+        init_im,
+        init_mm,
+        snapshot.marks_known,
+        positions,
+        target,
+    );
     if open_count == 0
         && target_already_met
         && (collateral_priorities.is_empty() || config.max_levels == 0)
@@ -382,6 +398,15 @@ const fn validate_config(cfg: &CloseoutConfig) -> Result<(), LiquidationError> {
     {
         return Err(LiquidationError::InvalidParameters(
             "Dutch auction duration_ns must be positive",
+        ));
+    }
+    if let CloseoutPolicy::SteppedBookSweep {
+        ordering: CloseoutOrdering::ProRata,
+        ..
+    } = cfg.policy
+    {
+        return Err(LiquidationError::InvalidParameters(
+            "CloseoutOrdering::ProRata is unsupported for SteppedBookSweep; use CloseoutPolicy::ProRataPortfolio",
         ));
     }
     Ok(())
@@ -613,6 +638,7 @@ fn run_full_flatten<B: BookLiquidityView + ?Sized>(
 
 struct SingleLevelEval {
     cures: bool,
+    margin_ok: bool,
     cash_delta: i128,
     col_delta: i128,
     new_qty: i64,
@@ -908,7 +934,8 @@ where
                     level_lots: close_cap,
                 },
             };
-            let guarantee = model.monotone_domain(&ctx);
+            let guarantee =
+                model.single_leg_monotone_for_position(&ctx, pos_idx, lvl.price_ticks, close_cap);
             if guarantee == MonotonicityGuarantee::NotGuaranteed
                 && !config.allow_non_monotone_fallback
             {
@@ -924,6 +951,8 @@ where
                 );
                 return Ok(CloseoutOutcome::UnsupportedNonMonotone);
             }
+            let margin_only_monotone = guarantee == MonotonicityGuarantee::NotGuaranteed
+                && model.single_leg_margin_only_monotone(&ctx, pos_idx, lvl.price_ticks, close_cap);
 
             // Mandatory per-level endpoint check (not charged against `max_search_evals`).
             let eval_cap = eval_single_level_k_detail(
@@ -994,6 +1023,7 @@ where
                     } else {
                         let mut left = 1_u64;
                         let mut right = close_cap;
+                        let mut best_verified_k = close_cap;
                         let mut exact_found: Option<u64> = None;
 
                         if additive
@@ -1038,10 +1068,11 @@ where
                                     evals_used,
                                 )? {
                                     None => {
-                                        exact_found = Some(close_cap);
+                                        exact_found = Some(best_verified_k);
                                     }
-                                    Some(true) => {
+                                    Some(ev) if ev.cures => {
                                         right = k_est;
+                                        best_verified_k = best_verified_k.min(k_est);
                                         if k_est == 1 {
                                             exact_found = Some(1);
                                         } else {
@@ -1062,13 +1093,15 @@ where
                                                 evals_used,
                                             )? {
                                                 None => {
-                                                    exact_found = Some(close_cap);
+                                                    exact_found = Some(best_verified_k);
                                                 }
-                                                Some(false) => {
+                                                Some(ev_prev) if !ev_prev.cures => {
                                                     exact_found = Some(k_est);
                                                 }
-                                                Some(true) => {
+                                                Some(_) => {
                                                     right = k_est - 1;
+                                                    best_verified_k =
+                                                        best_verified_k.min(k_est - 1);
                                                     let lo_probe = k_est.saturating_sub(4).max(1);
                                                     if lo_probe < right {
                                                         match eval_single_level_k_counted(
@@ -1088,15 +1121,17 @@ where
                                                             evals_used,
                                                         )? {
                                                             None => {
-                                                                exact_found = Some(close_cap);
+                                                                exact_found = Some(best_verified_k);
                                                             }
-                                                            Some(true) => {
+                                                            Some(ev_lo) if ev_lo.cures => {
                                                                 right = lo_probe;
+                                                                best_verified_k =
+                                                                    best_verified_k.min(lo_probe);
                                                                 if right == 1 {
                                                                     exact_found = Some(1);
                                                                 }
                                                             }
-                                                            Some(false) => {
+                                                            Some(_) => {
                                                                 left = lo_probe + 1;
                                                             }
                                                         }
@@ -1105,7 +1140,7 @@ where
                                             }
                                         }
                                     }
-                                    Some(false) => {
+                                    Some(_) => {
                                         left = k_est + 1;
                                         let hi_probe = (k_est + 4).min(close_cap);
                                         if hi_probe > left && hi_probe < close_cap {
@@ -1126,12 +1161,13 @@ where
                                                 evals_used,
                                             )? {
                                                 None => {
-                                                    exact_found = Some(close_cap);
+                                                    exact_found = Some(best_verified_k);
                                                 }
-                                                Some(true) => {
+                                                Some(ev_hi) if ev_hi.cures => {
                                                     right = hi_probe;
+                                                    best_verified_k = best_verified_k.min(hi_probe);
                                                 }
-                                                Some(false) => {
+                                                Some(_) => {
                                                     left = hi_probe + 1;
                                                 }
                                             }
@@ -1146,7 +1182,7 @@ where
                         } else {
                             while left < right {
                                 let mid = left + (right - left) / 2;
-                                let Some(cures) = eval_single_level_k_counted(
+                                let Some(ev) = eval_single_level_k_counted(
                                     pos_idx,
                                     mid,
                                     lvl.price_ticks,
@@ -1163,12 +1199,13 @@ where
                                     evals_used,
                                 )?
                                 else {
-                                    // `cures_at_cap == true`, so fall back to `close_cap`.
-                                    left = close_cap;
+                                    // Fall back to the smallest verified curing k (`best_verified_k`).
+                                    left = best_verified_k;
                                     break;
                                 };
-                                if cures {
+                                if ev.cures {
                                     right = mid;
+                                    best_verified_k = best_verified_k.min(mid);
                                 } else {
                                     left = mid + 1;
                                 }
@@ -1215,53 +1252,132 @@ where
                     return Ok(CloseoutOutcome::TargetMet);
                 }
                 MonotonicityGuarantee::NotGuaranteed => {
-                    let mut found_interior: Option<u64> = None;
-                    for k in 1..close_cap {
-                        let Some(cures) = eval_single_level_k_counted(
-                            pos_idx,
-                            k,
-                            lvl.price_ticks,
-                            *proj_cash,
-                            *proj_collateral,
-                            base_snap.marks_known,
-                            target,
-                            additive,
-                            base_other_im,
-                            base_other_mm,
-                            config,
-                            model,
-                            scratch,
-                            evals_used,
-                        )?
-                        else {
-                            if eval_cap.cures {
-                                found_interior = Some(close_cap);
+                    let chosen_opt = if margin_only_monotone {
+                        if !eval_cap.margin_ok {
+                            // Margin leg is non-decreasing and fails at close_cap -> no k in 1..=close_cap cures.
+                            None
+                        } else if close_cap == 1 {
+                            if eval_cap.cures { Some(1) } else { None }
+                        } else {
+                            // Bisect in O(log k) for a = first k with margin_ok(k), then check cash_ok(a).
+                            let mut left = 1_u64;
+                            let mut right = close_cap;
+                            let mut right_cures = eval_cap.cures;
+                            let mut best_verified_k = if eval_cap.cures {
+                                Some(close_cap)
+                            } else {
+                                None
+                            };
+                            let mut budget_hit = false;
+                            while left < right {
+                                let mid = left + (right - left) / 2;
+                                let Some(ev) = eval_single_level_k_counted(
+                                    pos_idx,
+                                    mid,
+                                    lvl.price_ticks,
+                                    *proj_cash,
+                                    *proj_collateral,
+                                    base_snap.marks_known,
+                                    target,
+                                    additive,
+                                    base_other_im,
+                                    base_other_mm,
+                                    config,
+                                    model,
+                                    scratch,
+                                    evals_used,
+                                )?
+                                else {
+                                    budget_hit = true;
+                                    break;
+                                };
+                                if ev.cures {
+                                    best_verified_k =
+                                        Some(best_verified_k.map_or(mid, |b| b.min(mid)));
+                                }
+                                if ev.margin_ok {
+                                    right = mid;
+                                    right_cures = ev.cures;
+                                } else {
+                                    left = mid + 1;
+                                }
+                            }
+                            if budget_hit {
+                                if best_verified_k.is_some() {
+                                    best_verified_k
+                                } else if scratch.intents_buf.len() > stage3_intent_start {
+                                    return Ok(CloseoutOutcome::PartialCloseout);
+                                } else {
+                                    restore_stage3_on_abort(
+                                        stage3_intent_start,
+                                        saved_cash,
+                                        saved_col,
+                                        saved_eq,
+                                        proj_cash,
+                                        proj_collateral,
+                                        proj_equity,
+                                        scratch,
+                                    );
+                                    return Ok(CloseoutOutcome::BudgetExhausted);
+                                }
+                            } else if right_cures {
+                                Some(right)
+                            } else {
+                                None
+                            }
+                        }
+                    } else {
+                        let mut found_interior: Option<u64> = None;
+                        for k in 1..close_cap {
+                            let Some(ev) = eval_single_level_k_counted(
+                                pos_idx,
+                                k,
+                                lvl.price_ticks,
+                                *proj_cash,
+                                *proj_collateral,
+                                base_snap.marks_known,
+                                target,
+                                additive,
+                                base_other_im,
+                                base_other_mm,
+                                config,
+                                model,
+                                scratch,
+                                evals_used,
+                            )?
+                            else {
+                                if eval_cap.cures {
+                                    found_interior = Some(close_cap);
+                                    break;
+                                }
+                                if scratch.intents_buf.len() > stage3_intent_start {
+                                    return Ok(CloseoutOutcome::PartialCloseout);
+                                }
+                                restore_stage3_on_abort(
+                                    stage3_intent_start,
+                                    saved_cash,
+                                    saved_col,
+                                    saved_eq,
+                                    proj_cash,
+                                    proj_collateral,
+                                    proj_equity,
+                                    scratch,
+                                );
+                                return Ok(CloseoutOutcome::BudgetExhausted);
+                            };
+                            if ev.cures {
+                                found_interior = Some(k);
                                 break;
                             }
-                            restore_stage3_on_abort(
-                                stage3_intent_start,
-                                saved_cash,
-                                saved_col,
-                                saved_eq,
-                                proj_cash,
-                                proj_collateral,
-                                proj_equity,
-                                scratch,
-                            );
-                            return Ok(CloseoutOutcome::BudgetExhausted);
-                        };
-                        if cures {
-                            found_interior = Some(k);
-                            break;
                         }
-                    }
 
-                    let chosen_opt = if found_interior.is_some() {
-                        found_interior
-                    } else if eval_cap.cures {
-                        Some(close_cap)
-                    } else {
-                        None
+                        if found_interior.is_some() {
+                            found_interior
+                        } else if eval_cap.cures {
+                            Some(close_cap)
+                        } else {
+                            None
+                        }
                     };
 
                     if let Some(chosen_k) = chosen_opt {
@@ -1430,18 +1546,20 @@ fn eval_single_level_k_detail<M: MarginModel + ?Sized>(
 
     match eval_res {
         Ok((new_pos_im, new_pos_mm, tot_im, tot_mm)) => {
-            let met = is_target_met(
-                cand_cash,
-                cand_col,
-                tot_im,
-                tot_mm,
-                marks_known,
-                &scratch.positions_buf,
-                target,
-            );
+            let margin_ok = match target {
+                CloseoutTarget::Maintenance => marks_known && cand_col >= tot_mm,
+                CloseoutTarget::Initial => marks_known && cand_col >= tot_im,
+                CloseoutTarget::Flat => count_open(&scratch.positions_buf) == 0,
+            };
+            let cash_ok = match target {
+                CloseoutTarget::Flat => true,
+                CloseoutTarget::Maintenance | CloseoutTarget::Initial => cand_cash >= 0,
+            };
+            let met = margin_ok && cash_ok;
             scratch.positions_buf[pos_idx] = saved;
             Ok(SingleLevelEval {
                 cures: met,
+                margin_ok,
                 cash_delta: cd,
                 col_delta: cold,
                 new_qty,
@@ -1472,7 +1590,7 @@ fn eval_single_level_k_counted<M: MarginModel + ?Sized>(
     model: &M,
     scratch: &mut LiquidationScratch,
     evals_used: &mut u32,
-) -> Result<Option<bool>, LiquidationError> {
+) -> Result<Option<SingleLevelEval>, LiquidationError> {
     if *evals_used >= config.max_search_evals {
         return Ok(None);
     }
@@ -1492,16 +1610,7 @@ fn eval_single_level_k_counted<M: MarginModel + ?Sized>(
         model,
         scratch,
     )
-    .map(|r| Some(r.cures))
-}
-
-#[derive(Clone, Copy)]
-struct CachedProRataLeg<'a> {
-    pos_index: usize,
-    is_sell: bool,
-    abs_qty: u64,
-    limit_ticks: u128,
-    levels: &'a [LiquidityLevel],
+    .map(Some)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1529,25 +1638,10 @@ where
         scratch.saved_qty_buf.push(pos.quantity_lots);
     }
 
-    // Validate all open positions and precompute slippage limits + book lookups once outside
-    // the alpha search loop; cache up to MAX_STACK_LEGS on stack for zero-allocation hot paths.
-    const EMPTY_LEVELS: &[LiquidityLevel] = &[];
-    let dummy = ProRataLegContext {
-        instrument_id: 0,
-        side_sign: 0,
-        available_levels: EMPTY_LEVELS,
-        lot_size: 1,
-    };
-    let dummy_cache = CachedProRataLeg {
-        pos_index: 0,
-        is_sell: true,
-        abs_qty: 0,
-        limit_ticks: 0,
-        levels: EMPTY_LEVELS,
-    };
-    let mut stack_legs = [dummy; MAX_STACK_LEGS];
-    let mut leg_cache = [dummy_cache; MAX_STACK_LEGS];
-    let mut leg_count = 0_usize;
+    // Validate all open positions and cache slippage limits + visible book levels once in
+    // reusable scratch Vecs (no 64-position stack limit; zero allocations when warm).
+    scratch.pro_rata_legs_buf.clear();
+    scratch.pro_rata_levels_buf.clear();
     for (idx, pos) in scratch.positions_buf.iter().enumerate() {
         if pos.quantity_lots == 0 {
             continue;
@@ -1555,45 +1649,61 @@ where
         let is_sell = pos.quantity_lots > 0;
         let limit_ticks = slippage_limit_ticks(pos, config)?;
         let levels = book.opposite_levels(pos.instrument_id, is_sell);
-        if leg_count < MAX_STACK_LEGS {
-            stack_legs[leg_count] = ProRataLegContext {
-                instrument_id: pos.instrument_id,
-                side_sign: if is_sell { -1 } else { 1 },
-                available_levels: levels,
-                lot_size: pos.lot_size,
-            };
-            leg_cache[leg_count] = CachedProRataLeg {
-                pos_index: idx,
-                is_sell,
-                abs_qty: pos.quantity_lots.unsigned_abs(),
-                limit_ticks,
-                levels,
-            };
-        }
-        leg_count += 1;
+        let level_start = scratch.pro_rata_levels_buf.len();
+        scratch.pro_rata_levels_buf.extend(
+            levels
+                .iter()
+                .take(config.max_levels)
+                .take_while(|lvl| level_within_limit(is_sell, lvl.price_ticks, limit_ticks))
+                .copied(),
+        );
+        let level_len = scratch.pro_rata_levels_buf.len() - level_start;
+        scratch.pro_rata_legs_buf.push(CachedProRataLeg {
+            pos_index: idx,
+            is_sell,
+            abs_qty: pos.quantity_lots.unsigned_abs(),
+            level_start,
+            level_len,
+        });
     }
 
-    let guarantee = if leg_count <= MAX_STACK_LEGS {
+    let leg_count = scratch.pro_rata_legs_buf.len();
+    scratch
+        .pro_rata_contexts_buf
+        .resize(leg_count, DUMMY_PRO_RATA_LEG_CONTEXT);
+    let contexts_buf = core::mem::take(&mut scratch.pro_rata_contexts_buf);
+    let mut leg_iter_idx = 0_usize;
+    let mut contexts: Vec<ProRataLegContext<'_>> = contexts_buf
+        .into_iter()
+        .map(|_| {
+            let leg = scratch.pro_rata_legs_buf[leg_iter_idx];
+            let pos = &scratch.positions_buf[leg.pos_index];
+            leg_iter_idx += 1;
+            ProRataLegContext {
+                instrument_id: pos.instrument_id,
+                side_sign: if leg.is_sell { -1 } else { 1 },
+                available_levels: &scratch.pro_rata_levels_buf
+                    [leg.level_start..leg.level_start + leg.level_len],
+                lot_size: pos.lot_size,
+            }
+        })
+        .collect();
+    let guarantee = {
         let ctx = PredicateContext {
             snapshot: base_snap,
             positions: &scratch.positions_buf,
             target,
             taker_fee_num: config.taker_fee_num,
             taker_fee_den: config.taker_fee_den,
-            query: MonotonicityQuery::ProRataPortfolio {
-                legs: &stack_legs[..leg_count],
-            },
+            query: MonotonicityQuery::ProRataPortfolio { legs: &contexts },
         };
         model.monotone_domain(&ctx)
-    } else {
-        MonotonicityGuarantee::NotGuaranteed
     };
-
-    let cached_slice = if leg_count <= MAX_STACK_LEGS {
-        Some(&leg_cache[..leg_count])
-    } else {
-        None
-    };
+    contexts.clear();
+    scratch.pro_rata_contexts_buf = contexts
+        .into_iter()
+        .map(|_| DUMMY_PRO_RATA_LEG_CONTEXT)
+        .collect();
 
     let (chosen_num, chosen_den) = match guarantee {
         MonotonicityGuarantee::PredicateMonotone => {
@@ -1607,8 +1717,6 @@ where
                 target,
                 config,
                 model,
-                book,
-                cached_slice,
                 scratch,
             )?;
             if !full_cures {
@@ -1619,8 +1727,8 @@ where
                 while left < right {
                     let mid = left + (right - left) / 2;
                     if *evals_used >= config.max_search_evals {
-                        // `full_cures == true`, so fall back to alpha = 1.0 instead of failing.
-                        left = PRO_RATA_SCALE_BPS;
+                        // Fall back to the smallest verified curing alpha (`right`).
+                        left = right;
                         break;
                     }
                     *evals_used += 1;
@@ -1633,8 +1741,6 @@ where
                         target,
                         config,
                         model,
-                        book,
-                        cached_slice,
                         scratch,
                     )?;
                     if cures {
@@ -1666,8 +1772,6 @@ where
                     target,
                     config,
                     model,
-                    book,
-                    cached_slice,
                     scratch,
                 )?;
                 if cures {
@@ -1687,8 +1791,6 @@ where
         base_snap.marks_known,
         config,
         model,
-        book,
-        cached_slice,
         proj_cash,
         proj_collateral,
         proj_equity,
@@ -1698,7 +1800,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_pro_rata_alpha<M, B>(
+fn eval_pro_rata_alpha<M>(
     alpha_num: u64,
     alpha_den: u64,
     base_cash: i128,
@@ -1707,98 +1809,50 @@ fn eval_pro_rata_alpha<M, B>(
     target: CloseoutTarget,
     config: &CloseoutConfig,
     model: &M,
-    book: &B,
-    cached_legs: Option<&[CachedProRataLeg<'_>]>,
     scratch: &mut LiquidationScratch,
 ) -> Result<bool, LiquidationError>
 where
     M: MarginModel + ?Sized,
-    B: BookLiquidityView + ?Sized,
 {
     let mut cand_cash = base_cash;
     let mut cand_col = base_collateral;
 
-    if let Some(legs) = cached_legs {
-        for leg in legs {
-            let pos = scratch.positions_buf[leg.pos_index];
-            let target_close =
-                ((u128::from(leg.abs_qty) * u128::from(alpha_num)) / u128::from(alpha_den)) as u64;
-            if target_close == 0 {
-                continue;
-            }
-            let mut rem = target_close;
-            let mut closed_total = 0_u64;
-
-            for lvl in leg.levels.iter().take(config.max_levels) {
-                if rem == 0 || !level_within_limit(leg.is_sell, lvl.price_ticks, leg.limit_ticks) {
-                    break;
-                }
-                if lvl.qty_lots == 0 {
-                    continue;
-                }
-                let take = rem.min(lvl.qty_lots);
-                let (cd, cold, _) = fill_deltas(&pos, take, lvl.price_ticks, config)?;
-                cand_cash = cand_cash
-                    .checked_add(cd)
-                    .ok_or(LiquidationError::ArithmeticOverflow)?;
-                cand_col = cand_col
-                    .checked_add(cold)
-                    .ok_or(LiquidationError::ArithmeticOverflow)?;
-                rem -= take;
-                closed_total += take;
-            }
-            let closed_i =
-                i64::try_from(closed_total).map_err(|_| LiquidationError::ArithmeticOverflow)?;
-            scratch.positions_buf[leg.pos_index].quantity_lots = if leg.is_sell {
-                pos.quantity_lots - closed_i
-            } else {
-                pos.quantity_lots + closed_i
-            };
+    for leg_idx in 0..scratch.pro_rata_legs_buf.len() {
+        let leg = scratch.pro_rata_legs_buf[leg_idx];
+        let pos = scratch.positions_buf[leg.pos_index];
+        let target_close =
+            ((u128::from(leg.abs_qty) * u128::from(alpha_num)) / u128::from(alpha_den)) as u64;
+        if target_close == 0 {
+            continue;
         }
-    } else {
-        for pos_ref in &mut scratch.positions_buf {
-            let pos = *pos_ref;
-            if pos.quantity_lots == 0 {
-                continue;
-            }
-            let abs_qty = pos.quantity_lots.unsigned_abs();
-            let target_close =
-                ((u128::from(abs_qty) * u128::from(alpha_num)) / u128::from(alpha_den)) as u64;
-            if target_close == 0 {
-                continue;
-            }
-            let is_sell = pos.quantity_lots > 0;
-            let limit = slippage_limit_ticks(&pos, config)?;
-            let levels = book.opposite_levels(pos.instrument_id, is_sell);
-            let mut rem = target_close;
-            let mut closed_total = 0_u64;
+        let mut rem = target_close;
+        let mut closed_total = 0_u64;
 
-            for lvl in levels.iter().take(config.max_levels) {
-                if rem == 0 || !level_within_limit(is_sell, lvl.price_ticks, limit) {
-                    break;
-                }
-                if lvl.qty_lots == 0 {
-                    continue;
-                }
-                let take = rem.min(lvl.qty_lots);
-                let (cd, cold, _) = fill_deltas(&pos, take, lvl.price_ticks, config)?;
-                cand_cash = cand_cash
-                    .checked_add(cd)
-                    .ok_or(LiquidationError::ArithmeticOverflow)?;
-                cand_col = cand_col
-                    .checked_add(cold)
-                    .ok_or(LiquidationError::ArithmeticOverflow)?;
-                rem -= take;
-                closed_total += take;
+        for lvl in &scratch.pro_rata_levels_buf[leg.level_start..leg.level_start + leg.level_len] {
+            if rem == 0 {
+                break;
             }
-            let closed_i =
-                i64::try_from(closed_total).map_err(|_| LiquidationError::ArithmeticOverflow)?;
-            pos_ref.quantity_lots = if is_sell {
-                pos.quantity_lots - closed_i
-            } else {
-                pos.quantity_lots + closed_i
-            };
+            if lvl.qty_lots == 0 {
+                continue;
+            }
+            let take = rem.min(lvl.qty_lots);
+            let (cd, cold, _) = fill_deltas(&pos, take, lvl.price_ticks, config)?;
+            cand_cash = cand_cash
+                .checked_add(cd)
+                .ok_or(LiquidationError::ArithmeticOverflow)?;
+            cand_col = cand_col
+                .checked_add(cold)
+                .ok_or(LiquidationError::ArithmeticOverflow)?;
+            rem -= take;
+            closed_total += take;
         }
+        let closed_i =
+            i64::try_from(closed_total).map_err(|_| LiquidationError::ArithmeticOverflow)?;
+        scratch.positions_buf[leg.pos_index].quantity_lots = if leg.is_sell {
+            pos.quantity_lots - closed_i
+        } else {
+            pos.quantity_lots + closed_i
+        };
     }
 
     let margin_res = model.margin_for(&scratch.positions_buf);
@@ -1827,7 +1881,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_pro_rata_alpha<M, B>(
+fn apply_pro_rata_alpha<M>(
     account_id: u64,
     alpha_num: u64,
     alpha_den: u64,
@@ -1835,8 +1889,6 @@ fn apply_pro_rata_alpha<M, B>(
     marks_known: bool,
     config: &CloseoutConfig,
     model: &M,
-    book: &B,
-    cached_legs: Option<&[CachedProRataLeg<'_>]>,
     proj_cash: &mut i128,
     proj_collateral: &mut i128,
     proj_equity: &mut i128,
@@ -1845,29 +1897,16 @@ fn apply_pro_rata_alpha<M, B>(
 ) -> Result<CloseoutOutcome, LiquidationError>
 where
     M: MarginModel + ?Sized,
-    B: BookLiquidityView + ?Sized,
 {
     // Sort open positions deterministically by instrument_id ascending for emitted intents.
     scratch.ranked_buf.clear();
-    if let Some(legs) = cached_legs {
-        for (leg_idx, leg) in legs.iter().enumerate() {
-            let pos = scratch.positions_buf[leg.pos_index];
-            scratch.ranked_buf.push(RankedCloseCandidate {
-                pos_index: leg.pos_index,
-                instrument_id: pos.instrument_id,
-                sort_key: leg_idx as i128,
-            });
-        }
-    } else {
-        for (idx, pos) in scratch.positions_buf.iter().enumerate() {
-            if pos.quantity_lots != 0 {
-                scratch.ranked_buf.push(RankedCloseCandidate {
-                    pos_index: idx,
-                    instrument_id: pos.instrument_id,
-                    sort_key: 0,
-                });
-            }
-        }
+    for (leg_idx, leg) in scratch.pro_rata_legs_buf.iter().enumerate() {
+        let pos = scratch.positions_buf[leg.pos_index];
+        scratch.ranked_buf.push(RankedCloseCandidate {
+            pos_index: leg.pos_index,
+            instrument_id: pos.instrument_id,
+            sort_key: leg_idx as i128,
+        });
     }
     scratch.ranked_buf.sort_unstable_by_key(|c| c.instrument_id);
 
@@ -1881,19 +1920,12 @@ where
         if target_close == 0 {
             continue;
         }
-        let (is_sell, limit, levels) = if let Some(legs) = cached_legs {
-            let leg = legs[cand.sort_key as usize];
-            (leg.is_sell, leg.limit_ticks, leg.levels)
-        } else {
-            let is_sell = pos.quantity_lots > 0;
-            let limit = slippage_limit_ticks(&pos, config)?;
-            let levels = book.opposite_levels(pos.instrument_id, is_sell);
-            (is_sell, limit, levels)
-        };
+        let leg = scratch.pro_rata_legs_buf[cand.sort_key as usize];
         let mut rem = target_close;
 
-        for lvl in levels.iter().take(config.max_levels) {
-            if rem == 0 || !level_within_limit(is_sell, lvl.price_ticks, limit) {
+        for lvl_idx in leg.level_start..leg.level_start + leg.level_len {
+            let lvl = scratch.pro_rata_levels_buf[lvl_idx];
+            if rem == 0 {
                 break;
             }
             if lvl.qty_lots == 0 {
@@ -1916,7 +1948,7 @@ where
             emit_close_order(
                 account_id,
                 pos.instrument_id,
-                is_sell,
+                leg.is_sell,
                 take,
                 lvl.price_ticks,
                 config.tif,

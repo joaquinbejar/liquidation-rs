@@ -1055,7 +1055,7 @@ fn issue_8_endpoint_checks_uncounted_fallback_at_cap_and_truncate_on_budget_exha
     assert_eq!(cap_plan.outcome, CloseoutOutcome::TargetMet);
     assert_eq!(close_orders(&scratch), vec![(1, 20, 100)]);
 
-    // 3. BudgetExhausted while !cures_at_cap truncates partial Stage-3 intents (preserving Stage-2 only).
+    // 3a. BudgetExhausted before any Stage-3 intent is emitted preserves Stage-2 only.
     let wf = [CollateralPriority {
         asset_id: 99,
         available_lots: 1,
@@ -1072,9 +1072,6 @@ fn issue_8_endpoint_checks_uncounted_fallback_at_cap_and_truncate_on_budget_exha
         reference_mode: ReferencePriceMode::Index,
     }];
     // Stage 2 raises +100 cash & +100 col (so cash=-90+100=10, col=4880+100=4980 vs mm=5000).
-    // Level 0 (100 x 2) uses 0 search evals (PredicateMonotone & !cures_at_cap), leaving col=4980, mm=4990.
-    // Level 1 (99 x 100) has !cures_at_cap (cash=10-100=-90) and cures at k=3, so max_search_evals=2
-    // exhausts budget mid-scan and must truncate the partial Stage-3 order from level 0!
     let p_big = pos(1, 1_000, 100, 1);
     let snap_s2 = AccountSnapshot::new(-90, 4_880, 4_880, 10_000, 5_000);
     let c_trunc = CloseoutConfig {
@@ -1082,6 +1079,53 @@ fn issue_8_endpoint_checks_uncounted_fallback_at_cap_and_truncate_on_budget_exha
         allow_non_monotone_fallback: true,
         ..c32
     };
+    let lvl_book_lvl0_exhaust = TestBook::new(
+        vec![
+            (
+                1,
+                vec![LiquidityLevel {
+                    price_ticks: 99,
+                    qty_lots: 100,
+                }],
+            ),
+            (
+                99,
+                vec![LiquidityLevel {
+                    price_ticks: 100,
+                    qty_lots: 1,
+                }],
+            ),
+        ],
+        vec![],
+    );
+    let b_plan_s2_only = plan_closeout_with_scratch(
+        3,
+        1,
+        1,
+        0,
+        &snap_s2,
+        None,
+        &[p_big],
+        &wf,
+        &c_trunc,
+        &m,
+        &lvl_book_lvl0_exhaust,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(b_plan_s2_only.outcome, CloseoutOutcome::BudgetExhausted);
+    assert_eq!(b_plan_s2_only.intents_count, 1);
+    assert_eq!(scratch.intents_buf.len(), 1);
+    assert!(matches!(
+        scratch.intents_buf[0],
+        LiquidationIntent::SubmitSpotCollateralSale { asset: 99, .. }
+    ));
+    assert_eq!(b_plan_s2_only.projected_cash, 10);
+    assert_eq!(b_plan_s2_only.projected_collateral, 4_980);
+    assert_eq!(b_plan_s2_only.projected_remaining_positions, 1);
+
+    // 3b. When Stage-3 already emitted a close order on Level 0 and Level 1 exhausts budget,
+    // Level-0's Stage-3 progress is preserved alongside Stage-2 and PartialCloseout is returned.
     let lvl_book_small = TestBook::new(
         vec![
             (
@@ -1108,7 +1152,7 @@ fn issue_8_endpoint_checks_uncounted_fallback_at_cap_and_truncate_on_budget_exha
         vec![],
     );
     let b_plan = plan_closeout_with_scratch(
-        3,
+        4,
         1,
         1,
         0,
@@ -1122,14 +1166,14 @@ fn issue_8_endpoint_checks_uncounted_fallback_at_cap_and_truncate_on_budget_exha
         &mut scratch,
     )
     .unwrap();
-    assert_eq!(b_plan.outcome, CloseoutOutcome::BudgetExhausted);
-    // Stage-2 spot sale (1 intent) is retained, Stage-3 partial close order from lvl0 MUST be truncated!
-    assert_eq!(b_plan.intents_count, 1);
-    assert_eq!(scratch.intents_buf.len(), 1);
+    assert_eq!(b_plan.outcome, CloseoutOutcome::PartialCloseout);
+    assert_eq!(b_plan.intents_count, 2);
+    assert_eq!(scratch.intents_buf.len(), 2);
     assert!(matches!(
         scratch.intents_buf[0],
         LiquidationIntent::SubmitSpotCollateralSale { asset: 99, .. }
     ));
+    assert_eq!(close_orders(&scratch), vec![(1, 2, 100)]);
     assert_eq!(b_plan.projected_cash, 10);
     assert_eq!(b_plan.projected_collateral, 4_980);
     assert_eq!(b_plan.projected_remaining_positions, 1);
