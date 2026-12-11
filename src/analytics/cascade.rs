@@ -5,6 +5,9 @@
 //! with configurable per-round replenishment `rho`, permanent impact reflexivity,
 //! and insurance-fund exhaustion spilling into ADL shortfall.
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
 use crate::analytics::AnalyticsError;
 use crate::health::assess_health;
 use crate::traits::LiquidityLevel;
@@ -281,8 +284,80 @@ fn classify_trigger(acct: &SimulatedAccount) -> TriggerClass {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DownWatchEntry {
+    threshold: f64,
+    lower_limit: f64,
+    upper_limit: f64,
+    idx: usize,
+    generation: u64,
+}
+
+impl PartialEq for DownWatchEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for DownWatchEntry {}
+
+impl Ord for DownWatchEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.threshold
+            .total_cmp(&other.threshold)
+            .then_with(|| other.idx.cmp(&self.idx))
+            .then_with(|| self.generation.cmp(&other.generation))
+            .then_with(|| self.lower_limit.total_cmp(&other.lower_limit))
+            .then_with(|| self.upper_limit.total_cmp(&other.upper_limit))
+    }
+}
+
+impl PartialOrd for DownWatchEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UpWatchEntry {
+    threshold: f64,
+    lower_limit: f64,
+    upper_limit: f64,
+    idx: usize,
+    generation: u64,
+}
+
+impl PartialEq for UpWatchEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for UpWatchEntry {}
+
+impl Ord for UpWatchEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .threshold
+            .total_cmp(&self.threshold)
+            .then_with(|| other.idx.cmp(&self.idx))
+            .then_with(|| self.generation.cmp(&other.generation))
+            .then_with(|| self.lower_limit.total_cmp(&other.lower_limit))
+            .then_with(|| self.upper_limit.total_cmp(&other.upper_limit))
+    }
+}
+
+impl PartialOrd for UpWatchEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 #[inline]
-fn is_account_breached(acct: &SimulatedAccount, current_mark: f64) -> Result<bool, AnalyticsError> {
+fn scaled_health_components(
+    acct: &SimulatedAccount,
+    current_mark: f64,
+) -> Result<(i128, i128, bool), AnalyticsError> {
     let abs_qty = if acct.position_qty >= 0.0 {
         acct.position_qty
     } else {
@@ -295,27 +370,299 @@ fn is_account_breached(acct: &SimulatedAccount, current_mark: f64) -> Result<boo
 
     let eq_i = to_scaled_i128(equity)?;
     let snap = AccountSnapshot::new(eq_i, eq_i, eq_i, to_scaled_i128(im)?, to_scaled_i128(mm)?);
-    Ok(assess_health(&snap, None) != AccountHealth::Healthy)
+    let breached = assess_health(&snap, None) != AccountHealth::Healthy;
+    Ok((eq_i, snap.maintenance_margin, breached))
 }
 
 #[inline]
-fn check_watch_list(
-    watch: &mut Vec<usize>,
+fn is_account_breached(acct: &SimulatedAccount, current_mark: f64) -> Result<bool, AnalyticsError> {
+    Ok(scaled_health_components(acct, current_mark)?.2)
+}
+
+#[inline]
+fn overflow_safe_cap(abs_q: f64, rate: f64) -> f64 {
+    if rate > 0.0 {
+        let cap = ((f64::MAX / abs_q) / rate / SNAPSHOT_SCALE) * 0.5;
+        if cap.is_finite() { cap } else { f64::INFINITY }
+    } else {
+        f64::INFINITY
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WatchBounds {
+    current_mark: f64,
+    min_mark_floor: f64,
+    lower_limit: f64,
+    upper_limit: f64,
+}
+
+struct WatchQueues {
+    band_down: BinaryHeap<DownWatchEntry>,
+    band_up: BinaryHeap<UpWatchEntry>,
+    always_watch: Vec<usize>,
+    watch_gen: Vec<u64>,
+}
+
+impl WatchQueues {
+    fn new(always_watch: Vec<usize>, num_accounts: usize) -> Self {
+        Self {
+            band_down: BinaryHeap::new(),
+            band_up: BinaryHeap::new(),
+            always_watch,
+            watch_gen: vec![0_u64; num_accounts],
+        }
+    }
+}
+
+/// Schedules a healthy watch-band account into tight sorted threshold queues or drops it
+/// permanently when it is provably healthy across all reachable marks for its side.
+///
+/// Returns `true` if handled (either dropped permanently or queued in `band_down`/`band_up`),
+/// or `false` if non-finite intermediate bounds require keeping it in `always_watch`.
+fn schedule_watch_account(
+    idx: usize,
+    acct: &SimulatedAccount,
+    bounds: WatchBounds,
+    eq_i: i128,
+    mm_i: i128,
+    queues: &mut WatchQueues,
+) -> bool {
+    let WatchBounds {
+        current_mark,
+        min_mark_floor,
+        lower_limit,
+        upper_limit,
+    } = bounds;
+    const TWO_POW_52: i128 = 1_i128 << 52;
+    const CLAMP_I128: i128 = SNAPSHOT_CLAMP as i128;
+    let u = 0.5 * f64::EPSILON;
+
+    let q = acct.position_qty;
+    if q > 0.0 {
+        // For Downward accounts (finite upper_limit), test the extreme reachable range
+        // [min_mark_floor, upper_limit]: since eq_i(M) and mm_i(M) are non-decreasing in M,
+        // eq_i(min_mark_floor) >= max(0, mm_i(upper_limit)) proves Healthy for all M in
+        // [min_mark_floor, upper_limit], and M > upper_limit is healthy by trigger construction.
+        if upper_limit.is_finite() {
+            let eq_min = acct.initial_cash + q * (min_mark_floor - acct.entry_price);
+            let eq_max = acct.initial_cash + q * (upper_limit - acct.entry_price);
+            let im_max = q * upper_limit * acct.initial_margin_rate;
+            let mm_max = q * upper_limit * acct.maintenance_margin_rate;
+            if let (Ok(eq_min_i), Ok(_), Ok(_), Ok(mm_max_i)) = (
+                to_scaled_i128(eq_min),
+                to_scaled_i128(eq_max),
+                to_scaled_i128(im_max),
+                to_scaled_i128(mm_max),
+            ) && eq_min_i >= 0
+                && eq_min_i >= mm_max_i
+            {
+                return true;
+            }
+        }
+
+        // If mark drifted outside the trigger region (possible on an oscillating reversal),
+        // re-arm strictly at the trigger boundary instead of computing band thresholds outside it.
+        if current_mark < lower_limit {
+            queues.watch_gen[idx] += 1;
+            let generation = queues.watch_gen[idx];
+            queues.band_up.push(UpWatchEntry {
+                threshold: lower_limit,
+                lower_limit,
+                upper_limit,
+                idx,
+                generation,
+            });
+            return true;
+        }
+        if current_mark > upper_limit {
+            queues.watch_gen[idx] += 1;
+            let generation = queues.watch_gen[idx];
+            queues.band_down.push(DownWatchEntry {
+                threshold: upper_limit,
+                lower_limit,
+                upper_limit,
+                idx,
+                generation,
+            });
+            return true;
+        }
+
+        // Downward move (M < current_mark): mm_i(M) <= mm_i(current_mark) = m, so health holds
+        // until eq_i(M) <= m - 1.
+        let target_val_down = if mm_i >= CLAMP_I128 {
+            SNAPSHOT_CLAMP
+        } else if mm_i < TWO_POW_52 {
+            (mm_i as f64) - 0.5
+        } else {
+            mm_i as f64
+        };
+        let target_eq_down = target_val_down / SNAPSHOT_SCALE;
+        let q_entry = q * acct.entry_price;
+        let raw_down = (q_entry - acct.initial_cash + target_eq_down) / q;
+        let scale_down = q_entry + acct.initial_cash.abs() + target_eq_down.abs();
+        let margin_down = 32.0 * u * (scale_down / q + raw_down.abs()) + 1.0e-300;
+        let mut p_down = raw_down + margin_down;
+        if p_down.is_nan() {
+            return false;
+        }
+        if p_down >= current_mark {
+            p_down = libm::nextafter(current_mark, f64::NEG_INFINITY);
+        }
+
+        // Upward move (M > current_mark): eq_i(M) >= eq_i(current_mark) = k, so health holds
+        // until mm_i(M) >= k + 1 (or scaled im/mm approaches overflow).
+        let mut p_up = if eq_i >= CLAMP_I128 || acct.maintenance_margin_rate == 0.0 {
+            f64::INFINITY
+        } else {
+            let target_val_up = if eq_i < TWO_POW_52 {
+                (eq_i as f64) + 0.5
+            } else {
+                eq_i as f64
+            };
+            let denom = q * acct.maintenance_margin_rate * SNAPSHOT_SCALE;
+            let raw_up = target_val_up / denom;
+            raw_up * (1.0 - 32.0 * u) - 1.0e-300
+        };
+        if p_up.is_nan() {
+            return false;
+        }
+        if !p_up.is_finite() {
+            p_up = overflow_safe_cap(q, acct.initial_margin_rate)
+                .min(overflow_safe_cap(q, acct.maintenance_margin_rate))
+                .min(overflow_safe_cap(q, 1.0));
+        }
+        if p_up <= current_mark {
+            p_up = libm::nextafter(current_mark, f64::INFINITY);
+        }
+
+        queues.watch_gen[idx] += 1;
+        let generation = queues.watch_gen[idx];
+        if p_down >= lower_limit {
+            queues.band_down.push(DownWatchEntry {
+                threshold: p_down,
+                lower_limit,
+                upper_limit,
+                idx,
+                generation,
+            });
+        }
+        if p_up <= upper_limit && p_up.is_finite() {
+            queues.band_up.push(UpWatchEntry {
+                threshold: p_up,
+                lower_limit,
+                upper_limit,
+                idx,
+                generation,
+            });
+        }
+        true
+    } else {
+        // Short (q < 0): eq_i(M) is non-increasing and mm_i(M) is non-decreasing, so
+        // is_account_breached is strictly monotone in M and can never breach for M <= current_mark.
+        let abs_q = -q;
+        let mid = mm_i + (eq_i - mm_i) / 2;
+
+        let target_val_eq = if mid >= CLAMP_I128 {
+            SNAPSHOT_CLAMP
+        } else if mid < TWO_POW_52 {
+            (mid as f64) - 0.5
+        } else {
+            mid as f64
+        };
+        let target_eq = target_val_eq / SNAPSHOT_SCALE;
+        let q_entry = abs_q * acct.entry_price;
+        let raw_eq = (acct.initial_cash + q_entry - target_eq) / abs_q;
+        let scale_eq = acct.initial_cash.abs() + q_entry + target_eq.abs();
+        let margin_eq = 32.0 * u * (scale_eq / abs_q + raw_eq.abs()) + 1.0e-300;
+        let p_up_eq = raw_eq - margin_eq;
+
+        let p_up_mm = if mid >= CLAMP_I128 || acct.maintenance_margin_rate == 0.0 {
+            f64::INFINITY
+        } else {
+            let target_val_mm = if mid < TWO_POW_52 {
+                (mid as f64) + 0.5
+            } else {
+                mid as f64
+            };
+            let raw_mm = target_val_mm / (abs_q * acct.maintenance_margin_rate * SNAPSHOT_SCALE);
+            raw_mm * (1.0 - 32.0 * u) - 1.0e-300
+        };
+
+        if p_up_eq.is_nan() || p_up_mm.is_nan() {
+            return false;
+        }
+        let mut p_up = p_up_eq.min(p_up_mm);
+
+        if eq_i > mm_i {
+            let denom = abs_q * (1.0 + acct.maintenance_margin_rate);
+            let raw_ex = (acct.initial_cash + q_entry) / denom;
+            let scale_ex = acct.initial_cash.abs() + q_entry;
+            let margin_ex = 32.0 * u * (scale_ex / denom + raw_ex.abs()) + 1.0e-300;
+            let p_exact_lower = raw_ex - margin_ex;
+            if p_exact_lower.is_finite() && p_exact_lower > p_up {
+                p_up = p_exact_lower;
+            }
+        }
+
+        if !p_up.is_finite() {
+            p_up = overflow_safe_cap(abs_q, acct.initial_margin_rate)
+                .min(overflow_safe_cap(abs_q, acct.maintenance_margin_rate))
+                .min(overflow_safe_cap(abs_q, 1.0));
+        }
+        if p_up <= current_mark {
+            p_up = libm::nextafter(current_mark, f64::INFINITY);
+        }
+
+        if p_up.is_finite() {
+            queues.watch_gen[idx] += 1;
+            let generation = queues.watch_gen[idx];
+            queues.band_up.push(UpWatchEntry {
+                threshold: p_up,
+                lower_limit,
+                upper_limit,
+                idx,
+                generation,
+            });
+        }
+        true
+    }
+}
+
+#[inline]
+fn check_always_watch(
     accounts: &[SimulatedAccount],
     liquidated: &[bool],
     current_mark: f64,
+    min_mark_floor: f64,
+    queues: &mut WatchQueues,
     round_breached: &mut Vec<usize>,
 ) -> Result<(), AnalyticsError> {
     let mut i = 0;
-    while i < watch.len() {
-        let idx = watch[i];
+    while i < queues.always_watch.len() {
+        let idx = queues.always_watch[i];
         if liquidated[idx] {
-            watch.swap_remove(i);
+            queues.always_watch.swap_remove(i);
             continue;
         }
-        if is_account_breached(&accounts[idx], current_mark)? {
+        let (eq_i, mm_i, breached) = scaled_health_components(&accounts[idx], current_mark)?;
+        if breached {
             round_breached.push(idx);
-            watch.swap_remove(i);
+            queues.always_watch.swap_remove(i);
+        } else if schedule_watch_account(
+            idx,
+            &accounts[idx],
+            WatchBounds {
+                current_mark,
+                min_mark_floor,
+                lower_limit: min_mark_floor,
+                upper_limit: f64::INFINITY,
+            },
+            eq_i,
+            mm_i,
+            queues,
+        ) {
+            queues.always_watch.swap_remove(i);
         } else {
             i += 1;
         }
@@ -521,8 +868,7 @@ pub fn simulate_cascade(
     let mut ask_dirty_end = 0_usize;
     let mut long_cursor = 0_usize;
     let mut short_cursor = 0_usize;
-    let mut watch_longs: Vec<usize> = Vec::new();
-    let mut watch_shorts: Vec<usize> = Vec::new();
+    let mut queues = WatchQueues::new(always_watch, accounts.len());
     let mut round_breached: Vec<usize> = Vec::new();
     let mut liquidated = vec![false; accounts.len()];
 
@@ -559,57 +905,162 @@ pub fn simulate_cascade(
                 }
             }
         } else {
-            check_watch_list(
-                &mut watch_longs,
-                accounts,
-                &liquidated,
-                current_mark,
-                &mut round_breached,
-            )?;
+            while let Some(&top) = queues.band_down.peek() {
+                if current_mark > top.threshold {
+                    break;
+                }
+                queues.band_down.pop();
+                if liquidated[top.idx] || top.generation != queues.watch_gen[top.idx] {
+                    continue;
+                }
+                if current_mark < top.lower_limit {
+                    queues.watch_gen[top.idx] += 1;
+                    let generation = queues.watch_gen[top.idx];
+                    queues.band_up.push(UpWatchEntry {
+                        threshold: top.lower_limit,
+                        lower_limit: top.lower_limit,
+                        upper_limit: top.upper_limit,
+                        idx: top.idx,
+                        generation,
+                    });
+                    continue;
+                }
+                let (eq_i, mm_i, breached) =
+                    scaled_health_components(&accounts[top.idx], current_mark)?;
+                if breached {
+                    queues.watch_gen[top.idx] += 1;
+                    round_breached.push(top.idx);
+                } else if !schedule_watch_account(
+                    top.idx,
+                    &accounts[top.idx],
+                    WatchBounds {
+                        current_mark,
+                        min_mark_floor,
+                        lower_limit: top.lower_limit,
+                        upper_limit: top.upper_limit,
+                    },
+                    eq_i,
+                    mm_i,
+                    &mut queues,
+                ) {
+                    queues.watch_gen[top.idx] += 1;
+                    queues.always_watch.push(top.idx);
+                }
+            }
+
             while long_cursor < sorted_longs.len()
                 && current_mark <= sorted_longs[long_cursor].threshold
             {
-                let idx = sorted_longs[long_cursor].idx;
+                let entry = sorted_longs[long_cursor];
                 long_cursor += 1;
-                if liquidated[idx] {
+                if liquidated[entry.idx] {
                     continue;
                 }
-                if is_account_breached(&accounts[idx], current_mark)? {
-                    round_breached.push(idx);
-                } else {
-                    watch_longs.push(idx);
+                let (eq_i, mm_i, breached) =
+                    scaled_health_components(&accounts[entry.idx], current_mark)?;
+                if breached {
+                    queues.watch_gen[entry.idx] += 1;
+                    round_breached.push(entry.idx);
+                } else if !schedule_watch_account(
+                    entry.idx,
+                    &accounts[entry.idx],
+                    WatchBounds {
+                        current_mark,
+                        min_mark_floor,
+                        lower_limit: min_mark_floor,
+                        upper_limit: entry.threshold,
+                    },
+                    eq_i,
+                    mm_i,
+                    &mut queues,
+                ) {
+                    queues.always_watch.push(entry.idx);
                 }
             }
 
-            check_watch_list(
-                &mut watch_shorts,
-                accounts,
-                &liquidated,
-                current_mark,
-                &mut round_breached,
-            )?;
+            while let Some(&top) = queues.band_up.peek() {
+                if current_mark < top.threshold {
+                    break;
+                }
+                queues.band_up.pop();
+                if liquidated[top.idx] || top.generation != queues.watch_gen[top.idx] {
+                    continue;
+                }
+                if current_mark > top.upper_limit {
+                    queues.watch_gen[top.idx] += 1;
+                    let generation = queues.watch_gen[top.idx];
+                    queues.band_down.push(DownWatchEntry {
+                        threshold: top.upper_limit,
+                        lower_limit: top.lower_limit,
+                        upper_limit: top.upper_limit,
+                        idx: top.idx,
+                        generation,
+                    });
+                    continue;
+                }
+                let (eq_i, mm_i, breached) =
+                    scaled_health_components(&accounts[top.idx], current_mark)?;
+                if breached {
+                    queues.watch_gen[top.idx] += 1;
+                    round_breached.push(top.idx);
+                } else if !schedule_watch_account(
+                    top.idx,
+                    &accounts[top.idx],
+                    WatchBounds {
+                        current_mark,
+                        min_mark_floor,
+                        lower_limit: top.lower_limit,
+                        upper_limit: top.upper_limit,
+                    },
+                    eq_i,
+                    mm_i,
+                    &mut queues,
+                ) {
+                    queues.watch_gen[top.idx] += 1;
+                    queues.always_watch.push(top.idx);
+                }
+            }
+
             while short_cursor < sorted_shorts.len()
                 && current_mark >= sorted_shorts[short_cursor].threshold
             {
-                let idx = sorted_shorts[short_cursor].idx;
+                let entry = sorted_shorts[short_cursor];
                 short_cursor += 1;
-                if liquidated[idx] {
+                if liquidated[entry.idx] {
                     continue;
                 }
-                if is_account_breached(&accounts[idx], current_mark)? {
-                    round_breached.push(idx);
-                } else {
-                    watch_shorts.push(idx);
+                let (eq_i, mm_i, breached) =
+                    scaled_health_components(&accounts[entry.idx], current_mark)?;
+                if breached {
+                    queues.watch_gen[entry.idx] += 1;
+                    round_breached.push(entry.idx);
+                } else if !schedule_watch_account(
+                    entry.idx,
+                    &accounts[entry.idx],
+                    WatchBounds {
+                        current_mark,
+                        min_mark_floor,
+                        lower_limit: entry.threshold,
+                        upper_limit: f64::INFINITY,
+                    },
+                    eq_i,
+                    mm_i,
+                    &mut queues,
+                ) {
+                    queues.always_watch.push(entry.idx);
                 }
             }
 
-            check_watch_list(
-                &mut always_watch,
-                accounts,
-                &liquidated,
-                current_mark,
-                &mut round_breached,
-            )?;
+            if !queues.always_watch.is_empty() {
+                check_always_watch(
+                    accounts,
+                    &liquidated,
+                    current_mark,
+                    min_mark_floor,
+                    &mut queues,
+                    &mut round_breached,
+                )?;
+            }
 
             if round_breached.len() > 1 {
                 round_breached.sort_unstable();
