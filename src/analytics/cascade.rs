@@ -203,6 +203,7 @@ struct DepthCursor {
 
 fn consume_depth(
     levels: &mut [DepthCursor],
+    cursor: &mut usize,
     qty_to_fill: f64,
     mark_price: f64,
     max_unfilled_slippage_pct: f64,
@@ -210,16 +211,13 @@ fn consume_depth(
 ) -> (f64, f64) {
     let mut rem = qty_to_fill;
     let mut notional = 0.0_f64;
-    let mut worst_price = mark_price;
 
-    for level in levels.iter_mut() {
-        if rem <= 0.0 {
-            break;
-        }
-        // Only match book levels capped against absurd synthetic crossings? No,
-        // consume book depth sequentially in caller-provided best-to-worst order.
+    while *cursor < levels.len() && rem > 0.0 {
+        let level = &mut levels[*cursor];
+        // Consume book depth sequentially in caller-provided best-to-worst order,
+        // skipping previously depleted levels via the per-side cursor.
         if level.remaining_qty <= 0.0 {
-            worst_price = level.price;
+            *cursor += 1;
             continue;
         }
         let fill = if rem < level.remaining_qty {
@@ -230,14 +228,15 @@ fn consume_depth(
         level.remaining_qty -= fill;
         rem -= fill;
         notional += fill * level.price;
-        worst_price = level.price;
+        if level.remaining_qty <= 0.0 {
+            *cursor += 1;
+        }
     }
 
     if rem > 0.0 {
-        let base_ref = if levels.is_empty() {
-            mark_price
-        } else {
-            worst_price
+        let base_ref = match levels.last() {
+            Some(last) => last.price,
+            None => mark_price,
         };
         let fallback_px = if is_sell {
             base_ref * (1.0 - max_unfilled_slippage_pct)
@@ -256,7 +255,7 @@ fn consume_depth(
     (notional, vwap)
 }
 
-fn replenish_levels(levels: &mut [DepthCursor], rho: f64) {
+fn replenish_levels(levels: &mut [DepthCursor], rho: f64, cursor: &mut usize) {
     if rho == 0.0 {
         return;
     }
@@ -266,6 +265,7 @@ fn replenish_levels(levels: &mut [DepthCursor], rho: f64) {
             level.remaining_qty += rho * consumed;
         }
     }
+    *cursor = 0;
 }
 
 /// Runs a deterministic multi-round reflexive liquidation cascade simulation.
@@ -328,6 +328,8 @@ pub fn simulate_cascade(
         })
         .collect();
 
+    let mut bid_cursor = 0_usize;
+    let mut ask_cursor = 0_usize;
     let mut liquidated = vec![false; accounts.len()];
     let shocked_mark = config.initial_mark_price * (1.0 + config.initial_shock_pct);
     let min_mark_floor = config.initial_mark_price * 1.0e-6;
@@ -366,13 +368,9 @@ pub fn simulate_cascade(
             let im = notional * acct.initial_margin_rate;
             let mm = notional * acct.maintenance_margin_rate;
 
-            let snap = AccountSnapshot::new(
-                to_scaled_i128(equity)?,
-                to_scaled_i128(equity)?,
-                to_scaled_i128(equity)?,
-                to_scaled_i128(im)?,
-                to_scaled_i128(mm)?,
-            );
+            let eq_i = to_scaled_i128(equity)?;
+            let snap =
+                AccountSnapshot::new(eq_i, eq_i, eq_i, to_scaled_i128(im)?, to_scaled_i128(mm)?);
             let health = assess_health(&snap, None);
             if health == AccountHealth::Healthy {
                 continue;
@@ -385,6 +383,7 @@ pub fn simulate_cascade(
             let (fill_notional, fill_vwap) = if is_sell {
                 consume_depth(
                     &mut bid_book,
+                    &mut bid_cursor,
                     abs_qty,
                     current_mark,
                     config.max_unfilled_slippage_pct,
@@ -393,6 +392,7 @@ pub fn simulate_cascade(
             } else {
                 consume_depth(
                     &mut ask_book,
+                    &mut ask_cursor,
                     abs_qty,
                     current_mark,
                     config.max_unfilled_slippage_pct,
@@ -471,8 +471,8 @@ pub fn simulate_cascade(
         });
 
         current_mark = next_mark;
-        replenish_levels(&mut bid_book, book.replenishment_rate);
-        replenish_levels(&mut ask_book, book.replenishment_rate);
+        replenish_levels(&mut bid_book, book.replenishment_rate, &mut bid_cursor);
+        replenish_levels(&mut ask_book, book.replenishment_rate, &mut ask_cursor);
 
         if !current_mark.is_finite() {
             return Err(AnalyticsError::NonFiniteResult(

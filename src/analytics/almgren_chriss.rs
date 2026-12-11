@@ -4,6 +4,10 @@
 use crate::analytics::AnalyticsError;
 use crate::traits::LiquidityLevel;
 
+/// Maximum number of discrete execution slices permitted in
+/// [`AlmgrenChrissParams::steps`] to prevent capacity overflow or unbounded allocation.
+pub const MAX_SCHEDULE_STEPS: usize = 1_000_000;
+
 /// Inputs for discrete-time Almgren-Chriss optimal execution over horizon `T`
 /// split into `N = steps` equal intervals `tau = T / N`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -74,8 +78,10 @@ fn validate_params(params: &AlmgrenChrissParams) -> Result<(f64, f64), Analytics
             "total_horizon_secs must be finite and strictly positive",
         ));
     }
-    if params.steps == 0 {
-        return Err(AnalyticsError::InvalidHorizon("steps must be at least 1"));
+    if params.steps == 0 || params.steps > MAX_SCHEDULE_STEPS {
+        return Err(AnalyticsError::InvalidHorizon(
+            "steps must be in 1..=MAX_SCHEDULE_STEPS",
+        ));
     }
     if !params.permanent_impact_gamma.is_finite() || params.permanent_impact_gamma < 0.0 {
         return Err(AnalyticsError::InvalidImpactParams(
