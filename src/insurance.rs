@@ -119,9 +119,9 @@ pub struct InsuranceFundConfig {
     pub allow_penalty_inflows: bool,
 }
 
+const BUCKET_SLOTS: usize = 8;
 const MIN_TABLE_CAPACITY: usize = 16;
 const DEFAULT_HASH_SEED: u64 = 0;
-const MAX_PROBE_LEN: usize = 64;
 const NULL_NODE: usize = usize::MAX;
 const MAX_AVL_HEIGHT: usize = 96;
 
@@ -137,6 +137,19 @@ const fn splitmix64(mut x: u64) -> u64 {
 const fn hash_account(account: u64, seed: u64) -> u64 {
     let h1 = splitmix64(account ^ seed);
     splitmix64(h1 ^ seed.rotate_left(31) ^ 0x517c_c1b7_2722_0a95)
+}
+
+#[inline]
+const fn bucket_pair(account: u64, seed: u64, bucket_mask: usize) -> (usize, usize) {
+    let h = hash_account(account, seed);
+    let b1 = (h as usize) & bucket_mask;
+    let b2_raw = ((h >> 32) as usize) & bucket_mask;
+    let b2 = if b2_raw == b1 && bucket_mask != 0 {
+        (b1 + 1) & bucket_mask
+    } else {
+        b2_raw
+    };
+    (b1, b2)
 }
 
 #[inline]
@@ -159,8 +172,9 @@ fn table_len_for_capacity(capacity: usize) -> Result<usize, LiquidationError> {
         .ok_or(LiquidationError::InvalidParameters(
             "earmark capacity overflow",
         ))?;
-    let max_byte_slots = (isize::MAX as usize) / core::mem::size_of::<Slot>();
-    if table_len > max_byte_slots {
+    let bucket_count = table_len / BUCKET_SLOTS;
+    let max_byte_buckets = (isize::MAX as usize) / core::mem::size_of::<Bucket>();
+    if bucket_count > max_byte_buckets {
         return Err(LiquidationError::InvalidParameters(
             "earmark capacity exceeds addressable memory",
         ));
@@ -168,21 +182,58 @@ fn table_len_for_capacity(capacity: usize) -> Result<usize, LiquidationError> {
     Ok(table_len)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Slot {
-    account: u64,
-    /// Active earmark (`> 0`). `0` denotes an empty slot.
-    earmark: i128,
-    /// Robin Hood probe distance from home slot (`0..=MAX_PROBE_LEN`).
-    dist: u8,
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    accounts: [u64; BUCKET_SLOTS],
+    /// Active earmarks (`> 0`) packed in `0..(count as usize)`.
+    earmarks: [i128; BUCKET_SLOTS],
+    count: u8,
+    /// Number of overflow keys whose canonical primary bucket `b1` is this bucket.
+    overflow_count: u32,
 }
 
-impl Slot {
+impl Bucket {
     const EMPTY: Self = Self {
-        account: 0,
-        earmark: 0,
-        dist: 0,
+        accounts: [0; BUCKET_SLOTS],
+        earmarks: [0; BUCKET_SLOTS],
+        count: 0,
+        overflow_count: 0,
     };
+
+    #[inline]
+    fn find(&self, account: u64) -> Option<usize> {
+        let len = (self.count as usize).min(BUCKET_SLOTS);
+        let mut i = 0;
+        while i < len {
+            if self.accounts[i] == account {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    #[inline]
+    fn push(&mut self, account: u64, earmark: i128) {
+        let idx = (self.count as usize).min(BUCKET_SLOTS - 1);
+        self.accounts[idx] = account;
+        self.earmarks[idx] = earmark;
+        self.count += 1;
+    }
+
+    #[inline]
+    fn swap_remove(&mut self, idx: usize) -> i128 {
+        let removed = self.earmarks[idx];
+        let last = (self.count as usize)
+            .saturating_sub(1)
+            .min(BUCKET_SLOTS - 1);
+        self.accounts[idx] = self.accounts[last];
+        self.earmarks[idx] = self.earmarks[last];
+        self.accounts[last] = 0;
+        self.earmarks[last] = 0;
+        self.count -= 1;
+        removed
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,7 +246,7 @@ struct AvlNode {
 }
 
 /// Deterministic arena-backed AVL tree (`Vec<AvlNode>` + intrusive free list, zero `unsafe`)
-/// storing keys whose Robin Hood probe distance would exceed [`MAX_PROBE_LEN`].
+/// storing keys whose two candidate buckets (`b1`, `b2`) were both full on insertion.
 #[derive(Debug, Clone)]
 struct OverflowTree {
     nodes: Vec<AvlNode>,
@@ -212,6 +263,22 @@ impl OverflowTree {
             free_head: NULL_NODE,
             len: 0,
         }
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            nodes: Vec::with_capacity(capacity),
+            root: NULL_NODE,
+            free_head: NULL_NODE,
+            len: 0,
+        }
+    }
+
+    fn clear_retaining_capacity(&mut self) {
+        self.nodes.clear();
+        self.root = NULL_NODE;
+        self.free_head = NULL_NODE;
+        self.len = 0;
     }
 
     #[inline]
@@ -502,69 +569,38 @@ impl OverflowTree {
     }
 }
 
-fn insert_from_probe(
-    slots: &mut [Slot],
-    overflow: &mut OverflowTree,
-    primary_len: &mut usize,
-    mut idx: usize,
-    mut dist: usize,
-    mut account: u64,
-    mut earmark: i128,
-) {
-    let mask = slots.len() - 1;
-    loop {
-        if dist > MAX_PROBE_LEN {
-            overflow.insert(account, earmark);
-            return;
-        }
-        let slot = slots[idx];
-        if slot.earmark == 0 {
-            slots[idx] = Slot {
-                account,
-                earmark,
-                dist: dist as u8,
-            };
-            *primary_len += 1;
-            return;
-        }
-        let slot_dist = slot.dist as usize;
-        if slot_dist < dist {
-            slots[idx] = Slot {
-                account,
-                earmark,
-                dist: dist as u8,
-            };
-            account = slot.account;
-            earmark = slot.earmark;
-            dist = slot_dist + 1;
-            idx = (idx + 1) & mask;
-            continue;
-        }
-        idx = (idx + 1) & mask;
-        dist += 1;
-    }
-}
-
-fn insert_into_primary_or_overflow(
-    slots: &mut [Slot],
+fn insert_into_buckets_or_overflow(
+    buckets: &mut [Bucket],
     overflow: &mut OverflowTree,
     primary_len: &mut usize,
     account: u64,
     earmark: i128,
     seed: u64,
 ) {
-    let mask = slots.len() - 1;
-    let idx = (hash_account(account, seed) as usize) & mask;
-    insert_from_probe(slots, overflow, primary_len, idx, 0, account, earmark);
+    let bucket_mask = buckets.len() - 1;
+    let (b1, b2) = bucket_pair(account, seed, bucket_mask);
+    let c1 = buckets[b1].count as usize;
+    let c2 = buckets[b2].count as usize;
+    if c1 < BUCKET_SLOTS || c2 < BUCKET_SLOTS {
+        let target = if c1 <= c2 { b1 } else { b2 };
+        buckets[target].push(account, earmark);
+        *primary_len += 1;
+    } else {
+        overflow.insert(account, earmark);
+        buckets[b1].overflow_count = buckets[b1]
+            .overflow_count
+            .checked_add(1)
+            .expect("bucket overflow_count overflow");
+    }
 }
 
-/// Deterministic Robin Hood open-addressing hash table (`account -> earmark > 0`) with a keyed
-/// 2-round SplitMix64 mixer, power-of-two capacity, backward-shift deletion (no tombstones, zero
-/// `HashMap`), and an arena-backed AVL overflow tree for keys whose probe distance exceeds
-/// [`MAX_PROBE_LEN`].
+/// Deterministic 2-choice fixed-size bucket hash table (`account -> earmark > 0`) with a keyed
+/// 2-round SplitMix64 mixer, power-of-two bucket count (`>= 2`), `O(1)` in-bucket swap-remove
+/// (zero inter-bucket displacement chains, zero `HashMap`), per-bucket canonical `overflow_count`
+/// gating, and an arena-backed AVL overflow tree for keys whose two candidate buckets are full.
 #[derive(Debug, Clone)]
 struct EarmarkTable {
-    slots: Vec<Slot>,
+    buckets: Vec<Bucket>,
     primary_len: usize,
     overflow: OverflowTree,
 }
@@ -572,7 +608,7 @@ struct EarmarkTable {
 impl EarmarkTable {
     const fn new() -> Self {
         Self {
-            slots: Vec::new(),
+            buckets: Vec::new(),
             primary_len: 0,
             overflow: OverflowTree::new(),
         }
@@ -583,10 +619,11 @@ impl EarmarkTable {
         if table_len == 0 {
             return Ok(Self::new());
         }
+        let bucket_count = table_len / BUCKET_SLOTS;
         Ok(Self {
-            slots: vec![Slot::EMPTY; table_len],
+            buckets: vec![Bucket::EMPTY; bucket_count],
             primary_len: 0,
-            overflow: OverflowTree::new(),
+            overflow: OverflowTree::with_capacity((capacity / 16).max(64)),
         })
     }
 
@@ -602,9 +639,12 @@ impl EarmarkTable {
         if self.len() == 0 {
             return true;
         }
-        for slot in &self.slots {
-            if slot.earmark > 0 && other.get(slot.account, seed) != Some(slot.earmark) {
-                return false;
+        for bucket in &self.buckets {
+            let len = (bucket.count as usize).min(BUCKET_SLOTS);
+            for i in 0..len {
+                if other.get(bucket.accounts[i], seed) != Some(bucket.earmarks[i]) {
+                    return false;
+                }
             }
         }
         if !self.overflow.is_empty() {
@@ -616,36 +656,21 @@ impl EarmarkTable {
     }
 
     #[inline]
-    fn probe_with_dist(&self, account: u64, seed: u64) -> (usize, bool, usize) {
-        let mask = self.slots.len() - 1;
-        let mut idx = (hash_account(account, seed) as usize) & mask;
-        let mut dist = 0_usize;
-        while dist <= MAX_PROBE_LEN {
-            let slot = self.slots[idx];
-            if slot.earmark == 0 || (slot.dist as usize) < dist {
-                return (idx, false, dist);
-            }
-            if slot.account == account {
-                return (idx, true, dist);
-            }
-            idx = (idx + 1) & mask;
-            dist += 1;
-        }
-        (idx, false, dist)
-    }
-
-    #[inline]
     fn get(&self, account: u64, seed: u64) -> Option<i128> {
         if self.len() == 0 {
             return None;
         }
-        if self.primary_len > 0 {
-            let (idx, found, _) = self.probe_with_dist(account, seed);
-            if found {
-                return Some(self.slots[idx].earmark);
-            }
+        let bucket_mask = self.buckets.len() - 1;
+        let (b1, b2) = bucket_pair(account, seed, bucket_mask);
+        let bucket1 = &self.buckets[b1];
+        if let Some(idx) = bucket1.find(account) {
+            return Some(bucket1.earmarks[idx]);
         }
-        if !self.overflow.is_empty() {
+        let bucket2 = &self.buckets[b2];
+        if let Some(idx) = bucket2.find(account) {
+            return Some(bucket2.earmarks[idx]);
+        }
+        if bucket1.overflow_count > 0 {
             return self.overflow.get(account);
         }
         None
@@ -653,38 +678,64 @@ impl EarmarkTable {
 
     #[cold]
     fn grow(&mut self, seed: u64) {
-        let new_len = if self.slots.is_empty() {
-            MIN_TABLE_CAPACITY
+        let new_bucket_count = if self.buckets.is_empty() {
+            MIN_TABLE_CAPACITY / BUCKET_SLOTS
         } else {
-            self.slots
+            self.buckets
                 .len()
                 .checked_mul(2)
                 .expect("earmark table capacity overflow")
         };
-        let mut new_slots = vec![Slot::EMPTY; new_len];
+        let mut new_buckets = vec![Bucket::EMPTY; new_bucket_count];
         let mut new_primary_len = 0_usize;
-        for slot in &self.slots {
-            if slot.earmark > 0 {
-                insert_into_primary_or_overflow(
-                    &mut new_slots,
+
+        let overflow_entries = if self.overflow.is_empty() {
+            self.overflow.clear_retaining_capacity();
+            Vec::new()
+        } else {
+            let mut entries = Vec::with_capacity(self.overflow.len());
+            self.overflow.for_each_while(|account, earmark| {
+                entries.push((account, earmark));
+                true
+            });
+            self.overflow.clear_retaining_capacity();
+            entries
+        };
+
+        for bucket in &self.buckets {
+            let len = (bucket.count as usize).min(BUCKET_SLOTS);
+            for i in 0..len {
+                insert_into_buckets_or_overflow(
+                    &mut new_buckets,
                     &mut self.overflow,
                     &mut new_primary_len,
-                    slot.account,
-                    slot.earmark,
+                    bucket.accounts[i],
+                    bucket.earmarks[i],
                     seed,
                 );
             }
         }
-        self.slots = new_slots;
+        for (account, earmark) in overflow_entries {
+            insert_into_buckets_or_overflow(
+                &mut new_buckets,
+                &mut self.overflow,
+                &mut new_primary_len,
+                account,
+                earmark,
+                seed,
+            );
+        }
+
+        self.buckets = new_buckets;
         self.primary_len = new_primary_len;
     }
 
     fn insert_new_absent(&mut self, account: u64, earmark: i128, seed: u64) {
-        if self.slots.is_empty() || self.primary_len >= max_load(self.slots.len()) {
+        if self.buckets.is_empty() || self.len() >= max_load(self.buckets.len() * BUCKET_SLOTS) {
             self.grow(seed);
         }
-        insert_into_primary_or_overflow(
-            &mut self.slots,
+        insert_into_buckets_or_overflow(
+            &mut self.buckets,
             &mut self.overflow,
             &mut self.primary_len,
             account,
@@ -693,36 +744,25 @@ impl EarmarkTable {
         );
     }
 
-    fn remove_at(&mut self, mut hole: usize) -> i128 {
-        let removed = self.slots[hole].earmark;
-        let mask = self.slots.len() - 1;
-        let mut curr = (hole + 1) & mask;
-        loop {
-            let mut slot = self.slots[curr];
-            if slot.earmark == 0 || slot.dist == 0 {
-                self.slots[hole] = Slot::EMPTY;
-                self.primary_len -= 1;
-                return removed;
-            }
-            slot.dist -= 1;
-            self.slots[hole] = slot;
-            hole = curr;
-            curr = (curr + 1) & mask;
-        }
-    }
-
     fn remove(&mut self, account: u64, seed: u64) -> Option<i128> {
         if self.len() == 0 {
             return None;
         }
-        if self.primary_len > 0 {
-            let (idx, found, _) = self.probe_with_dist(account, seed);
-            if found {
-                return Some(self.remove_at(idx));
-            }
+        let bucket_mask = self.buckets.len() - 1;
+        let (b1, b2) = bucket_pair(account, seed, bucket_mask);
+        if let Some(idx) = self.buckets[b1].find(account) {
+            self.primary_len -= 1;
+            return Some(self.buckets[b1].swap_remove(idx));
         }
-        if !self.overflow.is_empty() {
-            return self.overflow.remove(account);
+        if let Some(idx) = self.buckets[b2].find(account) {
+            self.primary_len -= 1;
+            return Some(self.buckets[b2].swap_remove(idx));
+        }
+        if self.buckets[b1].overflow_count > 0
+            && let Some(removed) = self.overflow.remove(account)
+        {
+            self.buckets[b1].overflow_count -= 1;
+            return Some(removed);
         }
         None
     }
@@ -730,10 +770,12 @@ impl EarmarkTable {
 
 /// Deterministic insurance fund ledger supporting concurrent per-account earmarks (ADR 0005 §2).
 ///
-/// Stores earmarks in a deterministic preallocated Robin Hood open-addressing hash table using a
-/// keyed 2-round `SplitMix64` mixer (immutable `hash_seed`), power-of-two capacity, backward-shift
-/// deletion, and a deterministic arena-backed AVL overflow tree for probe chains exceeding
-/// `MAX_PROBE_LEN = 64` with a running `total_earmarked` balance (zero `HashMap`).
+/// Stores earmarks in a deterministic preallocated 2-choice fixed-size bucket hash table
+/// (`BUCKET_SLOTS = 8`) using a keyed 2-round `SplitMix64` mixer (immutable `hash_seed`),
+/// power-of-two bucket count, `O(1)` in-bucket swap-remove (zero inter-bucket displacement
+/// chains), per-bucket canonical `overflow_count` gating, and a deterministic arena-backed AVL
+/// overflow tree for keys whose two candidate buckets are both full, with a running
+/// `total_earmarked` balance (zero `HashMap`).
 #[derive(Debug, Clone)]
 pub struct InsuranceFund {
     balance: i128,
@@ -760,9 +802,10 @@ impl serde::Serialize for InsuranceFund {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let mut earmarks: Vec<(u64, i128)> = Vec::with_capacity(self.earmarks.len());
-        for slot in &self.earmarks.slots {
-            if slot.earmark > 0 {
-                earmarks.push((slot.account, slot.earmark));
+        for bucket in &self.earmarks.buckets {
+            let len = (bucket.count as usize).min(BUCKET_SLOTS);
+            for i in 0..len {
+                earmarks.push((bucket.accounts[i], bucket.earmarks[i]));
             }
         }
         if !self.earmarks.overflow.is_empty() {
@@ -954,12 +997,14 @@ impl<'de> serde::Deserialize<'de> for InsuranceFund {
 impl InsuranceFund {
     /// Initializes an insurance fund with `initial_balance >= 0`.
     ///
-    /// Uses the immutable deterministic default `hash_seed` (`0`). Primary storage uses Robin Hood
-    /// open addressing with backward-shift deletion and a max probe distance of `64`; any key whose
-    /// probe distance would exceed `64` (including adversarial collisions when `hash_seed` is known)
-    /// is routed to a deterministic arena AVL overflow tree in `O(log K)` time with zero
-    /// full-table rehashes. Use [`Self::with_hash_seed`] or [`Self::with_config_capacity_and_seed`]
-    /// with a secret seed to also avoid collisions entering the overflow tree.
+    /// Uses the immutable deterministic default `hash_seed` (`0`). Primary storage uses a
+    /// 2-choice fixed-size bucket hash table (`BUCKET_SLOTS = 8`) with `O(1)` in-bucket
+    /// swap-remove and zero inter-bucket displacement chains; any key whose two candidate buckets
+    /// are both full (including adversarial collisions when `hash_seed` is known) is routed to a
+    /// deterministic arena AVL overflow tree in `O(log K)` time, tracked via per-bucket
+    /// `overflow_count` so non-colliding lookups skip the tree completely. Use
+    /// [`Self::with_hash_seed`] or [`Self::with_config_capacity_and_seed`] with a secret seed to
+    /// also avoid collisions entering the overflow tree.
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0`.
@@ -971,12 +1016,12 @@ impl InsuranceFund {
     }
 
     /// Initializes an insurance fund with `initial_balance >= 0` and default configuration,
-    /// preallocating open-addressing earmark storage for at least `capacity` concurrent accounts.
+    /// preallocating 2-choice bucket earmark storage for at least `capacity` concurrent accounts.
     ///
-    /// Uses the immutable deterministic default `hash_seed` (`0`). Primary storage uses Robin Hood
-    /// open addressing with backward-shift deletion and a max probe distance of `64`; any key whose
-    /// probe distance would exceed `64` is routed to a deterministic arena AVL overflow tree in
-    /// `O(log K)` time with zero full-table rehashes.
+    /// Uses the immutable deterministic default `hash_seed` (`0`). Primary storage uses a
+    /// 2-choice fixed-size bucket hash table (`BUCKET_SLOTS = 8`) with `O(1)` in-bucket
+    /// swap-remove; any key whose two candidate buckets are both full is routed to a deterministic
+    /// arena AVL overflow tree in `O(log K)` time, tracked via per-bucket `overflow_count`.
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
@@ -986,12 +1031,12 @@ impl InsuranceFund {
     }
 
     /// Initializes an insurance fund with `initial_balance >= 0`, explicit `config`, and
-    /// preallocated open-addressing earmark storage for at least `capacity` concurrent accounts.
+    /// preallocated 2-choice bucket earmark storage for at least `capacity` concurrent accounts.
     ///
-    /// Uses the immutable deterministic default `hash_seed` (`0`). Primary storage uses Robin Hood
-    /// open addressing with backward-shift deletion and a max probe distance of `64`; any key whose
-    /// probe distance would exceed `64` is routed to a deterministic arena AVL overflow tree in
-    /// `O(log K)` time with zero full-table rehashes.
+    /// Uses the immutable deterministic default `hash_seed` (`0`). Primary storage uses a
+    /// 2-choice fixed-size bucket hash table (`BUCKET_SLOTS = 8`) with `O(1)` in-bucket
+    /// swap-remove; any key whose two candidate buckets are both full is routed to a deterministic
+    /// arena AVL overflow tree in `O(log K)` time, tracked via per-bucket `overflow_count`.
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
@@ -1005,13 +1050,13 @@ impl InsuranceFund {
     }
 
     /// Initializes an insurance fund with `initial_balance >= 0`, default configuration,
-    /// preallocated open-addressing earmark storage for at least `capacity` concurrent accounts,
+    /// preallocated 2-choice bucket earmark storage for at least `capacity` concurrent accounts,
     /// and an immutable deterministic per-fund `hash_seed` for the earmark hash table.
     ///
-    /// Primary storage uses Robin Hood open addressing with backward-shift deletion and a max probe
-    /// distance of `64`; any key whose probe distance would exceed `64` (e.g., if `hash_seed` is
-    /// exposed) is routed to a deterministic arena AVL overflow tree in `O(log K)` time with zero
-    /// full-table rehashes.
+    /// Primary storage uses a 2-choice fixed-size bucket hash table (`BUCKET_SLOTS = 8`) with
+    /// `O(1)` in-bucket swap-remove; any key whose two candidate buckets are both full (e.g., if
+    /// `hash_seed` is exposed) is routed to a deterministic arena AVL overflow tree in `O(log K)`
+    /// time, tracked via per-bucket `overflow_count`.
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
@@ -1030,13 +1075,13 @@ impl InsuranceFund {
     }
 
     /// Initializes an insurance fund with `initial_balance >= 0`, explicit `config`,
-    /// preallocated open-addressing earmark storage for at least `capacity` concurrent accounts,
+    /// preallocated 2-choice bucket earmark storage for at least `capacity` concurrent accounts,
     /// and an immutable deterministic per-fund `hash_seed` for the earmark hash table.
     ///
-    /// Primary storage uses Robin Hood open addressing with backward-shift deletion and a max probe
-    /// distance of `64`; any key whose probe distance would exceed `64` (e.g., if `hash_seed` is
-    /// exposed) is routed to a deterministic arena AVL overflow tree in `O(log K)` time with zero
-    /// full-table rehashes.
+    /// Primary storage uses a 2-choice fixed-size bucket hash table (`BUCKET_SLOTS = 8`) with
+    /// `O(1)` in-bucket swap-remove; any key whose two candidate buckets are both full (e.g., if
+    /// `hash_seed` is exposed) is routed to a deterministic arena AVL overflow tree in `O(log K)`
+    /// time, tracked via per-bucket `overflow_count`.
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
@@ -1094,10 +1139,10 @@ impl InsuranceFund {
     /// Sets or updates `account`'s earmark (capped by `free_balance_for(account)`), returning
     /// [`LiquidationIntent::SetInsuranceEarmark`].
     ///
-    /// Updates and non-overflowing insertions within preallocated capacity mutate in place with
-    /// zero heap allocations (`O(1)` expected, and bounded `O(log K)` in the deterministic AVL
-    /// overflow tree when probe distance exceeds `64`, with zero full-table rehashes or seed
-    /// rotation).
+    /// Updates and non-growing insertions within preallocated capacity mutate in place with zero
+    /// heap allocations (`O(1)` worst-case primary probe across two 8-slot buckets, and bounded
+    /// `O(log K)` in the deterministic AVL overflow tree only when the canonical home bucket `b1`
+    /// has overflowed keys, with `hash_seed` remaining immutable).
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `amount < 0`.
@@ -1113,28 +1158,38 @@ impl InsuranceFund {
             ));
         }
         let seed = self.hash_seed;
-        let capped = if !self.earmarks.slots.is_empty() {
-            let (idx, found, dist) = self.earmarks.probe_with_dist(account, seed);
-            if found {
-                let prev = self.earmarks.slots[idx].earmark;
+        let capped = if !self.earmarks.buckets.is_empty() {
+            let bucket_mask = self.earmarks.buckets.len() - 1;
+            let (b1, b2) = bucket_pair(account, seed, bucket_mask);
+            let primary_hit = if let Some(idx) = self.earmarks.buckets[b1].find(account) {
+                Some((b1, idx))
+            } else {
+                self.earmarks.buckets[b2].find(account).map(|idx| (b2, idx))
+            };
+            if let Some((bucket_idx, slot_idx)) = primary_hit {
+                let prev = self.earmarks.buckets[bucket_idx].earmarks[slot_idx];
                 let other_earmarks = self.total_earmarked.saturating_sub(prev);
                 let free = self.balance.saturating_sub(other_earmarks).max(0);
                 let capped = amount.min(free);
                 if capped == 0 {
-                    self.earmarks.remove_at(idx);
+                    let _ = self.earmarks.buckets[bucket_idx].swap_remove(slot_idx);
+                    self.earmarks.primary_len -= 1;
                     self.total_earmarked -= prev;
                 } else {
-                    self.earmarks.slots[idx].earmark = capped;
+                    self.earmarks.buckets[bucket_idx].earmarks[slot_idx] = capped;
                     self.total_earmarked = other_earmarks + capped;
                 }
                 capped
-            } else if let Some(node_idx) = self.earmarks.overflow.find_index(account) {
+            } else if self.earmarks.buckets[b1].overflow_count > 0
+                && let Some(node_idx) = self.earmarks.overflow.find_index(account)
+            {
                 let prev = self.earmarks.overflow.nodes[node_idx].earmark;
                 let other_earmarks = self.total_earmarked.saturating_sub(prev);
                 let free = self.balance.saturating_sub(other_earmarks).max(0);
                 let capped = amount.min(free);
                 if capped == 0 {
                     let _ = self.earmarks.overflow.remove(account);
+                    self.earmarks.buckets[b1].overflow_count -= 1;
                     self.total_earmarked -= prev;
                 } else {
                     self.earmarks.overflow.nodes[node_idx].earmark = capped;
@@ -1145,10 +1200,11 @@ impl InsuranceFund {
                 let free = self.balance.saturating_sub(self.total_earmarked).max(0);
                 let capped = amount.min(free);
                 if capped > 0 {
-                    if self.earmarks.primary_len >= max_load(self.earmarks.slots.len()) {
+                    let total_slots = self.earmarks.buckets.len() * BUCKET_SLOTS;
+                    if self.earmarks.len() >= max_load(total_slots) {
                         self.earmarks.grow(seed);
-                        insert_into_primary_or_overflow(
-                            &mut self.earmarks.slots,
+                        insert_into_buckets_or_overflow(
+                            &mut self.earmarks.buckets,
                             &mut self.earmarks.overflow,
                             &mut self.earmarks.primary_len,
                             account,
@@ -1156,15 +1212,19 @@ impl InsuranceFund {
                             seed,
                         );
                     } else {
-                        insert_from_probe(
-                            &mut self.earmarks.slots,
-                            &mut self.earmarks.overflow,
-                            &mut self.earmarks.primary_len,
-                            idx,
-                            dist,
-                            account,
-                            capped,
-                        );
+                        let c1 = self.earmarks.buckets[b1].count as usize;
+                        let c2 = self.earmarks.buckets[b2].count as usize;
+                        if c1 < BUCKET_SLOTS || c2 < BUCKET_SLOTS {
+                            let target = if c1 <= c2 { b1 } else { b2 };
+                            self.earmarks.buckets[target].push(account, capped);
+                            self.earmarks.primary_len += 1;
+                        } else {
+                            self.earmarks.overflow.insert(account, capped);
+                            self.earmarks.buckets[b1].overflow_count = self.earmarks.buckets[b1]
+                                .overflow_count
+                                .checked_add(1)
+                                .expect("bucket overflow_count overflow");
+                        }
                     }
                     self.total_earmarked += capped;
                 }
@@ -1280,19 +1340,24 @@ mod tests {
     #[test]
     fn with_capacity_preallocates_without_reallocation_up_to_capacity() {
         let mut fund = InsuranceFund::with_capacity(10_000_000, 4096).unwrap();
-        let initial_len = fund.earmarks.slots.len();
-        let initial_ptr = fund.earmarks.slots.as_ptr();
+        let initial_buckets = fund.earmarks.buckets.len();
+        let initial_len = initial_buckets * BUCKET_SLOTS;
+        let initial_ptr = fund.earmarks.buckets.as_ptr();
+        let initial_ov_cap = fund.earmarks.overflow.nodes.capacity();
+        let initial_ov_ptr = fund.earmarks.overflow.nodes.as_ptr();
         assert!(initial_len >= 4096 && initial_len.is_power_of_two());
+        assert!(initial_buckets >= 2 && initial_buckets.is_power_of_two());
         assert!(max_load(initial_len) >= 4096);
+        assert!(initial_ov_cap >= 4096 / 16);
 
         for a in 0..4096_u64 {
             fund.set_earmark(a, 10, a).unwrap();
         }
         assert_eq!(fund.earmarks.len(), 4096);
-        assert_eq!(fund.earmarks.overflow.len(), 0);
-        assert_eq!(fund.earmarks.overflow.nodes.capacity(), 0);
-        assert_eq!(fund.earmarks.slots.len(), initial_len);
-        assert_eq!(fund.earmarks.slots.as_ptr(), initial_ptr);
+        assert_eq!(fund.earmarks.buckets.len(), initial_buckets);
+        assert_eq!(fund.earmarks.buckets.as_ptr(), initial_ptr);
+        assert_eq!(fund.earmarks.overflow.nodes.capacity(), initial_ov_cap);
+        assert_eq!(fund.earmarks.overflow.nodes.as_ptr(), initial_ov_ptr);
     }
 
     #[test]
@@ -1301,8 +1366,10 @@ mod tests {
         for a in 0..256_u64 {
             fund.set_earmark(a, 10, a).unwrap();
         }
-        let warm_len = fund.earmarks.slots.len();
-        let warm_ptr = fund.earmarks.slots.as_ptr();
+        let warm_buckets = fund.earmarks.buckets.len();
+        let warm_ptr = fund.earmarks.buckets.as_ptr();
+        let warm_ov_cap = fund.earmarks.overflow.nodes.capacity();
+        let warm_ov_ptr = fund.earmarks.overflow.nodes.as_ptr();
 
         // 10 waves of draining all 256 then refilling all 256.
         for wave in 0..10_u64 {
@@ -1315,38 +1382,44 @@ mod tests {
                 fund.set_earmark(a, 10, wave * 1_000 + 500 + a).unwrap();
             }
             assert_eq!(fund.earmarks.len(), 256);
-            assert_eq!(fund.earmarks.overflow.len(), 0);
-            assert_eq!(fund.earmarks.overflow.nodes.capacity(), 0);
-            assert_eq!(fund.earmarks.slots.len(), warm_len);
-            assert_eq!(fund.earmarks.slots.as_ptr(), warm_ptr);
+            assert_eq!(fund.earmarks.buckets.len(), warm_buckets);
+            assert_eq!(fund.earmarks.buckets.as_ptr(), warm_ptr);
+            assert_eq!(fund.earmarks.overflow.nodes.capacity(), warm_ov_cap);
+            assert_eq!(fund.earmarks.overflow.nodes.as_ptr(), warm_ov_ptr);
         }
 
-        // Rolling window of 64 live earmarks over 10,000 steps after warm-up.
+        // Rolling window of 64 live earmarks over 20,000 steps after warm-up.
         let mut rolling = InsuranceFund::with_capacity(100_000_000, 64).unwrap();
         for a in 0..64_u64 {
             rolling.set_earmark(a, 10, a).unwrap();
         }
-        let r_len = rolling.earmarks.slots.len();
-        let r_ptr = rolling.earmarks.slots.as_ptr();
+        let r_buckets = rolling.earmarks.buckets.len();
+        let r_ptr = rolling.earmarks.buckets.as_ptr();
+        let r_ov_cap = rolling.earmarks.overflow.nodes.capacity();
+        let r_ov_ptr = rolling.earmarks.overflow.nodes.as_ptr();
         for step in 0..20_000_u64 {
             assert!(rolling.release_earmark(step, step).is_some());
             rolling.set_earmark(step + 64, 10, step + 100_000).unwrap();
             assert_eq!(rolling.earmarks.len(), 64);
-            assert_eq!(rolling.earmarks.overflow.len(), 0);
-            assert_eq!(rolling.earmarks.overflow.nodes.capacity(), 0);
-            assert_eq!(rolling.earmarks.slots.len(), r_len);
-            assert_eq!(rolling.earmarks.slots.as_ptr(), r_ptr);
+            assert_eq!(rolling.earmarks.buckets.len(), r_buckets);
+            assert_eq!(rolling.earmarks.buckets.as_ptr(), r_ptr);
+            assert_eq!(rolling.earmarks.overflow.nodes.capacity(), r_ov_cap);
+            assert_eq!(rolling.earmarks.overflow.nodes.as_ptr(), r_ov_ptr);
         }
     }
 
     #[test]
-    fn load_075_fill_and_rolling_window_zero_allocs_and_empty_overflow() {
+    fn load_075_fill_and_rolling_window_zero_allocs() {
         for capacity in [6_144_usize, 49_152_usize] {
             for sequential in [true, false] {
                 let mut fund = InsuranceFund::with_capacity(1_000_000_000, capacity).unwrap();
-                let initial_len = fund.earmarks.slots.len();
-                let initial_ptr = fund.earmarks.slots.as_ptr();
+                let initial_buckets = fund.earmarks.buckets.len();
+                let initial_len = initial_buckets * BUCKET_SLOTS;
+                let initial_ptr = fund.earmarks.buckets.as_ptr();
+                let initial_ov_cap = fund.earmarks.overflow.nodes.capacity();
+                let initial_ov_ptr = fund.earmarks.overflow.nodes.as_ptr();
                 assert_eq!(max_load(initial_len), capacity);
+                assert!(initial_ov_cap >= (capacity / 16).max(64));
 
                 let mut live = Vec::with_capacity(capacity);
                 for i in 0..capacity {
@@ -1360,10 +1433,10 @@ mod tests {
                 }
                 assert_eq!(fund.hash_seed(), 0);
                 assert_eq!(fund.earmarks.len(), capacity);
-                assert_eq!(fund.earmarks.overflow.len(), 0);
-                assert_eq!(fund.earmarks.overflow.nodes.capacity(), 0);
-                assert_eq!(fund.earmarks.slots.len(), initial_len);
-                assert_eq!(fund.earmarks.slots.as_ptr(), initial_ptr);
+                assert_eq!(fund.earmarks.buckets.len(), initial_buckets);
+                assert_eq!(fund.earmarks.buckets.as_ptr(), initial_ptr);
+                assert_eq!(fund.earmarks.overflow.nodes.capacity(), initial_ov_cap);
+                assert_eq!(fund.earmarks.overflow.nodes.as_ptr(), initial_ov_ptr);
 
                 let steps = capacity * 4;
                 for step in 0..steps {
@@ -1382,10 +1455,10 @@ mod tests {
                 }
                 assert_eq!(fund.hash_seed(), 0);
                 assert_eq!(fund.earmarks.len(), capacity);
-                assert_eq!(fund.earmarks.overflow.len(), 0);
-                assert_eq!(fund.earmarks.overflow.nodes.capacity(), 0);
-                assert_eq!(fund.earmarks.slots.len(), initial_len);
-                assert_eq!(fund.earmarks.slots.as_ptr(), initial_ptr);
+                assert_eq!(fund.earmarks.buckets.len(), initial_buckets);
+                assert_eq!(fund.earmarks.buckets.as_ptr(), initial_ptr);
+                assert_eq!(fund.earmarks.overflow.nodes.capacity(), initial_ov_cap);
+                assert_eq!(fund.earmarks.overflow.nodes.as_ptr(), initial_ov_ptr);
             }
         }
     }
@@ -1399,7 +1472,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_bound_routes_collisions_to_overflow_with_immutable_seed_and_no_rehash() {
+    fn full_bucket_pair_routes_collisions_to_overflow_with_immutable_seed_and_no_rehash() {
         const M1: u64 = 0xbf58_476d_1ce4_e5b9;
         const M2: u64 = 0x94d0_49bb_1331_11eb;
         const C0: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -1432,8 +1505,8 @@ mod tests {
 
         let count = 20_000_usize;
         let mut fund = InsuranceFund::with_capacity((count as i128) * 100, count).unwrap();
-        let initial_len = fund.earmarks.slots.len();
-        let initial_ptr = fund.earmarks.slots.as_ptr();
+        let initial_buckets = fund.earmarks.buckets.len();
+        let initial_ptr = fund.earmarks.buckets.as_ptr();
         let mut ids = Vec::with_capacity(count);
         for i in 1..=count {
             let id = invert_hash_account((i as u64) << 24, 0);
@@ -1442,46 +1515,73 @@ mod tests {
             fund.set_earmark(id, 50, i as u64).unwrap();
         }
         assert_eq!(fund.hash_seed(), 0);
-        assert_eq!(fund.earmarks.slots.len(), initial_len);
-        assert_eq!(fund.earmarks.slots.as_ptr(), initial_ptr);
+        assert_eq!(fund.earmarks.buckets.len(), initial_buckets);
+        assert_eq!(fund.earmarks.buckets.as_ptr(), initial_ptr);
         assert_eq!(fund.earmarks.len(), count);
         assert!(!fund.earmarks.overflow.is_empty());
-        assert_eq!(fund.earmarks.primary_len, MAX_PROBE_LEN + 1);
+        assert_eq!(
+            fund.earmarks.buckets[0].overflow_count as usize,
+            fund.earmarks.overflow.len()
+        );
+        verify_table_invariants(&fund.earmarks, fund.hash_seed());
 
-        for slot in &fund.earmarks.slots {
-            if slot.earmark > 0 {
-                assert!(
-                    (slot.dist as usize) <= MAX_PROBE_LEN,
-                    "primary slot dist {} > MAX_PROBE_LEN",
-                    slot.dist
-                );
-            }
-        }
         for &id in &ids {
             assert_eq!(fund.earmark_of(id), 50);
         }
     }
 
     fn verify_table_invariants(table: &EarmarkTable, seed: u64) {
-        let mask = table.slots.len() - 1;
+        if table.buckets.is_empty() {
+            assert_eq!(table.primary_len, 0);
+            assert!(table.overflow.is_empty());
+            return;
+        }
+        let bucket_count = table.buckets.len();
+        assert!(bucket_count >= MIN_TABLE_CAPACITY / BUCKET_SLOTS);
+        assert!(bucket_count.is_power_of_two());
+        let bucket_mask = bucket_count - 1;
+
         let mut live_primary = 0_usize;
-        for (idx, slot) in table.slots.iter().enumerate() {
-            if slot.earmark > 0 {
-                live_primary += 1;
-                let home = (hash_account(slot.account, seed) as usize) & mask;
-                let expected_dist = idx.wrapping_sub(home) & mask;
-                assert_eq!(slot.dist as usize, expected_dist);
-                assert!(expected_dist <= MAX_PROBE_LEN);
-                // Verify Robin Hood contiguity & ordering along [home .. idx).
-                for step in 0..expected_dist {
-                    let p = (home + step) & mask;
-                    let prev_slot = table.slots[p];
-                    assert!(prev_slot.earmark > 0);
-                    assert!((prev_slot.dist as usize) >= step);
-                }
+        let mut total_bucket_ov = 0_usize;
+        let mut expected_ov_counts = vec![0_u32; bucket_count];
+
+        for (b_idx, bucket) in table.buckets.iter().enumerate() {
+            let len = bucket.count as usize;
+            assert!(len <= BUCKET_SLOTS);
+            live_primary += len;
+            total_bucket_ov += bucket.overflow_count as usize;
+            for i in 0..len {
+                assert!(bucket.earmarks[i] > 0);
+                let (b1, b2) = bucket_pair(bucket.accounts[i], seed, bucket_mask);
+                assert!(b1 != b2);
+                assert!(
+                    b_idx == b1 || b_idx == b2,
+                    "account {} placed in bucket {} instead of ({}, {})",
+                    bucket.accounts[i],
+                    b_idx,
+                    b1,
+                    b2
+                );
+            }
+            for i in len..BUCKET_SLOTS {
+                assert_eq!(bucket.accounts[i], 0);
+                assert_eq!(bucket.earmarks[i], 0);
             }
         }
         assert_eq!(live_primary, table.primary_len);
+        assert_eq!(total_bucket_ov, table.overflow.len());
+
+        table.overflow.for_each_while(|account, earmark| {
+            assert!(earmark > 0);
+            let (b1, b2) = bucket_pair(account, seed, bucket_mask);
+            assert!(table.buckets[b1].find(account).is_none());
+            assert!(table.buckets[b2].find(account).is_none());
+            expected_ov_counts[b1] += 1;
+            true
+        });
+        for (b_idx, bucket) in table.buckets.iter().enumerate() {
+            assert_eq!(bucket.overflow_count, expected_ov_counts[b_idx]);
+        }
 
         // Verify AVL tree BST order, heights, balance factors, node count, and free list.
         fn check_avl(
@@ -1531,10 +1631,10 @@ mod tests {
     }
 
     #[test]
-    fn avl_overflow_and_robin_hood_invariants_hold_through_heavy_delete_and_reuse() {
+    fn avl_overflow_and_two_choice_bucket_invariants_hold_through_heavy_delete_and_reuse() {
         let mut fund = InsuranceFund::with_capacity(10_000_000, 128).unwrap();
         let mut rng = 0xfeed_face_cafe_beef_u64;
-        // Generate 500 keys colliding at home slot 0 + 200 benign keys.
+        // Generate 500 keys colliding at home bucket 0 + 200 benign keys.
         const M1: u64 = 0xbf58_476d_1ce4_e5b9;
         const M2: u64 = 0x94d0_49bb_1331_11eb;
         const C0: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -1599,16 +1699,79 @@ mod tests {
         verify_table_invariants(&fund.earmarks, fund.hash_seed());
         let peak_arena_len = fund.earmarks.overflow.nodes.len();
         assert!(peak_arena_len > 0);
-        // Delete all entries and re-insert in reverse order; free list reuses arena nodes without growth.
-        for (i, &k) in keys.iter().enumerate() {
+        // Delete all colliding entries and re-insert in reverse order; free list reuses arena nodes without growth.
+        for (i, &k) in keys[..500].iter().enumerate() {
             let _ = fund.release_earmark(k, 300_000 + i as u64);
         }
         verify_table_invariants(&fund.earmarks, fund.hash_seed());
-        assert_eq!(fund.earmarks.len(), 0);
-        for (i, &k) in keys.iter().rev().enumerate() {
+        assert_eq!(fund.earmarks.overflow.len(), 0);
+        for (i, &k) in keys[..500].iter().rev().enumerate() {
             fund.set_earmark(k, 25, 400_000 + i as u64).unwrap();
         }
         verify_table_invariants(&fund.earmarks, fund.hash_seed());
         assert_eq!(fund.earmarks.overflow.nodes.len(), peak_arena_len);
+    }
+
+    #[test]
+    fn grow_migrates_overflow_keys_back_to_primary_and_resets_overflow_counts() {
+        const M1: u64 = 0xbf58_476d_1ce4_e5b9;
+        const M2: u64 = 0x94d0_49bb_1331_11eb;
+        const C0: u64 = 0x9e37_79b9_7f4a_7c15;
+        const fn mod_inv_odd(a: u64) -> u64 {
+            let mut x = a;
+            let mut i = 0;
+            while i < 6 {
+                x = x.wrapping_mul(2_u64.wrapping_sub(a.wrapping_mul(x)));
+                i += 1;
+            }
+            x
+        }
+        const fn inv_xr(mut y: u64, shift: u32) -> u64 {
+            let mut s = shift;
+            while s < 64 {
+                y ^= y >> s;
+                s <<= 1;
+            }
+            y
+        }
+        const fn inv_sm(z: u64) -> u64 {
+            let x = inv_xr(z, 31).wrapping_mul(mod_inv_odd(M2));
+            let x = inv_xr(x, 27).wrapping_mul(mod_inv_odd(M1));
+            inv_xr(x, 30).wrapping_sub(C0)
+        }
+        fn invert_hash(target: u64) -> u64 {
+            let h1 = inv_sm(target) ^ 0x517c_c1b7_2722_0a95;
+            inv_sm(h1)
+        }
+
+        // With capacity 24 (table_len=32, 4 buckets, mask=3), keys with h = (i << 2) have
+        // b1 = 0 and b2 = 1 for i = 1..=47. Inserting 40 puts 16 in buckets 0..=1 and 24 in
+        // overflow. Growing past 48 -> 96 -> 192 buckets spreads (i << 2) across 32+ buckets so
+        // every overflow key migrates back into primary buckets.
+        let mut fund = InsuranceFund::with_capacity(10_000_000, 48).unwrap();
+        assert_eq!(fund.earmarks.buckets.len(), 8); // 64 slots -> max_load = 48
+        let mut cluster = Vec::with_capacity(40);
+        for i in 1..=40_u64 {
+            let id = invert_hash(i << 3);
+            cluster.push(id);
+            fund.set_earmark(id, 10, i).unwrap();
+        }
+        assert_eq!(fund.earmarks.primary_len, 16);
+        assert_eq!(fund.earmarks.overflow.len(), 24);
+        assert_eq!(fund.earmarks.buckets[0].overflow_count, 24);
+        verify_table_invariants(&fund.earmarks, 0);
+
+        // Insert benign keys until grow() triggers repeatedly (up to 64+ buckets).
+        for j in 1..=300_u64 {
+            fund.set_earmark(splitmix64(j + 50_000), 10, 1000 + j)
+                .unwrap();
+        }
+        assert!(fund.earmarks.buckets.len() >= 64);
+        assert_eq!(fund.earmarks.overflow.len(), 0);
+        assert!(fund.earmarks.buckets.iter().all(|b| b.overflow_count == 0));
+        verify_table_invariants(&fund.earmarks, 0);
+        for &id in &cluster {
+            assert_eq!(fund.earmark_of(id), 10);
+        }
     }
 }
