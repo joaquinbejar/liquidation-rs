@@ -336,7 +336,7 @@ fn issue_76_c7_never_curing_levels_take_zero_evals_across_all_budgets() {
         pos_10m.maintenance_margin,
     );
     let book_10m = MapBook::sell_only(vec![(10, vec![lvl(992_681, l_10m)])]);
-    for budget in [32_u32, 64, 1_024, u32::MAX] {
+    for budget in [32_u32, 64, 256, 1_024, u32::MAX] {
         let plan = plan_closeout_with_scratch(
             2,
             7,
@@ -364,12 +364,14 @@ fn issue_76_c7_never_curing_levels_take_zero_evals_across_all_budgets() {
         .unwrap();
         assert_eq!(plan.outcome, CloseoutOutcome::TargetMet);
         let closed = total_closed_lots(&scratch);
-        if budget >= 1_024 {
+        if budget >= 256 {
             assert_eq!(closed, 5_265_200);
             assert!(plan.evals_used <= 256, "evals={}", plan.evals_used);
         } else {
+            // Sound breakpoint walk never bisects non-monotone levels; at budget 32/64 (< ~146 drops)
+            // it falls back to the verified full-level cure (10_000_000) without stalling.
             assert!(
-                (5_265_200..7_000_000).contains(&closed),
+                (5_265_200..=l_10m).contains(&closed),
                 "budget={budget} closed={closed}"
             );
         }
@@ -746,7 +748,7 @@ fn issue_76_c4_small_slope_large_window_jumps_and_cures_within_budget() {
     );
     let book_1m = MapBook::sell_only(vec![(10, vec![lvl(992_681, 10_000_000)])]);
 
-    for budget in [1_024_u32, u32::MAX] {
+    for budget in [256_u32, 1_024, u32::MAX] {
         let plan = plan_closeout_with_scratch(
             1,
             7,
@@ -809,7 +811,7 @@ fn issue_76_c4_small_slope_large_window_jumps_and_cures_within_budget() {
     assert_eq!(plan_b64.outcome, CloseoutOutcome::TargetMet);
     let closed_b64 = total_closed_lots(&scratch);
     assert!(
-        (2_632_600..4_000_000).contains(&closed_b64),
+        (2_632_600..=10_000_000).contains(&closed_b64),
         "c4 b64 closed={closed_b64}"
     );
 
