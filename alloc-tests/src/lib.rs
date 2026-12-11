@@ -1024,6 +1024,121 @@ mod tests {
         assert_eq!(opt_res, LiquidationPriceResult::Found(543_210_987));
     }
 
+    fn check_cold_default_scratch_euclid_zero_allocs() {
+        struct OneSideBook {
+            levels: [LiquidityLevel; 1],
+        }
+        impl BookLiquidityView for OneSideBook {
+            fn opposite_levels(&self, _instrument_id: u64, is_sell_close: bool) -> &[LiquidityLevel] {
+                if is_sell_close { &[] } else { &self.levels }
+            }
+        }
+
+        let model = PerPositionLinearModel::new(
+            [],
+            LinearInstrumentRates {
+                im_rate_num: 54,
+                mm_rate_num: 27,
+                rate_den: 10_000,
+            },
+        )
+        .unwrap();
+        let pos = PositionSnapshot {
+            instrument_id: 1,
+            quantity_lots: -111_142_857,
+            mark_price_ticks: 1_000_000_007,
+            index_price_ticks: 1_000_000_007,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1_000_000,
+            lot_size: 1,
+            initial_margin: 0,
+            maintenance_margin: 0,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: 0,
+            estimated_slippage_bps: 0,
+        };
+        let (im, mm) = model.position_margin(&pos).unwrap();
+        let pos = PositionSnapshot {
+            initial_margin: im,
+            maintenance_margin: mm,
+            ..pos
+        };
+        let snap = AccountSnapshot::new(1_000_000_000_000, mm - 1, mm - 1, im, mm);
+        let book = OneSideBook {
+            levels: [LiquidityLevel {
+                price_ticks: 1_000_000_006,
+                qty_lots: 3_000_000,
+            }],
+        };
+        let mut scratch = LiquidationScratch::default();
+        // Warm general closeout buffers via CloseoutTarget::Flat (never touches euclid_frames_buf),
+        // keeping the Euclid frame buffer cold from `LiquidationScratch::default()`.
+        let warm_cfg = CloseoutConfig {
+            policy: CloseoutPolicy::SteppedBookSweep {
+                ordering: CloseoutOrdering::LargestMaintenance,
+                target: CloseoutTarget::Flat,
+            },
+            reference_mode: ReferencePriceMode::Index,
+            max_slippage_num: 5,
+            max_slippage_den: 100,
+            max_levels: 4,
+            taker_fee_num: 27,
+            taker_fee_den: 10_000,
+            max_search_evals: 1_000,
+            allow_non_monotone_fallback: true,
+            tif: CloseTimeInForce::Ioc,
+        };
+        let _ = plan_closeout_with_scratch(
+            1,
+            7,
+            1,
+            0,
+            &snap,
+            None,
+            &[pos],
+            &[],
+            &warm_cfg,
+            &model,
+            &book,
+            &mut scratch,
+        )
+        .unwrap();
+
+        let euclid_cfg = CloseoutConfig {
+            policy: CloseoutPolicy::SteppedBookSweep {
+                ordering: CloseoutOrdering::LargestMaintenance,
+                target: CloseoutTarget::Maintenance,
+            },
+            ..warm_cfg
+        };
+        let plan = assert_zero_allocs("cold LiquidationScratch::default() Euclid", || {
+            plan_closeout_with_scratch(
+                2,
+                7,
+                1,
+                0,
+                &snap,
+                None,
+                &[pos],
+                &[],
+                &euclid_cfg,
+                &model,
+                &book,
+                &mut scratch,
+            )
+            .unwrap()
+        });
+        assert_eq!(plan.outcome, CloseoutOutcome::TargetMet);
+        assert!(matches!(
+            scratch.intents_buf.first(),
+            Some(LiquidationIntent::SubmitCloseOrder {
+                qty_lots: 142_860,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn native_hot_paths_perform_zero_heap_allocations() {
         check_native_hot_paths();
@@ -1032,5 +1147,6 @@ mod tests {
         check_socialized_loss_and_ccp_waterfall();
         check_insurance_fund_warm_operations();
         check_pure_helpers_and_option_bisection();
+        check_cold_default_scratch_euclid_zero_allocs();
     }
 }

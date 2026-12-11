@@ -35,6 +35,16 @@ impl BookLiquidityView for SliceBook<'_> {
     }
 }
 
+struct BuySliceBook<'a> {
+    levels: &'a [LiquidityLevel],
+}
+
+impl BookLiquidityView for BuySliceBook<'_> {
+    fn opposite_levels(&self, _instrument_id: u64, is_sell_close: bool) -> &[LiquidityLevel] {
+        if is_sell_close { &[] } else { self.levels }
+    }
+}
+
 struct BenchBook {
     levels: [LiquidityLevel; 10],
 }
@@ -1777,7 +1787,7 @@ fn bench_gapped_closeout_insurance_and_waterfall(c: &mut Criterion) {
         }
     ));
     assert!(
-        p1_plan.evals_used <= 1_000,
+        p1_plan.evals_used <= 64,
         "p1 gap1 evals={}",
         p1_plan.evals_used
     );
@@ -1798,6 +1808,172 @@ fn bench_gapped_closeout_insurance_and_waterfall(c: &mut Criterion) {
                         black_box(&p1_cfg),
                         &c8_model,
                         &p1_book,
+                        &mut affine_scratch,
+                    )
+                    .unwrap(),
+                )
+            });
+        },
+    );
+
+    // 1j. R11-1 P1 short mirror gap-1 benchmark at budget 1,000.
+    let mut p1s_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: -111_142_857,
+        mark_price_ticks: 1_000_000_007,
+        index_price_ticks: 1_000_000_007,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 1_000_000,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (p1s_im, p1s_mm) = c8_model.position_margin(&p1s_pos).unwrap();
+    p1s_pos.initial_margin = p1s_im;
+    p1s_pos.maintenance_margin = p1s_mm;
+    let p1s_snap = AccountSnapshot::new(1_000_000_000_000, p1s_mm - 1, p1s_mm - 1, p1s_im, p1s_mm);
+    let p1s_levels = [LiquidityLevel {
+        price_ticks: 1_000_000_006,
+        qty_lots: 3_000_000,
+    }];
+    let p1s_book = BuySliceBook {
+        levels: &p1s_levels,
+    };
+    let p1s_positions = [p1s_pos];
+    let p1s_plan = plan_closeout_with_scratch(
+        13,
+        7,
+        1,
+        0,
+        &p1s_snap,
+        None,
+        &p1s_positions,
+        &[],
+        &p1_cfg,
+        &c8_model,
+        &p1s_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(p1s_plan.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(p1s_plan.intents_count, 1);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 142_860,
+            limit_ticks: 1_000_000_006,
+            ..
+        }
+    ));
+    assert!(
+        p1s_plan.evals_used <= 64,
+        "p1 short gap1 evals={}",
+        p1s_plan.evals_used
+    );
+    c.bench_function(
+        "stepped_book_sweep_affine_band_r11_1_p1_short_gap1_budget1k",
+        |b| {
+            b.iter(|| {
+                black_box(
+                    plan_closeout_with_scratch(
+                        13,
+                        7,
+                        1,
+                        0,
+                        black_box(&p1s_snap),
+                        None,
+                        black_box(&p1s_positions),
+                        &[],
+                        black_box(&p1_cfg),
+                        &c8_model,
+                        &p1s_book,
+                        &mut affine_scratch,
+                    )
+                    .unwrap(),
+                )
+            });
+        },
+    );
+
+    // 1k. R11-1 Q1 short (c_d = 1e9) benchmark at budget 1,000.
+    let mut q1s_pos = PositionSnapshot {
+        instrument_id: 10,
+        quantity_lots: -269_857_142_857,
+        mark_price_ticks: 1_000_000_000_007,
+        index_price_ticks: 1_000_000_000_007,
+        tick_size: 1,
+        contract_num: 1,
+        contract_den: 1_000_000_000,
+        lot_size: 1,
+        initial_margin: 0,
+        maintenance_margin: 0,
+        estimated_cash_release_per_lot: 0,
+        delta_notional: 0,
+        estimated_slippage_bps: 0,
+    };
+    let (q1s_im, q1s_mm) = c8_model.position_margin(&q1s_pos).unwrap();
+    q1s_pos.initial_margin = q1s_im;
+    q1s_pos.maintenance_margin = q1s_mm;
+    let q1s_snap = AccountSnapshot::new(1_000_000_000_000, q1s_mm - 1, q1s_mm - 1, q1s_im, q1s_mm);
+    let q1s_levels = [LiquidityLevel {
+        price_ticks: 1_000_000_000_006,
+        qty_lots: 2_000_000_000,
+    }];
+    let q1s_book = BuySliceBook {
+        levels: &q1s_levels,
+    };
+    let q1s_positions = [q1s_pos];
+    let q1s_plan = plan_closeout_with_scratch(
+        14,
+        7,
+        1,
+        0,
+        &q1s_snap,
+        None,
+        &q1s_positions,
+        &[],
+        &p1_cfg,
+        &c8_model,
+        &q1s_book,
+        &mut affine_scratch,
+    )
+    .unwrap();
+    assert_eq!(q1s_plan.outcome, CloseoutOutcome::TargetMet);
+    assert_eq!(q1s_plan.intents_count, 1);
+    assert!(matches!(
+        affine_scratch.intents_buf[0],
+        LiquidationIntent::SubmitCloseOrder {
+            qty_lots: 142_857_150,
+            limit_ticks: 1_000_000_000_006,
+            ..
+        }
+    ));
+    assert!(
+        q1s_plan.evals_used <= 64,
+        "q1 short 1e9 evals={}",
+        q1s_plan.evals_used
+    );
+    c.bench_function(
+        "stepped_book_sweep_affine_band_r11_1_q1_short_1e9_budget1k",
+        |b| {
+            b.iter(|| {
+                black_box(
+                    plan_closeout_with_scratch(
+                        14,
+                        7,
+                        1,
+                        0,
+                        black_box(&q1s_snap),
+                        None,
+                        black_box(&q1s_positions),
+                        &[],
+                        black_box(&p1_cfg),
+                        &c8_model,
+                        &q1s_book,
                         &mut affine_scratch,
                     )
                     .unwrap(),
