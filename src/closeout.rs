@@ -3933,7 +3933,7 @@ fn resume_euclid_state(
     let remaining_span = u128::from(lv.chunk_search_hi - active_lo).saturating_add(1);
 
     if lv.escalated {
-        let rem_entries = if euclid_queries.is_empty() {
+        let (rem_entries, cur_chunk_entries) = if euclid_queries.is_empty() {
             count_alive_entries_from(
                 ctx.specs,
                 lv.chunk_idx,
@@ -3942,7 +3942,6 @@ fn resume_euclid_state(
                 ctx.d_raw,
                 MAX_EXACT_Y_QUERIES,
             )
-            .0
         } else {
             let cur_uncached = count_uncached_queries(
                 euclid_queries,
@@ -3965,7 +3964,7 @@ fn resume_euclid_state(
             } else {
                 0
             };
-            cur_uncached.saturating_add(later)
+            (cur_uncached.saturating_add(later), 0)
         };
 
         if remaining_span <= 8
@@ -3984,9 +3983,9 @@ fn resume_euclid_state(
             ));
         }
 
-        let rem_y_evals = rem_entries.div_ceil(u128::from(EUCLID_OPS_PER_EVAL_CONST));
+        let cur_chunk_evals = cur_chunk_entries.div_ceil(u128::from(EUCLID_OPS_PER_EVAL_CONST));
         let rem_room = u128::from(eval_limit.saturating_sub(*evals_used));
-        if lv.total_chunks > 1 && rem_room < rem_y_evals {
+        if lv.total_chunks > 1 && euclid_queries.is_empty() && rem_room < cur_chunk_evals {
             if ctx.total_exact_entries > EAGER_EXACT_Y_QUERIES
                 && let Some((m_mod, step_z, has_superset)) = build_z_lift(
                     ctx.specs,
@@ -4422,7 +4421,7 @@ fn escalate_or_linear_on_z_reject(
         return Ok(false);
     }
     let y_worth_it = remaining_span > ctx.total_exact_entries.saturating_mul(64)
-        || u128::from(lv.z_rejects) >= ctx.total_exact_entries;
+        || u128::from(lv.z_rejects) >= ctx.total_exact_entries.min(MAX_EXACT_Y_QUERIES as u128);
     if y_worth_it
         && let Some((m_mod, step_w, inv_rn)) = compute_ylift_params(
             ctx.expanded_x_total,
@@ -4463,7 +4462,7 @@ fn escalate_or_linear_on_z_reject(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline]
+#[inline(never)]
 fn range_cannot_cure(
     lo: u64,
     hi: u64,
@@ -5373,6 +5372,9 @@ fn exact_next_cure_in_pnl_block_with_state(
             }
             return EuclidBlockStep::Exact(k_pnl);
         }
+        if !state.valid && *evals_used >= eval_limit {
+            return EuclidBlockStep::LowerBound(k + 1);
+        }
 
         let mut n_full_cd = 0_usize;
         let mut expanded_x_total = 0_u128;
@@ -5480,6 +5482,9 @@ fn exact_next_cure_in_pnl_block_with_state(
             }};
         }
 
+        if euclid_queries.capacity() < MAX_EXACT_Y_QUERIES {
+            euclid_queries.reserve_exact(MAX_EXACT_Y_QUERIES);
+        }
         let cache_matches = state.valid
             && state.dir == dir_code
             && state.c_pnl == c_pnl
@@ -5496,43 +5501,20 @@ fn exact_next_cure_in_pnl_block_with_state(
             && (state.escalated || !euclid_queries.is_empty());
 
         if cache_matches {
-            if euclid_queries.capacity() < MAX_EXACT_Y_QUERIES {
-                euclid_queries.reserve_exact(MAX_EXACT_Y_QUERIES);
-            }
             let prob_ctx = make_prob_ctx!();
             match resume_euclid_state(k, &prob_ctx, evals_used, eval_limit, euclid_queries, state) {
                 Ok(lv) => unpack_lv!(lv),
                 Err(step) => return step,
             }
         } else {
-            if range_cannot_cure(
-                k + 1,
-                block_end,
-                q,
-                dir,
-                is_sell,
-                e_u256,
-                a,
-                c_d,
-                r_n,
-                r_d,
-                f_n,
-                f_d,
-                target_u,
-            ) {
-                if state.valid {
-                    state.valid = false;
-                }
-                return EuclidBlockStep::Exact(k_pnl);
-            }
             if *evals_used >= eval_limit {
                 return EuclidBlockStep::LowerBound(k + 1);
             }
-            if euclid_queries.capacity() < MAX_EXACT_Y_QUERIES {
-                euclid_queries.reserve_exact(MAX_EXACT_Y_QUERIES);
-            }
             let remaining_span = u128::from(block_end - k);
-            if remaining_span <= 8 {
+            if remaining_span <= 8
+                || (remaining_span <= SHORT_SPAN_LINEAR_LIMIT
+                    && total_exact_entries > EAGER_EXACT_Y_QUERIES)
+            {
                 let prob_ctx = make_prob_ctx!();
                 st_escalated = false;
                 st_has_superset = false;
@@ -5551,6 +5533,28 @@ fn exact_next_cure_in_pnl_block_with_state(
                     euclid_queries,
                     state,
                 );
+            }
+            if total_exact_entries > EAGER_EXACT_Y_QUERIES
+                && range_cannot_cure(
+                    k + 1,
+                    block_end,
+                    q,
+                    dir,
+                    is_sell,
+                    e_u256,
+                    a,
+                    c_d,
+                    r_n,
+                    r_d,
+                    f_n,
+                    f_d,
+                    target_u,
+                )
+            {
+                if state.valid {
+                    state.valid = false;
+                }
+                return EuclidBlockStep::Exact(k_pnl);
             }
 
             if total_exact_entries <= EAGER_EXACT_Y_QUERIES
@@ -6340,6 +6344,29 @@ fn u256_ceil_div_delta_k(num: U256, den: U256, max_delta: u64) -> Option<u64> {
     (dk <= max_delta).then_some(dk.max(1))
 }
 
+#[cold]
+#[inline(never)]
+fn verified_cure_if_cash_ok(
+    pos: &PositionSnapshot,
+    vc: u64,
+    price_ticks: u128,
+    proj_cash: i128,
+    taker_fee_num: i128,
+    taker_fee_den: i128,
+    target: CloseoutTarget,
+) -> Option<u64> {
+    if target != CloseoutTarget::Flat
+        && fill_deltas_with_fee(pos, vc, price_ticks, taker_fee_num, taker_fee_den)
+            .ok()
+            .and_then(|(cd, _, _)| proj_cash.checked_add(cd))
+            .is_some_and(|cand_cash| cand_cash >= 0)
+    {
+        Some(vc)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn advance_or_prune_affine_k<M: MarginModel + ?Sized>(
@@ -6717,12 +6744,16 @@ fn advance_or_prune_affine_k<M: MarginModel + ?Sized>(
         _ => None,
     };
 
-    let verified_cure = euclid_verified_cure.filter(|&vc| {
-        target != CloseoutTarget::Flat
-            && fill_deltas_with_fee(pos, vc, price_ticks, taker_fee_num, taker_fee_den)
-                .ok()
-                .and_then(|(cd, _, _)| proj_cash.checked_add(cd))
-                .is_some_and(|cand_cash| cand_cash >= 0)
+    let verified_cure = euclid_verified_cure.and_then(|vc| {
+        verified_cure_if_cash_ok(
+            pos,
+            vc,
+            price_ticks,
+            proj_cash,
+            taker_fee_num,
+            taker_fee_den,
+            target,
+        )
     });
 
     let next_k = match (k_margin_req, k_cash_req) {
@@ -9927,5 +9958,147 @@ mod tests {
         assert!(matches!(step_nar, EuclidBlockStep::Exact(Some(210_308))));
         assert_eq!(ev_nar, 0);
         assert!(!st_nar.valid);
+    }
+
+    #[test]
+    fn issue_134_r17_1_and_r17_4_multichunk_first_chunk_cap_and_room16_no_thrash() {
+        // Reconstruct #134 C t=110302:
+        // Favorable, sell, r = 81/30_000, f = 27/10_000, mark = 95_132, c_d = 1e9, dp = 2
+        // (exec = 95_134), q = 187_799, k0 = 11_295, target_u = 1 (total_exact_entries = 19_057,
+        // 75 chunks), exact cure = 187_799.
+        let pos = PositionSnapshot {
+            instrument_id: 1,
+            quantity_lots: 187_799,
+            mark_price_ticks: 95_132,
+            index_price_ticks: 95_132,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1_000_000_000,
+            lot_size: 1,
+            initial_margin: 0,
+            maintenance_margin: 0,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: 0,
+            estimated_slippage_bps: 0,
+        };
+        let e = U256::from_u128(95_132);
+        let a = U256::from_u128(2);
+        let c_d = 1_000_000_000_u128;
+        let mut frames = Vec::with_capacity(192);
+        let mut queries = Vec::with_capacity(256);
+
+        // 1. R17-1: Fresh call (room = 1_000_000) must return Exact(Some(187_799)) in <= 128 evals
+        //    instead of waiting for z_rejects >= 19_057 (~2,398 evals).
+        let mut fresh_evals = 0_u32;
+        let mut fresh_state = EuclidBlockState::empty();
+        let fresh_step = exact_next_cure_in_pnl_block_with_state(
+            &pos,
+            11_295,
+            187_799,
+            None,
+            e,
+            PnlDirection::Favorable,
+            a,
+            c_d,
+            81,
+            30_000,
+            27,
+            10_000,
+            1,
+            0,
+            &mut fresh_evals,
+            1_000_000,
+            &mut frames,
+            &mut queries,
+            &mut fresh_state,
+        );
+        assert!(matches!(fresh_step, EuclidBlockStep::Exact(Some(187_799))));
+        assert!(
+            fresh_evals <= 128,
+            "R17-1 regression: fresh_evals={fresh_evals} > 128"
+        );
+        assert!(!fresh_state.valid);
+
+        // 2. R17-4: Driving the same block with room = 64 and room = 16 via repeated stateful
+        //    resumes (planner-style drive) must match Exact(Some(187_799)) with no thrashing.
+        let mut drive_with_room = |room: u32| -> u32 {
+            let mut cur_k = 11_295_u64;
+            let mut total_ev = 0_u32;
+            let mut st = EuclidBlockState::empty();
+            queries.clear();
+            for _ in 0..256_u32 {
+                let mut ev = 0_u32;
+                match exact_next_cure_in_pnl_block_with_state(
+                    &pos,
+                    cur_k,
+                    187_799,
+                    None,
+                    e,
+                    PnlDirection::Favorable,
+                    a,
+                    c_d,
+                    81,
+                    30_000,
+                    27,
+                    10_000,
+                    1,
+                    0,
+                    &mut ev,
+                    room,
+                    &mut frames,
+                    &mut queries,
+                    &mut st,
+                ) {
+                    EuclidBlockStep::Exact(ans) => {
+                        total_ev += ev;
+                        assert_eq!(ans, Some(187_799));
+                        assert!(!st.valid);
+                        return total_ev;
+                    }
+                    EuclidBlockStep::LowerBound(next_k)
+                    | EuclidBlockStep::LowerBoundHasCure(next_k) => {
+                        assert!(
+                            next_k > cur_k && next_k <= 187_799,
+                            "room={room}: invalid next_k={next_k} from cur_k={cur_k}"
+                        );
+                        total_ev += ev;
+                        // Planner tests `next_k` before resuming the remaining suffix.
+                        total_ev += 1;
+                        if plateau_k_cures_eval(
+                            next_k,
+                            187_799,
+                            PnlDirection::Favorable,
+                            true,
+                            e,
+                            a.lo,
+                            c_d,
+                            81,
+                            30_000,
+                            27,
+                            10_000,
+                            1,
+                        ) == Some(true)
+                        {
+                            assert_eq!(next_k, 187_799);
+                            return total_ev;
+                        }
+                        cur_k = next_k;
+                    }
+                    EuclidBlockStep::Unsupported => panic!("unexpected Unsupported at room={room}"),
+                }
+            }
+            panic!("room={room} did not finish within 256 calls (total_ev={total_ev})");
+        };
+
+        let evals_room64 = drive_with_room(64);
+        let evals_room16 = drive_with_room(16);
+        assert!(
+            evals_room64 <= 2 * fresh_evals,
+            "room=64 thrash: evals_room64={evals_room64} > 2 * fresh_evals={fresh_evals}"
+        );
+        assert!(
+            evals_room16 <= 2 * fresh_evals,
+            "R17-4 room=16 thrash: evals_room16={evals_room16} > 2 * fresh_evals={fresh_evals}"
+        );
     }
 }
