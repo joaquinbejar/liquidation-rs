@@ -3943,9 +3943,7 @@ fn resume_euclid_state(
                 MAX_EXACT_Y_QUERIES,
             )
             .0;
-            remaining_span <= 8
-                || remaining_span <= rem_entries
-                || (remaining_span <= SHORT_SPAN_LINEAR_LIMIT && lv.total_chunks > 1)
+            remaining_span <= 8 || remaining_span <= rem_entries
         } else {
             let cur_uncached = count_uncached_queries(
                 euclid_queries,
@@ -3975,9 +3973,7 @@ fn resume_euclid_state(
                 let chunk_evals = cur_uncached.div_ceil(u128::from(EUCLID_OPS_PER_EVAL));
                 let linear_evals = remaining_span.div_ceil(8);
                 remaining_span <= 8
-                    || (chunk_evals >= linear_evals
-                        && (remaining_span <= rem_entries
-                            || (remaining_span <= SHORT_SPAN_LINEAR_LIMIT && lv.total_chunks > 1)))
+                    || (chunk_evals >= linear_evals && remaining_span <= rem_entries)
             }
         };
 
@@ -4020,10 +4016,7 @@ fn resume_euclid_state(
                 return Err(EuclidBlockStep::Unsupported);
             }
         }
-    } else if remaining_span <= 8
-        || (remaining_span <= SHORT_SPAN_LINEAR_LIMIT
-            && ctx.total_exact_entries > EAGER_EXACT_Y_QUERIES)
-    {
+    } else if remaining_span <= 8 {
         return Err(run_linear_with_state(
             active_lo,
             lv.chunk_search_hi,
@@ -4294,7 +4287,7 @@ fn advance_euclid_chunk(
         lv.borrow_lo = lv.chunk_search_lo;
         let remaining_span =
             u128::from(lv.chunk_search_hi.saturating_sub(lv.chunk_search_lo)).saturating_add(1);
-        if remaining_span <= rem_entries || remaining_span <= SHORT_SPAN_LINEAR_LIMIT {
+        if remaining_span <= 8 || remaining_span <= rem_entries {
             return Some(run_linear_with_state(
                 lv.chunk_search_lo,
                 lv.chunk_search_hi,
@@ -4540,6 +4533,7 @@ fn range_cannot_cure(
     req_min.saturating_add(fee_min) > target_u
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn range_box_bound(
@@ -4553,6 +4547,70 @@ fn range_box_bound(
     c_d: u128,
     r_n: u128,
     r_d: u128,
+    f_n: u128,
+    f_d: u128,
+    target_u: u128,
+) -> RangeBoxBound {
+    let e_ceil = e_u256.div_round_u128(c_d, RoundingMode::Up).ok();
+    range_box_bound_with_e_ceil(
+        lo, hi, q, dir, is_sell, e_u256, e_ceil, a, c_d, r_n, r_d, r_n, r_d, f_n, f_d, target_u,
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn range_box_bound_only_hi_slow(
+    req_min_n: U256,
+    e_u256: U256,
+    c_d: u128,
+    r_n: u128,
+    r_d: u128,
+    fee_min: u128,
+    target_u: u128,
+    slack: u128,
+) -> RangeBoxBound {
+    if slack > 0
+        && let Some(e_plus) = e_u256.checked_add(U256::from_u128(c_d - 1))
+        && let Some(lhs) = e_plus.mul_u256_u128(r_n)
+        && let Some(rhs) = U256::mul_u128(slack, r_d).mul_u256_u128(c_d)
+        && lhs <= rhs
+    {
+        return RangeBoxBound::MayCureInterior;
+    }
+    let Some(req_prev_n) = req_min_n.checked_add(e_u256) else {
+        return RangeBoxBound::MayCureInterior;
+    };
+    let Ok(notional_prev) = req_prev_n.div_round_u128(c_d, RoundingMode::Up) else {
+        return RangeBoxBound::MayCureInterior;
+    };
+    let Ok(req_prev) = U256::mul_u128(notional_prev, r_n).div_round_u128(r_d, RoundingMode::Up)
+    else {
+        return RangeBoxBound::MayCureInterior;
+    };
+    if req_prev.saturating_add(fee_min) > target_u {
+        RangeBoxBound::OnlyHiCanCure
+    } else {
+        RangeBoxBound::MayCureInterior
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn range_box_bound_with_e_ceil(
+    lo: u64,
+    hi: u64,
+    q: u64,
+    dir: PnlDirection,
+    is_sell: bool,
+    e_u256: U256,
+    e_ceil: Option<u128>,
+    a: u128,
+    c_d: u128,
+    r_n: u128,
+    r_d: u128,
+    rn_red: u128,
+    d_raw: u128,
     f_n: u128,
     f_d: u128,
     target_u: u128,
@@ -4581,28 +4639,14 @@ fn range_box_bound(
     }
     let slack = target_u - sum_hi;
     if slack > 0
-        && let Some(e_plus) = e_u256.checked_add(U256::from_u128(c_d - 1))
-        && let Some(lhs) = e_plus.mul_u256_u128(r_n)
-        && let Some(rhs) = U256::mul_u128(slack, r_d).mul_u256_u128(c_d)
+        && let Some(ec) = e_ceil
+        && let Some(lhs) = ec.checked_mul(rn_red)
+        && let Some(rhs) = slack.checked_mul(d_raw)
         && lhs <= rhs
     {
         return RangeBoxBound::MayCureInterior;
     }
-    let Some(req_prev_n) = req_min_n.checked_add(e_u256) else {
-        return RangeBoxBound::MayCureInterior;
-    };
-    let Ok(notional_prev) = req_prev_n.div_round_u128(c_d, RoundingMode::Up) else {
-        return RangeBoxBound::MayCureInterior;
-    };
-    let Ok(req_prev) = U256::mul_u128(notional_prev, r_n).div_round_u128(r_d, RoundingMode::Up)
-    else {
-        return RangeBoxBound::MayCureInterior;
-    };
-    if req_prev.saturating_add(fee_min) > target_u {
-        RangeBoxBound::OnlyHiCanCure
-    } else {
-        RangeBoxBound::MayCureInterior
-    }
+    range_box_bound_only_hi_slow(req_min_n, e_u256, c_d, r_n, r_d, fee_min, target_u, slack)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4615,17 +4659,21 @@ fn prune_range_with_box_bound(
     dir: PnlDirection,
     is_sell: bool,
     e_u256: U256,
+    e_ceil: Option<u128>,
     a: u128,
     c_d: u128,
     r_n: u128,
     r_d: u128,
+    rn_red: u128,
+    d_raw: u128,
     f_n: u128,
     f_d: u128,
     target_u: u128,
     state: &mut EuclidBlockState,
 ) -> Option<EuclidBlockStep> {
-    match range_box_bound(
-        lo, hi, q, dir, is_sell, e_u256, a, c_d, r_n, r_d, f_n, f_d, target_u,
+    match range_box_bound_with_e_ceil(
+        lo, hi, q, dir, is_sell, e_u256, e_ceil, a, c_d, r_n, r_d, rn_red, d_raw, f_n, f_d,
+        target_u,
     ) {
         RangeBoxBound::CannotCureAll => {
             if state.valid {
@@ -5110,6 +5158,11 @@ fn exact_next_cure_in_pnl_block_with_state(
         if rn_red >= d_raw {
             return EuclidBlockStep::Unsupported;
         }
+        let e_ceil = if e_div_cd.hi == 0 {
+            e_div_cd.lo.checked_add(1)
+        } else {
+            None
+        };
 
         let Some(q_e) = e_u256.mul_u256_u128(u128::from(q)) else {
             return EuclidBlockStep::Unsupported;
@@ -5497,10 +5550,13 @@ fn exact_next_cure_in_pnl_block_with_state(
                 dir,
                 is_sell,
                 e_u256,
+                e_ceil,
                 a,
                 c_d,
                 r_n,
                 r_d,
+                rn_red,
+                d_raw,
                 f_n,
                 f_d,
                 target_u,
@@ -5649,10 +5705,13 @@ fn exact_next_cure_in_pnl_block_with_state(
                     dir,
                     is_sell,
                     e_u256,
+                    e_ceil,
                     a,
                     c_d,
                     r_n,
                     r_d,
+                    rn_red,
+                    d_raw,
                     f_n,
                     f_d,
                     target_u,
@@ -5709,10 +5768,13 @@ fn exact_next_cure_in_pnl_block_with_state(
                 dir,
                 is_sell,
                 e_u256,
+                e_ceil,
                 a,
                 c_d,
                 r_n,
                 r_d,
+                rn_red,
+                d_raw,
                 f_n,
                 f_d,
                 target_u,
@@ -11241,7 +11303,7 @@ mod tests {
             "expected Ok(lv) for cur_uncached == 16"
         );
 
-        // 2c. euclid_queries.is_empty() with remaining_span == 64 -> Err(LowerBound/Exact)
+        // 2c. euclid_queries.is_empty() with rem_entries >= remaining_span (300 >= 64) -> Err(LowerBound/Exact)
         queries.clear();
         let mut st_empty_lb = base_state;
         let mut ev_empty_lb = 4_u32;
@@ -11255,7 +11317,7 @@ mod tests {
         );
         assert!(
             matches!(res_empty_lb, Err(EuclidBlockStep::LowerBound(101))),
-            "expected Err(LowerBound(101)) when euclid_queries.is_empty()"
+            "expected Err(LowerBound(101)) when euclid_queries.is_empty() and rem_entries >= span"
         );
         queries.clear();
         let mut st_empty_ex = base_state;
@@ -11270,7 +11332,39 @@ mod tests {
         );
         assert!(
             matches!(res_empty_ex, Err(EuclidBlockStep::Exact(Some(101)))),
-            "expected Err(Exact(Some(101))) when euclid_queries.is_empty() with room"
+            "expected Err(Exact(Some(101))) when euclid_queries.is_empty() with room and rem_entries >= span"
+        );
+
+        // 2d. #155 (R20-1): euclid_queries.is_empty() with rem_entries < remaining_span (2 < 64)
+        //     keeps y-lift and builds the chunk instead of scanning 64 lots linearly.
+        let specs_sparse = [RegimeCaseSpec {
+            ivs: [(0, 1), (0, 0), (0, 0), (0, 0)],
+            n_ivs: 1,
+            r_lo: 0,
+            r_hi: 1,
+            k_lo: 101,
+            k_hi: 200,
+            is_borrow: false,
+        }];
+        let ctx_sparse = EuclidProblemCtx {
+            specs: &specs_sparse,
+            ..ctx_res
+        };
+        queries.clear();
+        let mut st_sparse = base_state;
+        let mut ev_sparse = 0_u32;
+        let res_sparse = resume_euclid_state(
+            100,
+            &ctx_sparse,
+            &mut ev_sparse,
+            4,
+            &mut queries,
+            &mut st_sparse,
+        );
+        assert!(
+            matches!(res_sparse, Ok(ref lv) if lv.escalated && lv.total_chunks == 2)
+                && queries.len() == 2,
+            "expected Ok(lv) with built 2-entry chunk when rem_entries < remaining_span"
         );
 
         // 3. Multi-chunk drive test reproducing R19-4 narrowed remaining_span <= 64 after
@@ -11356,5 +11450,394 @@ mod tests {
             "R19-4 multi-chunk room=16 evals={ev_mc_16} > room_1e6_evals+1={}",
             ev_mc_1e6 + 1
         );
+    }
+
+    #[test]
+    fn issue_155_r20_advance_chunk_and_non_escalated_resume_and_box_bound() {
+        let mut frames = Vec::with_capacity(192);
+        let mut queries = Vec::with_capacity(256);
+        let c_d = 1_000_000_000_u128;
+
+        // 1. #155 (R20-1): advance_euclid_chunk with remaining_span == 64 and rem_entries < 64
+        //    builds the next chunk instead of switching to an 8-eval linear scan.
+        let specs_adv = [RegimeCaseSpec {
+            ivs: [(0, 271), (0, 0), (0, 0), (0, 0)],
+            n_ivs: 1,
+            r_lo: 0,
+            r_hi: 1,
+            k_lo: 37,
+            k_hi: 100,
+            is_borrow: false,
+        }];
+        let ctx_adv = EuclidProblemCtx {
+            specs: &specs_adv,
+            q: 500,
+            k_pnl: None,
+            block_end: 136_075,
+            dir: PnlDirection::AtMark,
+            dir_code: 1,
+            is_sell: true,
+            e_u256: U256::from_u128(78_741),
+            a: 0,
+            c_d,
+            c_pnl: 0,
+            rn_red: 99,
+            d_raw: 10_000,
+            r_n: 198,
+            r_d: 20_000,
+            f_n: 99,
+            f_d: 10_000,
+            target_u: 10_000_000,
+            expanded_x_total: 272,
+            total_exact_entries: 272,
+            total_chunks_all: 2,
+        };
+        let mut lv_adv = LocalEuclidVars {
+            escalated: true,
+            has_superset: false,
+            z_rejects: 8,
+            chunk_idx: 0,
+            total_chunks: 2,
+            chunk_search_lo: 37,
+            chunk_search_hi: 100, // remaining_span = 64 <= SHORT_SPAN_LINEAR_LIMIT, rem_entries = 16
+            chunk_best_cure: Some(101),
+            cur_lo: 37,
+            borrow_lo: 37,
+            m_mod: c_d * 10_000,
+            step_w: 78_741,
+            step_z: 0,
+        };
+        queries.clear();
+        let mut ev_adv = 0_u32;
+        let mut st_adv = EuclidBlockState::empty();
+        let adv_step = advance_euclid_chunk(
+            &ctx_adv,
+            &mut lv_adv,
+            &mut ev_adv,
+            16,
+            &mut queries,
+            &mut st_adv,
+        );
+        assert!(
+            adv_step.is_none() && lv_adv.chunk_idx == 1 && !queries.is_empty() && ev_adv == 0,
+            "expected chunk 1 to build for span=64, rem_entries=16 instead of linear scan"
+        );
+
+        // With remaining_span == 8 (<= 8), advance_euclid_chunk still takes linear scan.
+        lv_adv.chunk_idx = 0;
+        lv_adv.chunk_search_lo = 93;
+        lv_adv.chunk_search_hi = 100;
+        let mut st_adv_8 = EuclidBlockState::empty();
+        let adv_step_8 = advance_euclid_chunk(
+            &ctx_adv,
+            &mut lv_adv,
+            &mut ev_adv,
+            16,
+            &mut queries,
+            &mut st_adv_8,
+        );
+        assert!(
+            adv_step_8.is_some(),
+            "expected span=8 chunk advance to finish linearly"
+        );
+
+        // 2. #155 (R20-1): non-escalated z-lift resume with total_exact_entries > 32 and
+        //    9 <= remaining_span <= 64 keeps z-lift instead of switching to linear scan.
+        let mut st_zlift = EuclidBlockState {
+            valid: true,
+            dir: 1,
+            c_pnl: 0,
+            target_u: 10_000_000,
+            block_end: 200,
+            escalated: false,
+            has_superset: false,
+            z_rejects: 2,
+            chunk_idx: 0,
+            total_chunks: 1,
+            chunk_search_lo: 104,
+            chunk_search_hi: 158, // remaining_span = 55 <= SHORT_SPAN_LINEAR_LIMIT
+            chunk_best_cure: None,
+            cur_lo: 104,
+            borrow_lo: 104,
+            m_mod: c_d * 10_000,
+            step_w: 78_741,
+            step_z: 78_741,
+        };
+        let mut ev_zlift = 0_u32;
+        queries.clear();
+        let res_zlift = resume_euclid_state(
+            103,
+            &ctx_res_for_test(&specs_adv, c_d),
+            &mut ev_zlift,
+            4,
+            &mut queries,
+            &mut st_zlift,
+        );
+        assert!(
+            matches!(res_zlift, Ok(ref lv) if !lv.escalated && lv.chunk_search_hi == 158),
+            "expected non-escalated z-lift resume at span=55 to remain in z-lift"
+        );
+
+        // End-to-end small-room vs unlimited-room parity on multi-chunk pos_mc (first cure at 1_422)
+        // starting close to the cure so chunk-0 pause + narrowed chunk-1 stays <= unlimited + 1.
+        let pos_mc = PositionSnapshot {
+            instrument_id: 3,
+            quantity_lots: 41_411,
+            mark_price_ticks: 6_716_001_400_000,
+            index_price_ticks: 6_716_001_400_000,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1_000_000_000,
+            lot_size: 1,
+            initial_margin: 0,
+            maintenance_margin: 0,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: 0,
+            estimated_slippage_bps: 0,
+        };
+        let mut drive_span = |start_k: u64, room: u32| -> u32 {
+            let mut cur_k = start_k;
+            let mut total_ev = 0_u32;
+            let mut st = EuclidBlockState::empty();
+            queries.clear();
+            for _ in 0..128_u32 {
+                let mut ev = 0_u32;
+                let step = exact_next_cure_in_pnl_block_with_state(
+                    &pos_mc,
+                    cur_k,
+                    41_411,
+                    None,
+                    U256::from_u128(6_716_001_400_000),
+                    PnlDirection::AtMark,
+                    U256::ZERO,
+                    c_d,
+                    521,
+                    10_000,
+                    521,
+                    10_000,
+                    14_489_861,
+                    0,
+                    &mut ev,
+                    room,
+                    &mut frames,
+                    &mut queries,
+                    &mut st,
+                );
+                total_ev += ev;
+                match step {
+                    EuclidBlockStep::Exact(ans) => {
+                        assert_eq!(ans, Some(1_422));
+                        return total_ev;
+                    }
+                    EuclidBlockStep::LowerBound(nk) | EuclidBlockStep::LowerBoundHasCure(nk) => {
+                        cur_k = nk;
+                    }
+                    EuclidBlockStep::Unsupported => panic!("unexpected Unsupported at room={room}"),
+                }
+            }
+            panic!("drive_span exceeded step limit at start_k={start_k}, room={room}");
+        };
+        for start_k in [0_u64, 1_340] {
+            let base_ev = drive_span(start_k, 1_000_000);
+            for room in [64_u32, 16, 15, 8, 4, 1] {
+                let ev = drive_span(start_k, room);
+                assert!(
+                    ev <= base_ev + 2,
+                    "start_k={start_k} room={room} evals={ev} > base+2={}",
+                    base_ev + 2
+                );
+            }
+        }
+
+        // 3. #155 (R20-2): range_box_bound_with_e_ceil matches brute-force prev check across
+        //    u128 fast path, e_ceil = None, u128 overflow -> U256 slow fallback, n8_1, r9_1,
+        //    and OnlyHiCanCure boundary cases.
+        #[allow(clippy::too_many_arguments)]
+        let brute_prev_verdict = |lo: u64,
+                                  hi: u64,
+                                  q: u64,
+                                  dir: PnlDirection,
+                                  is_sell: bool,
+                                  e_u256: U256,
+                                  a: u128,
+                                  cd: u128,
+                                  rn: u128,
+                                  rd: u128,
+                                  fn_: u128,
+                                  fd: u128,
+                                  tu: u128|
+         -> RangeBoxBound {
+            let rem_q = q - hi;
+            let (_, req_min) = req_min_at_rem_q(rem_q, e_u256, cd, rn, rd).unwrap();
+            let fee_min = fee_min_at_lo(lo, dir, is_sell, e_u256, a, cd, fn_, fd).unwrap();
+            if req_min.saturating_add(fee_min) > tu {
+                return RangeBoxBound::CannotCureAll;
+            }
+            if hi <= lo {
+                return RangeBoxBound::MayCureInterior;
+            }
+            let (_, req_prev) = req_min_at_rem_q(rem_q + 1, e_u256, cd, rn, rd).unwrap();
+            if req_prev.saturating_add(fee_min) > tu {
+                RangeBoxBound::OnlyHiCanCure
+            } else {
+                RangeBoxBound::MayCureInterior
+            }
+        };
+
+        type BoxCase = (
+            u64,
+            u64,
+            u64,
+            PnlDirection,
+            bool,
+            U256,
+            u128,
+            u128,
+            u128,
+            u128,
+            u128,
+            u128,
+            u128,
+        );
+        let box_cases: &[BoxCase] = &[
+            // n8_1-like slack fast path
+            (
+                1,
+                20_001,
+                50_000,
+                PnlDirection::AtMark,
+                true,
+                U256::from_u128(10_000_001),
+                0,
+                1_000_000,
+                1,
+                10,
+                1,
+                100,
+                10_000_000,
+            ),
+            // r9_1-like slack fast path
+            (
+                1,
+                3_000_001,
+                20_000_000,
+                PnlDirection::AtMark,
+                true,
+                U256::from_u128(1_000_000_007),
+                0,
+                1_000_000,
+                1,
+                10,
+                1,
+                100,
+                10_000_000,
+            ),
+            // D t=135126 OnlyHiCanCure
+            (
+                1,
+                27_709,
+                27_709,
+                PnlDirection::Adverse,
+                true,
+                U256::from_u128(78_741),
+                2,
+                1_000_000_000,
+                254,
+                20_000,
+                127,
+                10_000,
+                30,
+            ),
+            // D t=124961 OnlyHiCanCure
+            (
+                1,
+                57_332,
+                57_332,
+                PnlDirection::AtMark,
+                true,
+                U256::from_u128(649_480),
+                0,
+                1_000_000_000,
+                254,
+                20_000,
+                127,
+                10_000,
+                12,
+            ),
+            // u128 product overflow inside ec * rn_red -> falls back cleanly to U256 slow path
+            (
+                1,
+                10,
+                10,
+                PnlDirection::AtMark,
+                true,
+                U256::from_u128(1_u128 << 100),
+                0,
+                1_000_000_000,
+                1_u128 << 60,
+                (1_u128 << 60) + 7,
+                1,
+                10_000,
+                1_u128 << 105,
+            ),
+            // Full U256 e_u256 where e_ceil == None -> slow fallback
+            (
+                1,
+                5,
+                5,
+                PnlDirection::AtMark,
+                true,
+                U256 { hi: 1, lo: 7 },
+                0,
+                1_000_000,
+                1,
+                10,
+                1,
+                100,
+                10,
+            ),
+        ];
+        for &(lo, hi, q, dir, is_sell, e_u256, a, cd, rn, rd, fn_, fd, tu) in box_cases {
+            let g = gcd_u128(rn, rd);
+            let rn_red = rn / g;
+            let d_raw = rd / g;
+            let e_ceil = e_u256.div_round_u128(cd, RoundingMode::Up).ok();
+            let got_fast = range_box_bound_with_e_ceil(
+                lo, hi, q, dir, is_sell, e_u256, e_ceil, a, cd, rn, rd, rn_red, d_raw, fn_, fd, tu,
+            );
+            let got_none = range_box_bound_with_e_ceil(
+                lo, hi, q, dir, is_sell, e_u256, None, a, cd, rn, rd, rn_red, d_raw, fn_, fd, tu,
+            );
+            let want =
+                brute_prev_verdict(lo, hi, q, dir, is_sell, e_u256, a, cd, rn, rd, fn_, fd, tu);
+            assert_eq!(got_fast, want, "e_ceil=Some mismatch on lo={lo} hi={hi}");
+            assert_eq!(got_none, want, "e_ceil=None mismatch on lo={lo} hi={hi}");
+        }
+    }
+
+    fn ctx_res_for_test<'a>(specs: &'a [RegimeCaseSpec], c_d: u128) -> EuclidProblemCtx<'a> {
+        EuclidProblemCtx {
+            specs,
+            q: 500,
+            k_pnl: None,
+            block_end: 200,
+            dir: PnlDirection::AtMark,
+            dir_code: 1,
+            is_sell: true,
+            e_u256: U256::from_u128(78_741),
+            a: 0,
+            c_d,
+            c_pnl: 0,
+            rn_red: 99,
+            d_raw: 10_000,
+            r_n: 198,
+            r_d: 20_000,
+            f_n: 99,
+            f_d: 10_000,
+            target_u: 10_000_000,
+            expanded_x_total: 300,
+            total_exact_entries: 300,
+            total_chunks_all: 1,
+        }
     }
 }
