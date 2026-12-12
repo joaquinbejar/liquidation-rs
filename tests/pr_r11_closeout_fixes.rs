@@ -5498,58 +5498,55 @@ fn issue_122_r14_2_dense_budget_monotonicity() {
         }
     }
 
-    // 2. A-11858, Q7-2599, Q9 it=183, and short-span c_d=997 favorable rows: dense monotonicity 1..=64, 96, 128, 256, 1_000.
-    let mono_cases = [
+    // 2. A-11858, Q7-2599, Q9 it=183, Q7-28, Q7-5188, and Q7C it=496: dense monotonicity 1..=64, 96, 128, 256, 300, 1_000.
+    type MonoCase = (
+        &'static str,
+        i128,
+        i128,
+        i64,
+        u128,
+        i128,
+        i128,
+        u64,
+        u128,
+        i128,
+        u64,
+        u32,
+        u32,
+    );
+    let mono_cases: [MonoCase; 6] = [
         (
-            "A-11858",
-            27_i128,
-            10_000_i128,
-            6_716_i64,
-            20_844_u128,
-            3_i128,
-            30_000_i128,
-            3_u64,
-            20_879_u128,
-            10_i128,
-            971_u64,
-            16_u32,
+            "A-11858", 27, 10_000, 6_716, 20_844, 3, 30_000, 3, 20_879, 10, 971, 16, 16,
         ),
         (
-            "Q7-2599", 27, 10_000, 4_183, 1_565, 1, 10_007, 3, 1_567, 1, 1_815, 34,
+            "Q7-2599", 27, 10_000, 4_183, 1_565, 1, 10_007, 3, 1_567, 1, 1_815, 34, 34,
         ),
         (
-            "Q9-183", 77, 1_000_000, 28_610, 547, 3, 10_007, 1, 550, 14, 16_679, 32,
+            "Q9-183", 77, 1_000_000, 28_610, 547, 3, 10_007, 1, 550, 14, 16_679, 32, 32,
         ),
         (
-            "short_span_997_77bps",
-            77,
-            10_000,
-            9_500,
-            1_250,
-            3,
-            997,
-            3,
-            1_252,
-            5,
-            5_369,
-            32,
+            "Q7-28", 77, 10_000, 7_983, 9_970_055, 3, 997, 3, 9_970_057, 95, 5_369, 15, 16,
         ),
         (
-            "short_span_997_27bps",
-            27,
-            10_000,
-            12_682,
-            1_810,
+            "Q7-5188", 27, 10_000, 12_682, 502, 1, 997, 1, 506, 12, 3_122, 19, 28,
+        ),
+        (
+            "Q7C-496",
             1,
-            997,
+            100,
+            -18_849,
+            718_841_613,
+            3,
+            10_007,
             1,
-            1_814,
-            2,
-            3_122,
-            32,
+            718_841_609,
+            20,
+            16_706,
+            8,
+            6,
         ),
     ];
-    for (label, rn, rd, qty, mark, cn, cd, lot, px, gap, ref_hint, exact_b) in mono_cases {
+    for (label, rn, rd, qty, mark, cn, cd, lot, px, gap, ref_hint, exact_b, max_ev) in mono_cases {
         let model = linear_model(rn, rn * 2, rd);
         let pos = make_pos(1, qty, mark, cn, cd, lot, 0, &model);
         let snap = AccountSnapshot::new(
@@ -5559,7 +5556,11 @@ fn issue_122_r14_2_dense_budget_monotonicity() {
             pos.initial_margin,
             pos.maintenance_margin,
         );
-        let book = MapBook::sell_only(vec![(1, vec![lvl(px, qty.unsigned_abs())])]);
+        let book = if qty > 0 {
+            MapBook::sell_only(vec![(1, vec![lvl(px, qty.unsigned_abs())])])
+        } else {
+            MapBook::buy_only(vec![(1, vec![lvl(px, qty.unsigned_abs())])])
+        };
         let (_, borders, _, _) = brute_sweep(
             &[pos],
             1_000_000_000_000,
@@ -5570,9 +5571,7 @@ fn issue_122_r14_2_dense_budget_monotonicity() {
             &model,
         );
         let expected_ref = borders[0].2;
-        if label != "short_span_997_77bps" && label != "short_span_997_27bps" {
-            assert_eq!(expected_ref, ref_hint, "{label} ref mismatch");
-        }
+        assert_eq!(expected_ref, ref_hint, "{label} ref mismatch");
         let mut prev = u64::MAX;
         for &budget in &dense_budgets {
             let cfg = cfg_with(sweep(CloseoutTarget::Maintenance), 5, 100, rn, rd, budget);
@@ -5600,12 +5599,164 @@ fn issue_122_r14_2_dense_budget_monotonicity() {
                 if budget >= exact_b {
                     assert_eq!(lots, expected_ref, "{label} b={budget}");
                     assert!(
-                        plan.evals_used <= exact_b,
-                        "{label} b={budget} evals={}",
+                        plan.evals_used <= max_ev,
+                        "{label} b={budget} evals={} > {max_ev}",
                         plan.evals_used
                     );
                 }
+            } else {
+                assert!(
+                    budget < exact_b,
+                    "{label} b={budget} lost TargetMet: {:?}",
+                    plan.outcome
+                );
             }
+        }
+    }
+
+    // 3. R15-1 dense-budget P8 mid-budget escalation & MA-1491 monotonicity:
+    //    - 99/1e4 j=3_000 gap=1 (q=-14_571_000, REF=142_430): exact at b >= 8
+    //    - 127/1e4 j=10_000 gap=1 (q=-22_570_000, REF=141_430): exact at b >= 22, evals <= 22
+    //    - 99/1e4 j=10_000 gap=1 (q=-14_570_000, REF=141_430): exact at b >= 8
+    //    - 77/1e4 j=10_000 gap=1 (q=-18_570_000, REF=141_430): exact at b >= 24
+    //    - 67/1e4 j=10_000 gap=1 (q=-234_570_000, REF=141_430): exact at b >= 20
+    //    - 27/1e4 j=10_000 gap=1 (q=-264_570_000, REF=141_430): exact at b >= 12
+    //    - 99/1e4 j=10_000 gap=2 (q=-14_570_000, REF=1_712_861): exact at b >= 31
+    type P8DenseCase = (&'static str, i128, i64, i128, u64, u32, Option<u32>);
+    let p8_dense_cases: [P8DenseCase; 8] = [
+        ("P8-99-j3k-gap1", 99, -14_571_000, 1, 142_430, 8, None),
+        (
+            "P8-127-j10k-gap1",
+            127,
+            -22_570_000,
+            1,
+            141_430,
+            22,
+            Some(22),
+        ),
+        ("P8-99-j10k-gap1", 99, -14_570_000, 1, 141_430, 8, None),
+        ("P8-77-j10k-gap1", 77, -18_570_000, 1, 141_430, 24, None),
+        ("P8-67-j10k-gap1", 67, -234_570_000, 1, 141_430, 20, None),
+        ("P8-27-j10k-gap1", 27, -264_570_000, 1, 141_430, 12, None),
+        ("P8-99-j10k-gap2", 99, -14_570_000, 2, 1_712_861, 31, None),
+        ("P8-127-j10k-gap2", 127, -22_570_000, 2, 1_284_287, 47, None),
+    ];
+    let book_p8 = MapBook::buy_only(vec![(1, vec![lvl(1_000_000_006, 3_000_000)])]);
+    for (label, rn, qty, gap, expected_lots, exact_b, max_ev_opt) in p8_dense_cases {
+        let model = linear_model(rn, rn * 2, 10_000);
+        let pos = make_pos(1, qty, 1_000_000_007, 1, 1_000_000, 1, 0, &model);
+        let snap = AccountSnapshot::new(
+            1_000_000_000_000,
+            pos.maintenance_margin - gap,
+            pos.maintenance_margin - gap,
+            pos.initial_margin,
+            pos.maintenance_margin,
+        );
+        let mut prev = u64::MAX;
+        for &budget in &dense_budgets {
+            let cfg = cfg_with(
+                sweep(CloseoutTarget::Maintenance),
+                5,
+                100,
+                rn,
+                10_000,
+                budget,
+            );
+            let plan = plan_closeout_for_phase_with_scratch(
+                1260,
+                7,
+                1,
+                0,
+                &snap,
+                None,
+                LiquidationPhase::Active,
+                &[pos],
+                &[],
+                &cfg,
+                &model,
+                &book_p8,
+                &mut scratch,
+            )
+            .unwrap();
+            assert!(plan.evals_used <= budget, "{label} b={budget}");
+            if plan.outcome == CloseoutOutcome::TargetMet {
+                let lots = close_orders(&scratch)[0].2;
+                assert!(lots <= prev, "{label} b={budget} non-mono: {lots} > {prev}");
+                prev = lots;
+                if budget >= exact_b {
+                    assert_eq!(lots, expected_lots, "{label} b={budget}");
+                    if let Some(max_ev) = max_ev_opt {
+                        assert!(
+                            plan.evals_used <= max_ev,
+                            "{label} b={budget} evals={} > {max_ev}",
+                            plan.evals_used
+                        );
+                    }
+                }
+            } else {
+                assert!(
+                    budget < exact_b,
+                    "{label} b={budget} lost TargetMet: {:?}",
+                    plan.outcome
+                );
+            }
+        }
+    }
+
+    // 4. MA-1491 dense monotonicity (no b19..b20 over-close cliff).
+    let m_ma = linear_model(50, 100, 10_000);
+    let pos_ma = make_pos(1, 14_142, 19_613, 1, 10_000, 1, 0, &m_ma);
+    let snap_ma = AccountSnapshot::new(
+        1_000_000_000_000,
+        137,
+        137,
+        pos_ma.initial_margin,
+        pos_ma.maintenance_margin,
+    );
+    let book_ma = MapBook::sell_only(vec![(1, vec![lvl(19_615, 14_142)])]);
+    let mut prev_ma = u64::MAX;
+    for &budget in &dense_budgets {
+        let cfg = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            5,
+            100,
+            50,
+            10_000,
+            budget,
+        );
+        let plan = plan_closeout_for_phase_with_scratch(
+            1261,
+            7,
+            1,
+            0,
+            &snap_ma,
+            None,
+            LiquidationPhase::Active,
+            &[pos_ma],
+            &[],
+            &cfg,
+            &m_ma,
+            &book_ma,
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(plan.evals_used <= budget, "MA-1491 b={budget}");
+        if plan.outcome == CloseoutOutcome::TargetMet {
+            let lots = close_orders(&scratch)[0].2;
+            assert!(
+                lots <= prev_ma,
+                "MA-1491 b={budget} non-mono: {lots} > {prev_ma}"
+            );
+            prev_ma = lots;
+            if budget >= 21 {
+                assert_eq!(lots, 10_064, "MA-1491 b={budget}");
+            }
+        } else {
+            assert!(
+                budget < 21,
+                "MA-1491 b={budget} lost TargetMet: {:?}",
+                plan.outcome
+            );
         }
     }
 }
