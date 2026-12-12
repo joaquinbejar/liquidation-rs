@@ -7196,3 +7196,124 @@ fn issue_157_r21_1_q7c_q9c_zero_room_free_work() {
         }
     }
 }
+
+#[test]
+fn issue_164_adjacent_budget_phase_boundary_pins() {
+    // Regression pins for #164: these Q7 rows cross the Phase 1 (`walk_budget = rem - shrink_reserve`)
+    // vs Phase 2 bisection boundary between `b` and `b + 1` (at `b`, Phase 1 exhausts `walk_eval_limit`
+    // and enters Phase 2 bisection spending `shrink_reserve` up to `b`; at `b + 1`, `walk_budget` is
+    // 1 larger so Phase 1 finishes before bisection). Both budgets remain exact and <= budget.
+    let mut scratch = LiquidationScratch::default();
+    type AdjRow = (
+        &'static str,
+        i128,
+        i128,
+        i128,
+        u64,
+        i128,
+        u128,
+        bool,
+        u128,
+        i64,
+        i128,
+        u32,
+        u32,
+        u32,
+        u32,
+    );
+    let rows: [AdjRow; 4] = [
+        (
+            "Q7-760", 27, 10_000, 997, 1, 1, 3, true, 1_090, 20_480, 29, 6, 6, 7, 5,
+        ),
+        (
+            "Q7-28467",
+            1,
+            100,
+            100,
+            1,
+            1,
+            4,
+            false,
+            64_862_423,
+            21_012,
+            136_288_591,
+            6,
+            6,
+            7,
+            4,
+        ),
+        (
+            "Q7-3663", 77, 10_000, 10_007, 3, 1, 2, true, 4_933, 26_984, 305, 10, 10, 11, 7,
+        ),
+        (
+            "Q7-4328", 27, 10_000, 1_000, 1, 1, 2, true, 4_176, 27_890, 279, 8, 8, 9, 6,
+        ),
+    ];
+
+    for (label, rn, rd, cd, lot, cn, dp, long, mark, q, col0, b_lo, ev_lo, b_hi, ev_hi) in rows {
+        let model = linear_model(rn, rn * 2, rd);
+        let qty = if long { q } else { -q };
+        let pos = make_pos(1, qty, mark, cn, cd, lot, 0, &model);
+        let snap = AccountSnapshot::new(
+            1_000_000_000_000,
+            col0,
+            col0,
+            pos.initial_margin,
+            pos.maintenance_margin,
+        );
+        let px = if long { mark + dp } else { mark - dp };
+        let book = if long {
+            MapBook::sell_only(vec![(1, vec![lvl(px, q.unsigned_abs())])])
+        } else {
+            MapBook::buy_only(vec![(1, vec![lvl(px, q.unsigned_abs())])])
+        };
+        let (bo, borders, _, _) = brute_sweep(
+            &[pos],
+            1_000_000_000_000,
+            col0,
+            CloseoutTarget::Maintenance,
+            &book,
+            &cfg_with(sweep(CloseoutTarget::Maintenance), 99, 100, rn, rd, 1),
+            &model,
+        );
+        assert_eq!(bo, CloseoutOutcome::TargetMet, "{label} brute outcome");
+        let ref_lots: u64 = borders.iter().map(|b| b.2).sum();
+
+        for (budget, max_ev) in [(b_lo, ev_lo), (b_hi, ev_hi)] {
+            let cfg = cfg_with(sweep(CloseoutTarget::Maintenance), 99, 100, rn, rd, budget);
+            let plan = plan_closeout_for_phase_with_scratch(
+                164,
+                7,
+                1,
+                0,
+                &snap,
+                None,
+                LiquidationPhase::Active,
+                &[pos],
+                &[],
+                &cfg,
+                &model,
+                &book,
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(
+                plan.outcome,
+                CloseoutOutcome::TargetMet,
+                "{label} b={budget}"
+            );
+            let lots: u64 = close_orders(&scratch).iter().map(|o| o.2).sum();
+            assert_eq!(lots, ref_lots, "{label} b={budget} lots");
+            assert!(
+                plan.evals_used <= budget,
+                "{label} b={budget} evals={}",
+                plan.evals_used
+            );
+            assert!(
+                plan.evals_used <= max_ev,
+                "{label} b={budget} evals={} > pinned {max_ev}",
+                plan.evals_used
+            );
+        }
+    }
+}
