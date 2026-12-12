@@ -5516,19 +5516,19 @@ fn issue_122_r14_2_dense_budget_monotonicity() {
     );
     let mono_cases: [MonoCase; 6] = [
         (
-            "A-11858", 27, 10_000, 6_716, 20_844, 3, 30_000, 3, 20_879, 10, 971, 16, 16,
+            "A-11858", 27, 10_000, 6_716, 20_844, 3, 30_000, 3, 20_879, 10, 971, 10, 7,
         ),
         (
             "Q7-2599", 27, 10_000, 4_183, 1_565, 1, 10_007, 3, 1_567, 1, 1_815, 34, 34,
         ),
         (
-            "Q9-183", 77, 1_000_000, 28_610, 547, 3, 10_007, 1, 550, 14, 16_679, 32, 32,
+            "Q9-183", 77, 1_000_000, 28_610, 547, 3, 10_007, 1, 550, 14, 16_679, 6, 5,
         ),
         (
             "Q7-28", 77, 10_000, 7_983, 9_970_055, 3, 997, 3, 9_970_057, 95, 5_369, 11, 7,
         ),
         (
-            "Q7-5188", 27, 10_000, 12_682, 502, 1, 997, 1, 506, 12, 3_122, 19, 28,
+            "Q7-5188", 27, 10_000, 12_682, 502, 1, 997, 1, 506, 12, 3_122, 19, 26,
         ),
         (
             "Q7C-496",
@@ -6642,4 +6642,172 @@ fn issue_136_r17b_1_small_budget_exactness_and_zero_room_prune() {
         total_evals_1m <= 1_773,
         "R17B batch total_evals_1m={total_evals_1m} > 1773"
     );
+}
+
+#[test]
+fn issue_136_r18b_1_h_rows_and_fresh_room_gt0_prune() {
+    let mut scratch = LiquidationScratch::default();
+
+    // 1. H2C-4911 and H1C-5692 (Maintenance, fee = mm rate, im = 2 * mm, slippage = 99 / 100,
+    //    cash = 1_000_000_000_000, single full-size sell level, dense budgets 1..=64 + 1_000).
+    //    - H2C-4911 hits a fresh room >= 1 uncurable span-8 block (k=367_398..=367_406);
+    //      pruning before run_linear_with_state saves 1 eval so b >= 6 is exact in <= 5 evals.
+    //    - H1C-5692 restores exactness from b >= 5 in <= 4 evals.
+    type HRow = (
+        &'static str,
+        i128,
+        i128,
+        i64,
+        u128,
+        i128,
+        i128,
+        u64,
+        u128,
+        i128,
+        u64,
+        u32,
+        u32,
+    );
+    let h_rows: [HRow; 2] = [
+        (
+            "H2C-4911", 27, 10_000, 399_186, 18_652_456, 1, 10_000_000, 1, 19_697_048, -36_264,
+            367_407, 6, 5,
+        ),
+        (
+            "H1C-5692", 77, 1_000_000, 281_379, 21_615_750, 1, 10_000_000, 1, 22_775_275, -24_112,
+            208_379, 5, 4,
+        ),
+    ];
+    for (label, rn, rd, qty, mark, cn, cd, lot, px, col0, ref_lots, exact_b, max_ev) in h_rows {
+        let model = linear_model(rn, rn * 2, rd);
+        let pos = make_pos(1, qty, mark, cn, cd, lot, 0, &model);
+        let snap = AccountSnapshot::new(
+            1_000_000_000_000,
+            col0,
+            col0,
+            pos.initial_margin,
+            pos.maintenance_margin,
+        );
+        let book = MapBook::sell_only(vec![(1, vec![lvl(px, qty.unsigned_abs())])]);
+        let (_, borders, _, _) = brute_sweep(
+            &[pos],
+            1_000_000_000_000,
+            col0,
+            CloseoutTarget::Maintenance,
+            &book,
+            &cfg_with(sweep(CloseoutTarget::Maintenance), 99, 100, rn, rd, 1),
+            &model,
+        );
+        assert_eq!(borders[0].2, ref_lots, "{label} brute ref mismatch");
+
+        let mut prev = u64::MAX;
+        for budget in (1_u32..=64).chain([1_000]) {
+            let cfg = cfg_with(sweep(CloseoutTarget::Maintenance), 99, 100, rn, rd, budget);
+            let plan = plan_closeout_for_phase_with_scratch(
+                1362,
+                7,
+                1,
+                0,
+                &snap,
+                None,
+                LiquidationPhase::Active,
+                &[pos],
+                &[],
+                &cfg,
+                &model,
+                &book,
+                &mut scratch,
+            )
+            .unwrap();
+            assert!(plan.evals_used <= budget, "{label} b={budget}");
+            if plan.outcome == CloseoutOutcome::TargetMet {
+                let lots: u64 = close_orders(&scratch).iter().map(|o| o.2).sum();
+                assert!(lots <= prev, "{label} b={budget} non-mono: {lots} > {prev}");
+                prev = lots;
+                if budget >= exact_b {
+                    assert_eq!(lots, ref_lots, "{label} b={budget}");
+                    assert!(
+                        plan.evals_used <= max_ev,
+                        "{label} b={budget} evals={} > {max_ev}",
+                        plan.evals_used
+                    );
+                }
+            } else {
+                assert!(
+                    budget < exact_b,
+                    "{label} b={budget} lost TargetMet: {:?}",
+                    plan.outcome
+                );
+            }
+        }
+    }
+
+    // 2. Targeted fresh room >= 1 uncurable blocks:
+    //    (a) remaining_span == 8: H2C-4911 at b = 6 enters [367_399..=367_406] with room >= 1
+    //        and prunes for 0 evals, leaving budget to reach REF 367_407 in <= 5 evals
+    //        (checked above across 1..=64 + 1_000; without the prune b = 6 stalls at 367_410).
+    //    (b) remaining_span > 8 && total_exact_entries <= EAGER_EXACT_Y_QUERIES (32):
+    //        r11_fz A-4662 (c_d = 13, a = 1, span = 12, <= 32 entries) prunes for 0 evals
+    //        so REF = 65 is reached in <= 5 evals (vs 6 evals when eager y-lift ran unpruned).
+    let model_a4662 = linear_model(1, 2, 100);
+    let mut pos1_a4662 = make_pos(1, 9_747, 58, 1, 13, 1, 0, &model_a4662);
+    pos1_a4662.maintenance_margin = 1;
+    let mut pos2_a4662 = make_pos(2, 433, 7_771, 1, 1_000, 1, 0, &model_a4662);
+    pos2_a4662.maintenance_margin = 0;
+    let positions_a4662 = [pos1_a4662, pos2_a4662];
+    let (im0_a4662, mm0_a4662) = model_a4662.margin_for(&positions_a4662).unwrap();
+    let snap_a4662 = AccountSnapshot::new(1_000_000_000_000, 465, 465, im0_a4662, mm0_a4662);
+    let book_a4662 = MapBook::sell_only(vec![(1, vec![lvl(59, 9_747), lvl(59, 10_591)])]);
+    let cfg_a4662_ref = cfg_with(
+        sweep(CloseoutTarget::Maintenance),
+        5,
+        100,
+        100,
+        10_000,
+        1_000,
+    );
+    let (bo_a4662, borders_a4662, _, _) = brute_sweep(
+        &positions_a4662,
+        1_000_000_000_000,
+        465,
+        CloseoutTarget::Maintenance,
+        &book_a4662,
+        &cfg_a4662_ref,
+        &model_a4662,
+    );
+    assert_eq!(bo_a4662, CloseoutOutcome::TargetMet);
+    assert_eq!(borders_a4662[0].2, 65);
+    for budget in [5_u32, 6, 16, 100, 1_000] {
+        let cfg_a4662 = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            5,
+            100,
+            100,
+            10_000,
+            budget,
+        );
+        let plan_a4662 = plan_closeout_for_phase_with_scratch(
+            1363,
+            7,
+            1,
+            0,
+            &snap_a4662,
+            None,
+            LiquidationPhase::Active,
+            &positions_a4662,
+            &[],
+            &cfg_a4662,
+            &model_a4662,
+            &book_a4662,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(plan_a4662.outcome, CloseoutOutcome::TargetMet);
+        assert_eq!(close_orders(&scratch)[0].2, 65, "A-4662 b={budget}");
+        assert!(
+            plan_a4662.evals_used <= 5,
+            "A-4662 b={budget} span-12 prune spent extra evals: {}",
+            plan_a4662.evals_used
+        );
+    }
 }
