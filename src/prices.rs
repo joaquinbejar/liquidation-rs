@@ -384,6 +384,11 @@ where
             "tick_size, max_search_evals, and taker_fee_den must be positive",
         ));
     }
+    if params.taker_fee_num < 0 {
+        return Ok(LiquidationPriceResult::InvalidParameters(
+            "taker_fee_num must be non-negative",
+        ));
+    }
     if params.index_lo_ticks > params.index_hi_ticks {
         return Ok(LiquidationPriceResult::InvalidParameters(
             "index_lo_ticks must be <= index_hi_ticks",
