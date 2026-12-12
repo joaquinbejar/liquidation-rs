@@ -347,7 +347,7 @@ where
             evals_used: 0,
         });
     }
-    let (init_im, init_mm) = if snapshot.marks_known {
+    let (init_im, init_mm) = if snapshot.marks_known && target != CloseoutTarget::Flat {
         model.margin_for(positions)?
     } else {
         (0_i128, 0_i128)
@@ -1200,7 +1200,7 @@ where
     }
 
     init_depth_cursors(scratch);
-    let additive = model.is_additive_per_position();
+    let additive = target != CloseoutTarget::Flat && model.is_additive_per_position();
     let mut running_im = init_im;
     let mut running_mm = init_mm;
 

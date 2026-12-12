@@ -97,6 +97,35 @@ impl MarginModel for OptionMonotoneModel {
     }
 }
 
+struct QuadraticPortfolioMarginModel {
+    inner: PerPositionLinearModel,
+    margin_for_calls: std::cell::Cell<u64>,
+}
+
+impl MarginModel for QuadraticPortfolioMarginModel {
+    fn margin_for(&self, positions: &[PositionSnapshot]) -> Result<(i128, i128), LiquidationError> {
+        self.margin_for_calls
+            .set(self.margin_for_calls.get().wrapping_add(1));
+        let mut cross = 0_i128;
+        for a in positions {
+            let qa = i128::from(a.quantity_lots);
+            for b in positions {
+                cross = cross.wrapping_add(qa.wrapping_mul(i128::from(b.quantity_lots)));
+            }
+        }
+        let _ = black_box(cross);
+        self.inner.margin_for(positions)
+    }
+
+    fn profile(&self, instrument_id: u64) -> InstrumentMarginProfile {
+        self.inner.profile(instrument_id)
+    }
+
+    fn monotone_domain(&self, ctx: &PredicateContext<'_>) -> MonotonicityGuarantee {
+        self.inner.monotone_domain(ctx)
+    }
+}
+
 const SPLITMIX_C0: u64 = 0x9e37_79b9_7f4a_7c15;
 const SPLITMIX_M1: u64 = 0xbf58_476d_1ce4_e5b9;
 const SPLITMIX_M2: u64 = 0x94d0_49bb_1331_11eb;
@@ -3842,6 +3871,147 @@ fn main() {
                         &pr_model,
                         &pr_book,
                         &mut prefix_scratch,
+                    )
+                    .unwrap(),
+                );
+            }));
+        }
+    }
+
+    // #139: Flat target skips unused initial/additive O(N^2) margin valuation on 64 positions.
+    {
+        const N: usize = 64;
+        let q_model = QuadraticPortfolioMarginModel {
+            inner: PerPositionLinearModel::new(
+                [],
+                LinearInstrumentRates {
+                    im_rate_num: 10,
+                    mm_rate_num: 5,
+                    rate_den: 100,
+                },
+            )
+            .unwrap(),
+            margin_for_calls: std::cell::Cell::new(0),
+        };
+        let q_levels = [LiquidityLevel {
+            price_ticks: 100,
+            qty_lots: 10,
+        }];
+        let q_book = SliceBook { levels: &q_levels };
+        let q_positions: Vec<PositionSnapshot> = (1..=N as u64)
+            .map(|id| PositionSnapshot {
+                instrument_id: id,
+                quantity_lots: 10,
+                mark_price_ticks: 100,
+                index_price_ticks: 100,
+                tick_size: 1,
+                contract_num: 1,
+                contract_den: 1,
+                lot_size: 1,
+                initial_margin: 100,
+                maintenance_margin: 50,
+                estimated_cash_release_per_lot: 0,
+                delta_notional: 1_000,
+                estimated_slippage_bps: 10,
+            })
+            .collect();
+        let total_mm = (N as i128) * 50;
+        let total_im = (N as i128) * 100;
+        let q_snap = AccountSnapshot::new(100_000, total_mm / 2, total_mm / 2, total_im, total_mm);
+        let q_base_cfg = CloseoutConfig {
+            policy: CloseoutPolicy::FullFlatten,
+            reference_mode: ReferencePriceMode::Mark,
+            max_slippage_num: 5,
+            max_slippage_den: 100,
+            max_levels: 64,
+            taker_fee_num: 0,
+            taker_fee_den: 1,
+            max_search_evals: 64,
+            allow_non_monotone_fallback: true,
+            tif: CloseTimeInForce::Ioc,
+        };
+        let mut q_scratch = LiquidationScratch::with_capacity(N, N * 2, 4);
+
+        for (label, policy, expect_zero_margin_calls) in [
+            (
+                "flat_full_flatten_64pos_nontrivial_margin",
+                CloseoutPolicy::FullFlatten,
+                true,
+            ),
+            (
+                "flat_stepped_sweep_64pos_nontrivial_margin",
+                CloseoutPolicy::SteppedBookSweep {
+                    ordering: CloseoutOrdering::LargestMaintenance,
+                    target: CloseoutTarget::Flat,
+                },
+                true,
+            ),
+            (
+                "flat_pro_rata_64pos_nontrivial_margin",
+                CloseoutPolicy::ProRataPortfolio {
+                    target: CloseoutTarget::Flat,
+                    non_monotone_grid_steps: 4,
+                },
+                true,
+            ),
+            (
+                "maint_stepped_sweep_64pos_nontrivial_margin",
+                CloseoutPolicy::SteppedBookSweep {
+                    ordering: CloseoutOrdering::LargestMaintenance,
+                    target: CloseoutTarget::Maintenance,
+                },
+                false,
+            ),
+            (
+                "maint_pro_rata_64pos_nontrivial_margin",
+                CloseoutPolicy::ProRataPortfolio {
+                    target: CloseoutTarget::Maintenance,
+                    non_monotone_grid_steps: 4,
+                },
+                false,
+            ),
+        ] {
+            let q_cfg = CloseoutConfig {
+                policy,
+                ..q_base_cfg
+            };
+            q_model.margin_for_calls.set(0);
+            let plan = plan_closeout_with_scratch(
+                1,
+                7,
+                1,
+                0,
+                &q_snap,
+                None,
+                &q_positions,
+                &[],
+                &q_cfg,
+                &q_model,
+                &q_book,
+                &mut q_scratch,
+            )
+            .unwrap();
+            assert_eq!(plan.outcome, CloseoutOutcome::TargetMet, "{label}");
+            if expect_zero_margin_calls {
+                assert_eq!(q_model.margin_for_calls.get(), 0, "{label}");
+            } else {
+                assert!(q_model.margin_for_calls.get() >= 1, "{label}");
+            }
+            rows.push(measure(label, 1, 8, 1_000, || {
+                let _ = black_box(
+                    plan_closeout_with_scratch(
+                        1,
+                        7,
+                        1,
+                        0,
+                        black_box(&q_snap),
+                        None,
+                        black_box(&q_positions),
+                        &[],
+                        black_box(&q_cfg),
+                        &q_model,
+                        &q_book,
+                        &mut q_scratch,
                     )
                     .unwrap(),
                 );

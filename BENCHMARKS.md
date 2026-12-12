@@ -88,6 +88,11 @@ make alloc-test
 | `cascade_full_replenish_deep_then_shallow_10000` | 1 | 40042.00 | 40375.00 | 41375.00 | 46708.00 | 40105.02 | 0.02 M ops/s |
 | `cascade_interior_zero_levels_0` | 1 | 4916.00 | 5042.00 | 5250.00 | 5333.00 | 4921.66 | 0.20 M ops/s |
 | `cascade_interior_zero_levels_10000` | 1 | 7333.00 | 7584.00 | 11292.00 | 14917.00 | 7416.05 | 0.13 M ops/s |
+| `flat_full_flatten_64pos_nontrivial_margin` | 8 | 2432.25 | 2838.50 | 3125.00 | 4036.50 | 2480.17 | 0.40 M ops/s |
+| `flat_stepped_sweep_64pos_nontrivial_margin` | 8 | 2630.25 | 3046.88 | 3296.88 | 3750.00 | 2676.15 | 0.37 M ops/s |
+| `flat_pro_rata_64pos_nontrivial_margin` | 8 | 2630.12 | 2755.12 | 3312.50 | 4197.88 | 2651.63 | 0.38 M ops/s |
+| `maint_stepped_sweep_64pos_nontrivial_margin` | 8 | 42479.12 | 44192.75 | 46932.25 | 63343.75 | 42720.69 | 0.02 M ops/s |
+| `maint_pro_rata_64pos_nontrivial_margin` | 8 | 8859.38 | 13593.75 | 20505.12 | 147781.25 | 9780.96 | 0.10 M ops/s |
 
 ### Criterion Microbenchmarks (`core_bench`, `v0.4.0`, `R20` (`#122`/`#123`/`#124`) closeout rows refreshed, `Apple M5 Max`, `--all-features`)
 
@@ -153,6 +158,11 @@ make alloc-test
 | `waterfall_long_interval_nonmonotone` | **490.98 ns** | `[488.32 ns, 493.72 ns]` |
 | `waterfall_credited_collateral_10lvl` | **289.18 ns** | `[287.59 ns, 290.79 ns]` |
 | `waterfall_credited_collateral_10lvl_distinct_prices` | **292.38 ns** | `[290.79 ns, 294.02 ns]` |
+| `flat_full_flatten_64pos_nontrivial_margin` | **2.5107 µs** | `[2.4928 µs, 2.5306 µs]` |
+| `flat_stepped_sweep_64pos_nontrivial_margin` | **2.7174 µs** | `[2.7010 µs, 2.7375 µs]` |
+| `flat_pro_rata_64pos_nontrivial_margin` | **3.0333 µs** | `[2.9897 µs, 3.0818 µs]` |
+| `maint_stepped_sweep_64pos_nontrivial_margin` | **55.125 µs** | `[52.775 µs, 58.297 µs]` |
+| `maint_pro_rata_64pos_nontrivial_margin` | **10.284 µs** | `[10.006 µs, 10.629 µs]` |
 
 ### `ProRataPortfolio` Depth Snapshot & Prefix Scaling (`#85`, `#93`, `Apple M5 Max`, `--all-features`)
 
@@ -178,6 +188,24 @@ cargo bench --all-features --bench core_bench -- pro_rata
 | `pro_rata_portfolio_flat_r128_l256_all_equal` | 128 | 256 | 4 | 5135.50 | 5270.75 | 5354.25 | 5158.52 | 0.19 M ops/s | **5.0814 µs** | `[5.0749 µs, 5.0893 µs]` | 256 | 512 | 8,192 |
 | `pro_rata_portfolio_flat_r128_l256_alternating` | 128 | 256 | 4 | 5229.25 | 5385.50 | 5479.25 | 5249.43 | 0.19 M ops/s | **5.1735 µs** | `[5.1688 µs, 5.1782 µs]` | 256 | 512 | 8,192 |
 | `pro_rata_portfolio_flat_r128_l256_distinct` | 128 | 256 | 4 | 6937.50 | 6979.25 | 7177.25 | 6942.24 | 0.14 M ops/s | **6.8094 µs** | `[6.7892 µs, 6.8309 µs]` | 256 | 512 | 8,192 |
+
+### `CloseoutTarget::Flat` Zero-Margin-Valuation Comparison (`#139`, 64 Positions, `O(N^2)` Portfolio Margin Callback)
+
+`FullFlatten`, `SteppedBookSweep { target: Flat }`, and `ProRataPortfolio { target: Flat }` skip both the initial `MarginModel::margin_for(positions)` valuation and `MarginModel::is_additive_per_position()`, making **0** margin-model calls across 64 positions under a quadratic `O(N^2)` `QuadraticPortfolioMarginModel`, vs `Maintenance` baselines that evaluate the portfolio margin model (`>= 1` `margin_for` call):
+
+Reproduction:
+```sh
+cargo bench --all-features --bench throughput_bench -- 64pos_nontrivial_margin
+cargo bench --all-features --bench core_bench -- 64pos_nontrivial_margin
+```
+
+| Benchmark | `margin_for` Calls | `throughput_bench` Batch | Batch p50 (ns) | Batch p95 (ns) | Batch p99 (ns) | Mean (ns) | Throughput | Criterion Point Estimate | Criterion 95% CI |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `flat_full_flatten_64pos_nontrivial_margin` | 0 | 8 | 2432.25 | 2838.50 | 3125.00 | 2480.17 | 0.40 M ops/s | **2.5107 µs** | `[2.4928 µs, 2.5306 µs]` |
+| `flat_stepped_sweep_64pos_nontrivial_margin` | 0 | 8 | 2630.25 | 3046.88 | 3296.88 | 2676.15 | 0.37 M ops/s | **2.7174 µs** | `[2.7010 µs, 2.7375 µs]` |
+| `flat_pro_rata_64pos_nontrivial_margin` | 0 | 8 | 2630.12 | 2755.12 | 3312.50 | 2651.63 | 0.38 M ops/s | **3.0333 µs** | `[2.9897 µs, 3.0818 µs]` |
+| `maint_stepped_sweep_64pos_nontrivial_margin` | >= 1 | 8 | 42479.12 | 44192.75 | 46932.25 | 42720.69 | 0.02 M ops/s | **55.125 µs** | `[52.775 µs, 58.297 µs]` |
+| `maint_pro_rata_64pos_nontrivial_margin` | >= 1 | 8 | 8859.38 | 13593.75 | 20505.12 | 9780.96 | 0.10 M ops/s | **10.284 µs** | `[10.006 µs, 10.629 µs]` |
 
 ## Baseline Comparison vs Design Targets
 
