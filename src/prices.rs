@@ -389,6 +389,12 @@ pub fn inverse_liquidation_price(
 /// [`MarginModel::monotone_domain`] returns [`MonotonicityGuarantee::NotGuaranteed`] return
 /// [`LiquidationPriceResult::UnsupportedNonMonotone`] immediately without bisecting.
 ///
+/// Aligns `[index_lo_ticks, index_hi_ticks]` **inward** to multiples of `tick_size` so only
+/// executable grid points within the caller's interval are queried. If no multiple of
+/// `tick_size` lies within `[index_lo_ticks, index_hi_ticks]`, returns
+/// [`LiquidationPriceResult::NoCrossingProven`] immediately without invoking
+/// `is_underwater_at_index`.
+///
 /// # Errors
 /// Propagates typed [`LiquidationError`] from `is_underwater_at_index` (never masked as `BudgetExhausted`).
 pub fn option_liquidation_price<M, F>(
@@ -440,9 +446,22 @@ where
         return Ok(LiquidationPriceResult::UnsupportedNonMonotone);
     }
 
-    let lo = params.index_lo_ticks;
-    let span = params.index_hi_ticks - lo;
-    let steps = span / params.tick_size;
+    let tick = params.tick_size;
+    let rem_lo = params.index_lo_ticks % tick;
+    let aligned_lo = if rem_lo == 0 {
+        params.index_lo_ticks
+    } else {
+        let Some(v) = params.index_lo_ticks.checked_add(tick - rem_lo) else {
+            return Ok(LiquidationPriceResult::NoCrossingProven);
+        };
+        v
+    };
+    let aligned_hi = params.index_hi_ticks - (params.index_hi_ticks % tick);
+    if aligned_lo > aligned_hi {
+        return Ok(LiquidationPriceResult::NoCrossingProven);
+    }
+    let lo = aligned_lo;
+    let steps = (aligned_hi - aligned_lo) / tick;
 
     let mut evals = 0_u32;
     let mut eval = |tick_idx: u128| -> Result<Option<bool>, LiquidationError> {
