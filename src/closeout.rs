@@ -5373,6 +5373,23 @@ fn exact_next_cure_in_pnl_block_with_state(
             return EuclidBlockStep::Exact(k_pnl);
         }
         if !state.valid && *evals_used >= eval_limit {
+            if range_cannot_cure(
+                k + 1,
+                block_end,
+                q,
+                dir,
+                is_sell,
+                e_u256,
+                a,
+                c_d,
+                r_n,
+                r_d,
+                f_n,
+                f_d,
+                target_u,
+            ) {
+                return EuclidBlockStep::Exact(k_pnl);
+            }
             return EuclidBlockStep::LowerBound(k + 1);
         }
 
@@ -5508,13 +5525,30 @@ fn exact_next_cure_in_pnl_block_with_state(
             }
         } else {
             if *evals_used >= eval_limit {
+                if range_cannot_cure(
+                    k + 1,
+                    block_end,
+                    q,
+                    dir,
+                    is_sell,
+                    e_u256,
+                    a,
+                    c_d,
+                    r_n,
+                    r_d,
+                    f_n,
+                    f_d,
+                    target_u,
+                ) {
+                    if state.valid {
+                        state.valid = false;
+                    }
+                    return EuclidBlockStep::Exact(k_pnl);
+                }
                 return EuclidBlockStep::LowerBound(k + 1);
             }
             let remaining_span = u128::from(block_end - k);
-            if remaining_span <= 8
-                || (remaining_span <= SHORT_SPAN_LINEAR_LIMIT
-                    && total_exact_entries > EAGER_EXACT_Y_QUERIES)
-            {
+            if remaining_span <= 8 {
                 let prob_ctx = make_prob_ctx!();
                 st_escalated = false;
                 st_has_superset = false;
