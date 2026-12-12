@@ -610,10 +610,12 @@ fn brute_force_waterfall(
             };
 
             let mut k_chosen = k_cash.max(k_mm);
-            if mm_reached && k_cash > k_mm && eval(k_chosen).1 < rem_mm {
-                if let Some(k_step) = ((k_chosen + 1)..=k_max).find(|&k| eval(k).1 >= rem_mm) {
-                    k_chosen = k_step;
-                }
+            if mm_reached
+                && k_cash > k_mm
+                && eval(k_chosen).1 < rem_mm
+                && let Some(k_step) = ((k_chosen + 1)..=k_max).find(|&k| eval(k).1 >= rem_mm)
+            {
+                k_chosen = k_step;
             }
 
             let close_lots = k_chosen * entry.lot_size;

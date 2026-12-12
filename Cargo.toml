@@ -2,7 +2,7 @@
 name = "liquidation-rs"
 version = "0.4.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 authors = ["Joaquin Bejar <jb@taunais.com>"]
 description = "Deterministic, sans-I/O liquidation, insurance fund, and auto-deleveraging (ADL) engine for exchanges and trading systems"

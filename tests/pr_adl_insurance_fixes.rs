@@ -594,7 +594,7 @@ fn issue_9_12_13_adl_randomized_conservation_and_zero_sum() {
         let mut cand_store: Vec<Vec<CounterpartyCandidate>> = Vec::new();
         let mut meta = Vec::new();
         for i in 0..n_instr {
-            let long = rng.next() % 2 == 0;
+            let long = rng.next().is_multiple_of(2);
             let qty = rng.range(1, 50) as i64;
             let n_c = rng.range(0, 6);
             let mut cs = Vec::new();
@@ -609,8 +609,8 @@ fn issue_9_12_13_adl_randomized_conservation_and_zero_sum() {
                     collateral_quanta: i128::from(rng.range(0, 100_000)),
                     equity_quanta: 0,
                     margin_quanta: 0,
-                    in_liquidation: rng.next() % 4 == 0,
-                    shortfall_x_quanta: if rng.next() % 4 == 0 { 5 } else { 0 },
+                    in_liquidation: rng.next().is_multiple_of(4),
+                    shortfall_x_quanta: if rng.next().is_multiple_of(4) { 5 } else { 0 },
                 });
             }
             cand_store.push(cs);
@@ -621,7 +621,7 @@ fn issue_9_12_13_adl_randomized_conservation_and_zero_sum() {
                 rng.range(1, 5),
                 i128::from(rng.range(1, 9)),
                 [1_i128, 10, 1_000, 7][rng.range(0, 3) as usize],
-                rng.next() % 3 == 0,
+                rng.next().is_multiple_of(3),
             ));
         }
         let inputs: Vec<AdlInstrumentInput<'_>> = meta

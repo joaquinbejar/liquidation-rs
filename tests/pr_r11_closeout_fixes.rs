@@ -1059,7 +1059,7 @@ fn issue_94_e1_randomized_differential_no_false_targetmet_and_no_unused_budget_o
             (13, 1_000),
             (3, 100),
         ][(rng.next() % 8) as usize];
-        let im_num = if rng.next() % 3 == 0 {
+        let im_num = if rng.next().is_multiple_of(3) {
             mm_num
         } else {
             mm_num * 2
@@ -1090,7 +1090,7 @@ fn issue_94_e1_randomized_differential_no_false_targetmet_and_no_unused_budget_o
         for _ in 0..nrows {
             let (id, mark, lot, cn, cd) = inst[(rng.next() % 2) as usize];
             let long = (rng.next() & 1) == 0;
-            let qty = if rng.next() % 8 == 0 {
+            let qty = if rng.next().is_multiple_of(8) {
                 rng.range(1, 6)
             } else {
                 rng.range(30, 3_000)
@@ -1151,7 +1151,7 @@ fn issue_94_e1_randomized_differential_no_false_targetmet_and_no_unused_budget_o
         }
         let book = MapBook { sell, buy };
         let (im0, mm0) = m.margin_for(&positions).unwrap();
-        let target = if rng.next() % 3 == 0 {
+        let target = if rng.next().is_multiple_of(3) {
             CloseoutTarget::Initial
         } else {
             CloseoutTarget::Maintenance
@@ -5850,7 +5850,7 @@ fn issue_130_r16_budget_independent_escalation_and_dense_fuzz() {
                 unit * rng.range(1, 3_000) as u128 + 1
             }
         };
-        let long = rng.next() % 2 == 0;
+        let long = rng.next().is_multiple_of(2);
         let fav: i128 = match rng.next() % 10 {
             0..=4 => rng.range(1, 3) as i128,
             5 => rng.range(1, 40) as i128,
@@ -6212,7 +6212,7 @@ fn issue_130_r16_budget_independent_escalation_and_dense_fuzz() {
         let cn = [1_i128, 1, 3][(fuzz_rng.next() % 3) as usize];
         let lot = [1_u64, 1, 3][(fuzz_rng.next() % 3) as usize];
         let mark = fuzz_rng.range(200, 200_000) as u128;
-        let long = fuzz_rng.next() % 2 == 0;
+        let long = fuzz_rng.next().is_multiple_of(2);
         let diff: i128 = match fuzz_rng.next() % 5 {
             0 => 0,
             1..=3 => fuzz_rng.range(1, 5) as i128,
@@ -6501,7 +6501,7 @@ fn issue_136_r17b_1_small_budget_exactness_and_zero_room_prune() {
         let cn = [1_i128, 1, 3, 7][(rng.next() % 4) as usize];
         let lot = [1_u64, 1, 3][(rng.next() % 3) as usize];
         let mark = rng.range(300, 300_000) as u128;
-        let long = rng.next() % 2 == 0;
+        let long = rng.next().is_multiple_of(2);
         let qty = rng.range(300, 30_000) as i64;
         let n_levels = [1_usize, 1, 2, 3][(rng.next() % 4) as usize];
 

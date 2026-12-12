@@ -369,7 +369,7 @@ fn issue_21_u256_div_knuth_d_adversarial_and_fuzz_bit_exact() {
     for _ in 0..200_000 {
         let n = U256 {
             lo: rng.u128(),
-            hi: if rng.next() % 5 == 0 {
+            hi: if rng.next().is_multiple_of(5) {
                 0
             } else {
                 rng.u128() >> rng.range(0, 127)
@@ -377,7 +377,7 @@ fn issue_21_u256_div_knuth_d_adversarial_and_fuzz_bit_exact() {
         };
         let d = U256 {
             lo: rng.u128() >> rng.range(0, 127),
-            hi: if rng.next() % 2 == 0 {
+            hi: if rng.next().is_multiple_of(2) {
                 0
             } else {
                 rng.u128() >> rng.range(0, 127)
