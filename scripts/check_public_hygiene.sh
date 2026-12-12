@@ -8,6 +8,8 @@ set -euo pipefail
 # 3. Scan staged index blobs, tracked working-tree files, and untracked non-ignored
 #    files for private planning paths or internal decision note references.
 
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
 git rev-parse --is-inside-work-tree >/dev/null
 
 PAT_PRIVATE_PATH='(^|/)\.(docs|doc|issues)(/|$)'
@@ -22,7 +24,7 @@ tmp_untracked="$(mktemp)"
 trap 'rm -f "$tmp_tracked" "$tmp_staged" "$tmp_untracked"' EXIT
 
 git ls-files -z > "$tmp_tracked"
-git diff --cached --name-only -z > "$tmp_staged"
+git diff --cached --diff-filter=d --name-only -z > "$tmp_staged"
 git ls-files -z --others --exclude-standard > "$tmp_untracked"
 
 check_paths() {
@@ -49,12 +51,12 @@ scan_worktree_list() {
             continue
         fi
         set +e
-        grep -nIE "${PAT_PRIVATE_TEXT}|${PAT_DECISIONS}" "$file" >/dev/null 2>&1
+        grep -nIE "${PAT_PRIVATE_TEXT}|${PAT_DECISIONS}" "./$file" >/dev/null 2>&1
         rc=$?
         set -e
         if [ "$rc" -eq 0 ]; then
             echo "ERROR: private reference detected in $label file $file:" >&2
-            grep -nIE "${PAT_PRIVATE_TEXT}|${PAT_DECISIONS}" "$file" >&2
+            grep -nIE "${PAT_PRIVATE_TEXT}|${PAT_DECISIONS}" "./$file" >&2
             status=1
         elif [ "$rc" -gt 1 ]; then
             echo "ERROR: grep failed scanning $label file $file (exit $rc)" >&2

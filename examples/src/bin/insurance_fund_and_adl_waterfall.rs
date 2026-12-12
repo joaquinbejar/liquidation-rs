@@ -75,12 +75,45 @@ fn main() -> Result<(), LiquidationError> {
     assert_eq!(adl_plan.record.y_prime, 300);
     assert_eq!(adl_plan.record.actual_assigned, 300);
 
-    // 3. Draw remaining 500 from insurance fund and resolve episode.
-    let (draw, _intent) = fund.apply_draw(99, 500, 1);
+    // 3. Host confirms ADL settlement on the ledger before drawing insurance.
+    let mut confirmed_equity: i128 = -800;
+    let mut confirmed_position_lots: i64 = bankrupt_positions[0].quantity_lots;
+    for intent in &scratch.intents_buf[..adl_plan.intents_count] {
+        match *intent {
+            LiquidationIntent::ExecuteAdlClose {
+                qty_lots,
+                bankrupt_cash_quanta,
+                ..
+            } => {
+                // Closing `qty_lots` of the bankrupt long position replaces its mark value
+                // (`qty_lots * mark_price`) with the settled `bankrupt_cash_quanta`.
+                let closed_mark_value = i128::from(qty_lots)
+                    * i128::try_from(bankrupt_positions[0].mark_price_ticks)
+                        .map_err(|_| LiquidationError::ArithmeticOverflow)?;
+                confirmed_equity += bankrupt_cash_quanta - closed_mark_value;
+                confirmed_position_lots -=
+                    i64::try_from(qty_lots).map_err(|_| LiquidationError::ArithmeticOverflow)?;
+            }
+            LiquidationIntent::CcpAdlTopUp { amount, .. } => {
+                confirmed_equity += amount;
+            }
+            _ => {}
+        }
+    }
+    let confirmed_shortfall = (-confirmed_equity).max(0);
+    assert_eq!(confirmed_shortfall, 500);
+    assert_eq!(confirmed_position_lots, 0);
+
+    let (draw, _intent) = fund.apply_draw(99, confirmed_shortfall, 1);
     assert_eq!(draw.drawn, 500);
     assert_eq!(draw.remaining_shortfall, 0);
+    let close_outcome = if confirmed_position_lots == 0 && draw.remaining_shortfall == 0 {
+        CloseOutcome::FlatCovered
+    } else {
+        CloseOutcome::Uncovered
+    };
     assert_eq!(
-        tracker.on_deficit_resolved(CloseOutcome::FlatCovered),
+        tracker.on_deficit_resolved(close_outcome),
         XynthexOutcome::ClosedCovered
     );
 

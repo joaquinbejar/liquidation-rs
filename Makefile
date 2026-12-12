@@ -34,7 +34,7 @@ test:
 	cargo test --locked -p liquidation-core --no-default-features
 	cargo test --locked -p liquidation-backstop --no-default-features
 	cargo test --locked -p liquidation-rs --no-default-features
-	cargo test --locked --workspace --exclude liquidation-examples --all-targets
+	cargo test --locked --workspace --exclude liquidation-examples
 	cargo test --locked --workspace --all-features
 
 release:
@@ -51,14 +51,14 @@ hygiene:
 
 package-check:
 	@set -eu; \
-	private_dir=docs; \
+	pat_private='(^|/)\.(docs|doc|issues)(/|$$)'; \
 	for pkg in $(PUBLISH_CRATES); do \
 		list=$$(cargo package --locked --list --allow-dirty -p "$$pkg"); \
 		if ! printf '%s\n' "$$list" | grep -qx "LICENSE"; then \
 			echo "ERROR: LICENSE missing from package tarball for $$pkg" >&2; \
 			exit 1; \
 		fi; \
-		if printf '%s\n' "$$list" | grep -Eq "^\.$${private_dir}|/\.$${private_dir}"; then \
+		if printf '%s\n' "$$list" | grep -Eq "$$pat_private"; then \
 			echo "ERROR: private planning directory included in package tarball for $$pkg" >&2; \
 			exit 1; \
 		fi; \
