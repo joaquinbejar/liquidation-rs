@@ -140,16 +140,14 @@ proptest! {
         let plan = plan_closeout_with_scratch(
             1, 1, 1, 0, &snap, None, &[pos], &[], &cfg, &model, &book, &mut scratch,
         ).unwrap();
-        if plan.outcome == CloseoutOutcome::TargetMet && scratch.intents_buf.len() == 1 {
-            if let LiquidationIntent::SubmitCloseOrder { qty_lots, .. } = scratch.intents_buf[0] {
-                if qty_lots > 1 {
+        if plan.outcome == CloseoutOutcome::TargetMet && scratch.intents_buf.len() == 1
+            && let LiquidationIntent::SubmitCloseOrder { qty_lots, .. } = scratch.intents_buf[0]
+                && qty_lots > 1 {
                     let mut p_less = pos;
                     p_less.quantity_lots = qty - (qty_lots as i64 - 1);
                     let (_, new_mm) = model.margin_for(&[p_less]).unwrap();
                     prop_assert!(col < new_mm);
                 }
-            }
-        }
     }
 
     #[test]

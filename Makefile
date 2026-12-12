@@ -1,4 +1,6 @@
-.PHONY: fmt clippy test alloc-test doc bench throughput pre-push
+.PHONY: fmt clippy test alloc-test doc bench throughput msrv pre-push
+
+MSRV ?= 1.88.0
 
 fmt:
 	cargo fmt --check
@@ -23,6 +25,10 @@ bench:
 throughput:
 	cargo bench --bench throughput_bench
 
-pre-push: fmt clippy test alloc-test doc
+msrv:
+	cargo +$(MSRV) check --lib --locked
+	cargo +$(MSRV) check --lib --all-features --locked
+
+pre-push: fmt clippy msrv test alloc-test doc
 	cargo bench --no-run
 	cargo bench --all-features --no-run

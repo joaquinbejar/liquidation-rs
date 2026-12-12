@@ -1364,7 +1364,7 @@ fn issue_4_and_8_n8_multi_position_differential_vs_brute_force() {
         let mut buy = Vec::new();
         for i in 0..npos {
             let mark = rng.range(50, 500) as u128;
-            let qty = rng.irange(1, 120) * if rng.next() % 3 == 0 { -1 } else { 1 };
+            let qty = rng.irange(1, 120) * if rng.next().is_multiple_of(3) { -1 } else { 1 };
             let (cn, cd) = [(1, 1), (1, 3), (3, 2), (7, 100)][(rng.next() % 4) as usize];
             let p = PositionSnapshot {
                 instrument_id: 10 + i as u64,
@@ -1399,7 +1399,7 @@ fn issue_4_and_8_n8_multi_position_differential_vs_brute_force() {
             positions.push(p);
         }
         let book = Book { sell, buy };
-        let target = if rng.next() % 3 == 0 {
+        let target = if rng.next().is_multiple_of(3) {
             CloseoutTarget::Initial
         } else {
             CloseoutTarget::Maintenance

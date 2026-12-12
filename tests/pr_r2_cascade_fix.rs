@@ -706,7 +706,7 @@ fn issue_33_randomized_differential_500_cases_bit_identical() {
         let n_accts = ((rng.next() % 80) + 1) as usize;
         let p0 = rng.range_f64(10.0, 500.0);
         let shock = rng.range_f64(-0.45, 0.45);
-        let gamma = if rng.next() % 5 == 0 {
+        let gamma = if rng.next().is_multiple_of(5) {
             0.0
         } else {
             rng.range_f64(0.0001, 0.05)
@@ -733,7 +733,7 @@ fn issue_33_randomized_differential_500_cases_bit_identical() {
                 let im_rate = mm_rate + rng.range_f64(0.01, 0.20);
                 // Mix deeply underwater, borderline (1e-7 around trigger), and healthy accounts.
                 let abs_q = qty.abs();
-                let cash = if rng.next() % 4 == 0 && abs_q > 0.0 {
+                let cash = if rng.next().is_multiple_of(4) && abs_q > 0.0 {
                     let shocked = p0 * (1.0 + shock);
                     let jitter = rng.range_f64(-2.0e-6, 2.0e-6);
                     abs_q * shocked * mm_rate - qty * (shocked - entry) + jitter
@@ -772,7 +772,7 @@ fn issue_33_randomized_differential_500_cases_bit_identical() {
             ask_levels,
             tick_scale: p0 / 1000.0,
             lot_scale: rng.range_f64(0.5, 2.0),
-            replenishment_rate: if rng.next() % 3 == 0 {
+            replenishment_rate: if rng.next().is_multiple_of(3) {
                 0.0
             } else {
                 rng.range_f64(0.05, 1.0)

@@ -152,7 +152,7 @@ liquidation-rs = { version = "0.4", features = ["serde", "analytics"] }
 
 ## Status
 
-`liquidation-rs` is currently at **`v0.4.0`** (Rust Edition **2024**, MSRV **`1.85`**). The core crate enforces `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and `[lints.clippy] float_arithmetic = "deny"` (with `#[allow(clippy::float_arithmetic)]` confined strictly to `src/analytics/` using `libm` and zero `f64::mul_add`), uses zero `HashMap`/`HashSet`, and passes unit, property, acceptance, doc-warning, and zero-allocation (`alloc-tests`) verification gates.
+`liquidation-rs` is currently at **`v0.4.0`** (Rust Edition **2024**, MSRV **`1.88`**). The core crate enforces `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and `[lints.clippy] float_arithmetic = "deny"` (with `#[allow(clippy::float_arithmetic)]` confined strictly to `src/analytics/` using `libm` and zero `f64::mul_add`), uses zero `HashMap`/`HashSet`, and passes unit, property, acceptance, doc-warning, and zero-allocation (`alloc-tests`) verification gates.
 
 ## Quick Start
 

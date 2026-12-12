@@ -703,7 +703,7 @@ fn issue_33_r3_p2_randomized_dust_and_band_1000_cases_bit_identical() {
         let p0 = rng.range_f64(5.0, 400.0);
         let shock = rng.range_f64(-0.60, 0.60);
         let shocked = (p0 * (1.0 + shock)).max(p0 * 1.0e-6);
-        let gamma = if rng.next() % 6 == 0 {
+        let gamma = if rng.next().is_multiple_of(6) {
             0.0
         } else {
             rng.range_f64(0.0001, 0.25)
@@ -776,7 +776,7 @@ fn issue_33_r3_p2_randomized_dust_and_band_1000_cases_bit_identical() {
             ask_levels,
             tick_scale: p0 / 1000.0,
             lot_scale: rng.range_f64(0.5, 2.0),
-            replenishment_rate: if rng.next() % 3 == 0 {
+            replenishment_rate: if rng.next().is_multiple_of(3) {
                 0.0
             } else {
                 rng.range_f64(0.05, 1.0)
