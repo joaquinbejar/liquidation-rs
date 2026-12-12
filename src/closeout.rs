@@ -3933,7 +3933,7 @@ fn resume_euclid_state(
     let remaining_span = u128::from(lv.chunk_search_hi - active_lo).saturating_add(1);
 
     if lv.escalated {
-        let (rem_entries, cur_chunk_entries) = if euclid_queries.is_empty() {
+        let rem_entries = if euclid_queries.is_empty() {
             count_alive_entries_from(
                 ctx.specs,
                 lv.chunk_idx,
@@ -3942,6 +3942,7 @@ fn resume_euclid_state(
                 ctx.d_raw,
                 MAX_EXACT_Y_QUERIES,
             )
+            .0
         } else {
             let cur_uncached = count_uncached_queries(
                 euclid_queries,
@@ -3964,7 +3965,7 @@ fn resume_euclid_state(
             } else {
                 0
             };
-            (cur_uncached.saturating_add(later), 0)
+            cur_uncached.saturating_add(later)
         };
 
         if remaining_span <= 8
@@ -3983,55 +3984,7 @@ fn resume_euclid_state(
             ));
         }
 
-        let cur_chunk_evals = cur_chunk_entries.div_ceil(u128::from(EUCLID_OPS_PER_EVAL_CONST));
-        let rem_room = u128::from(eval_limit.saturating_sub(*evals_used));
-        if lv.total_chunks > 1 && euclid_queries.is_empty() && rem_room < cur_chunk_evals {
-            if ctx.total_exact_entries > EAGER_EXACT_Y_QUERIES
-                && let Some((m_mod, step_z, has_superset)) = build_z_lift(
-                    ctx.specs,
-                    ctx.e_u256,
-                    ctx.rn_red,
-                    ctx.c_d,
-                    ctx.d_raw,
-                    MAX_Z_LIFT_QUERIES,
-                    euclid_queries,
-                )
-            {
-                lv.escalated = false;
-                lv.has_superset = has_superset;
-                lv.total_chunks = 1;
-                lv.chunk_idx = 0;
-                lv.cur_lo = active_lo;
-                lv.borrow_lo = active_lo;
-                lv.chunk_search_lo = active_lo;
-                lv.z_rejects = 0;
-                lv.m_mod = m_mod;
-                lv.step_w = 0;
-                lv.step_z = step_z;
-            } else {
-                return Err(write_euclid_state_and_pause(
-                    state,
-                    ctx.dir_code,
-                    ctx.c_pnl,
-                    ctx.target_u,
-                    ctx.block_end,
-                    lv.escalated,
-                    lv.has_superset,
-                    lv.z_rejects,
-                    lv.chunk_idx,
-                    lv.total_chunks,
-                    active_lo,
-                    lv.chunk_search_hi,
-                    lv.chunk_best_cure,
-                    active_lo,
-                    active_lo,
-                    lv.m_mod,
-                    lv.step_w,
-                    lv.step_z,
-                    ctx.k_pnl,
-                ));
-            }
-        } else if euclid_queries.is_empty() {
+        if euclid_queries.is_empty() {
             let Some((_, _, inv_rn)) = compute_ylift_params(
                 ctx.expanded_x_total,
                 ctx.c_d,
@@ -4291,6 +4244,35 @@ fn advance_euclid_chunk(
     euclid_queries: &mut Vec<EuclidQueryEntry>,
     state: &mut EuclidBlockState,
 ) -> Option<EuclidBlockStep> {
+    let span = u128::from(lv.chunk_search_hi.saturating_sub(lv.chunk_search_lo)).saturating_add(1);
+    if lv.escalated
+        && lv.chunk_idx == 0
+        && lv.total_chunks > 1
+        && lv.chunk_best_cure == Some(ctx.block_end)
+        && u128::from(lv.z_rejects) < ctx.total_exact_entries
+        && span <= ctx.total_exact_entries.saturating_mul(64)
+        && ctx.total_exact_entries > EAGER_EXACT_Y_QUERIES
+        && let Some((m_mod, step_z, has_superset)) = build_z_lift(
+            ctx.specs,
+            ctx.e_u256,
+            ctx.rn_red,
+            ctx.c_d,
+            ctx.d_raw,
+            MAX_Z_LIFT_QUERIES,
+            euclid_queries,
+        )
+    {
+        lv.escalated = false;
+        lv.total_chunks = 1;
+        lv.chunk_idx = 0;
+        lv.cur_lo = lv.chunk_search_lo;
+        lv.borrow_lo = lv.chunk_search_lo;
+        lv.m_mod = m_mod;
+        lv.step_w = 0;
+        lv.step_z = step_z;
+        lv.has_superset = has_superset;
+        return None;
+    }
     while lv.chunk_idx + 1 < lv.total_chunks {
         lv.chunk_idx += 1;
         let (rem_entries, next_chunk_entries) = count_alive_entries_from(
@@ -4421,7 +4403,10 @@ fn escalate_or_linear_on_z_reject(
         return Ok(false);
     }
     let y_worth_it = remaining_span > ctx.total_exact_entries.saturating_mul(64)
-        || u128::from(lv.z_rejects) >= ctx.total_exact_entries.min(MAX_EXACT_Y_QUERIES as u128);
+        || u128::from(lv.z_rejects) >= ctx.total_exact_entries
+        || (lv.chunk_best_cure.is_none()
+            && u128::from(lv.z_rejects)
+                >= ctx.total_exact_entries.min(MAX_EXACT_Y_QUERIES as u128));
     if y_worth_it
         && let Some((m_mod, step_w, inv_rn)) = compute_ylift_params(
             ctx.expanded_x_total,
@@ -10146,6 +10131,7 @@ mod tests {
 
         let evals_room64 = drive_with_room(64);
         let evals_room16 = drive_with_room(16);
+        let evals_room8 = drive_with_room(8);
         assert!(
             evals_room64 <= 2 * fresh_evals,
             "room=64 thrash: evals_room64={evals_room64} > 2 * fresh_evals={fresh_evals}"
@@ -10153,6 +10139,260 @@ mod tests {
         assert!(
             evals_room16 <= 2 * fresh_evals,
             "R17-4 room=16 thrash: evals_room16={evals_room16} > 2 * fresh_evals={fresh_evals}"
+        );
+        assert!(
+            evals_room8 <= 2 * fresh_evals,
+            "R18-2 room=8 thrash: evals_room8={evals_room8} > 2 * fresh_evals={fresh_evals}"
+        );
+    }
+
+    #[test]
+    fn issue_144_r18_1_d43401_and_r18_2_c23004_multichunk_no_thrash() {
+        let mut frames = Vec::with_capacity(192);
+        let mut queries = Vec::with_capacity(256);
+
+        // 1. R18-1: D t=43401 (Adverse, buy, r = 198/20_000, f = 99/10_000,
+        //    mark = 606_000_000_001, c_d = 1e9, dp = 2, q = 377_634, k0 = 339_612,
+        //    exact cure = 340_000).
+        //    Chunk 0 of early y-lift only finds block_end (377_634); de-escalating back to z-lift
+        //    instead of walking chunks 1..21 keeps fresh evals <= 80 (and room-8 <= 2 * fresh).
+        let pos_d = PositionSnapshot {
+            instrument_id: 1,
+            quantity_lots: -377_634,
+            mark_price_ticks: 606_000_000_001,
+            index_price_ticks: 606_000_000_001,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1_000_000_000,
+            lot_size: 1,
+            initial_margin: 0,
+            maintenance_margin: 0,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: 0,
+            estimated_slippage_bps: 0,
+        };
+        let e_d = U256::from_u128(606_000_000_001);
+        let a_d = U256::from_u128(2);
+        let c_d = 1_000_000_000_u128;
+
+        let mut d_fresh_evals = 0_u32;
+        let mut d_fresh_state = EuclidBlockState::empty();
+        let d_fresh_step = exact_next_cure_in_pnl_block_with_state(
+            &pos_d,
+            339_612,
+            377_634,
+            None,
+            e_d,
+            PnlDirection::Adverse,
+            a_d,
+            c_d,
+            198,
+            20_000,
+            99,
+            10_000,
+            2_265_579,
+            0,
+            &mut d_fresh_evals,
+            1_000_000,
+            &mut frames,
+            &mut queries,
+            &mut d_fresh_state,
+        );
+        assert!(matches!(
+            d_fresh_step,
+            EuclidBlockStep::Exact(Some(340_000))
+        ));
+        assert!(
+            d_fresh_evals <= 80,
+            "R18-1 regression: d_fresh_evals={d_fresh_evals} > 80"
+        );
+        assert!(!d_fresh_state.valid);
+
+        let mut drive_d = |room: u32| -> (u32, u32) {
+            let mut cur_k = 339_612_u64;
+            let mut solver_ev = 0_u32;
+            let mut total_ev = 0_u32;
+            let mut st = EuclidBlockState::empty();
+            queries.clear();
+            for _ in 0..512_u32 {
+                let mut ev = 0_u32;
+                match exact_next_cure_in_pnl_block_with_state(
+                    &pos_d,
+                    cur_k,
+                    377_634,
+                    None,
+                    e_d,
+                    PnlDirection::Adverse,
+                    a_d,
+                    c_d,
+                    198,
+                    20_000,
+                    99,
+                    10_000,
+                    2_265_579,
+                    0,
+                    &mut ev,
+                    room,
+                    &mut frames,
+                    &mut queries,
+                    &mut st,
+                ) {
+                    EuclidBlockStep::Exact(ans) => {
+                        solver_ev += ev;
+                        total_ev += ev;
+                        assert_eq!(ans, Some(340_000));
+                        assert!(!st.valid);
+                        return (solver_ev, total_ev);
+                    }
+                    EuclidBlockStep::LowerBound(next_k)
+                    | EuclidBlockStep::LowerBoundHasCure(next_k) => {
+                        assert!(
+                            next_k > cur_k && next_k <= 377_634,
+                            "D room={room}: invalid next_k={next_k} from cur_k={cur_k}"
+                        );
+                        solver_ev += ev;
+                        total_ev += ev + 1;
+                        if plateau_k_cures_eval(
+                            next_k,
+                            377_634,
+                            PnlDirection::Adverse,
+                            false,
+                            e_d,
+                            a_d.lo,
+                            c_d,
+                            198,
+                            20_000,
+                            99,
+                            10_000,
+                            2_265_578,
+                        ) == Some(true)
+                        {
+                            assert_eq!(next_k, 340_000);
+                            return (solver_ev, total_ev);
+                        }
+                        cur_k = next_k;
+                    }
+                    EuclidBlockStep::Unsupported => panic!("unexpected Unsupported at room={room}"),
+                }
+            }
+            panic!("D room={room} did not finish within 512 calls (total_ev={total_ev})");
+        };
+        let (d_solver_room8, d_evals_room8) = drive_d(8);
+        assert!(
+            d_solver_room8 <= d_fresh_evals && d_evals_room8 <= 2 * d_fresh_evals,
+            "R18-1/R18-2 D room=8 thrash: solver={d_solver_room8}/{d_fresh_evals}, total={d_evals_room8}/{d_fresh_evals}"
+        );
+
+        // 2. R18-2: C t=23004 (sell, r = 297/30_000, f = 99/10_000, mark = 707_069_378_540,
+        //    c_d = 1e9, dp = 0, q = 93_542, k0 = 49_769, exact cure = 75_297).
+        //    Driving at room = 15, 8, and 1 must match room = 1_000_000 without chunk-boundary
+        //    de-escalation thrash.
+        let pos_c = PositionSnapshot {
+            instrument_id: 2,
+            quantity_lots: 93_542,
+            mark_price_ticks: 707_069_378_540,
+            index_price_ticks: 707_069_378_540,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1_000_000_000,
+            lot_size: 1,
+            initial_margin: 0,
+            maintenance_margin: 0,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: 0,
+            estimated_slippage_bps: 0,
+        };
+        let e_c = U256::from_u128(707_069_378_540);
+        let mut drive_c = |room: u32| -> (u32, u32) {
+            let mut cur_k = 49_769_u64;
+            let mut solver_ev = 0_u32;
+            let mut total_ev = 0_u32;
+            let mut st = EuclidBlockState::empty();
+            queries.clear();
+            for _ in 0..1024_u32 {
+                let mut ev = 0_u32;
+                match exact_next_cure_in_pnl_block_with_state(
+                    &pos_c,
+                    cur_k,
+                    93_542,
+                    None,
+                    e_c,
+                    PnlDirection::AtMark,
+                    U256::ZERO,
+                    c_d,
+                    297,
+                    30_000,
+                    99,
+                    10_000,
+                    654_793,
+                    0,
+                    &mut ev,
+                    room,
+                    &mut frames,
+                    &mut queries,
+                    &mut st,
+                ) {
+                    EuclidBlockStep::Exact(ans) => {
+                        solver_ev += ev;
+                        total_ev += ev;
+                        assert_eq!(ans, Some(75_297));
+                        assert!(!st.valid);
+                        return (solver_ev, total_ev);
+                    }
+                    EuclidBlockStep::LowerBound(next_k)
+                    | EuclidBlockStep::LowerBoundHasCure(next_k) => {
+                        assert!(
+                            next_k > cur_k && next_k <= 93_542,
+                            "C room={room}: invalid next_k={next_k} from cur_k={cur_k}"
+                        );
+                        solver_ev += ev;
+                        total_ev += ev + 1;
+                        if plateau_k_cures_eval(
+                            next_k,
+                            93_542,
+                            PnlDirection::AtMark,
+                            true,
+                            e_c,
+                            0,
+                            c_d,
+                            297,
+                            30_000,
+                            99,
+                            10_000,
+                            654_793,
+                        ) == Some(true)
+                        {
+                            assert_eq!(next_k, 75_297);
+                            return (solver_ev, total_ev);
+                        }
+                        cur_k = next_k;
+                    }
+                    EuclidBlockStep::Unsupported => panic!("unexpected Unsupported at room={room}"),
+                }
+            }
+            panic!("C room={room} did not finish within 1024 calls (total_ev={total_ev})");
+        };
+
+        let (c_solver_1e6, c_evals_1e6) = drive_c(1_000_000);
+        let (_, c_evals_16) = drive_c(16);
+        let (c_solver_15, c_evals_15) = drive_c(15);
+        let (c_solver_8, c_evals_8) = drive_c(8);
+        let (c_solver_1, _) = drive_c(1);
+        assert!(
+            c_evals_16 <= 2 * c_evals_1e6,
+            "C room=16 thrash: {c_evals_16} > 2 * {c_evals_1e6}"
+        );
+        assert!(
+            c_solver_15 <= c_solver_1e6 && c_evals_15 <= 2 * c_evals_1e6,
+            "R18-2 C room=15 thrash: solver={c_solver_15}/{c_solver_1e6}, total={c_evals_15}/{c_evals_1e6}"
+        );
+        assert!(
+            c_solver_8 <= c_solver_1e6 && c_evals_8 <= 2 * c_evals_1e6,
+            "R18-2 C room=8 thrash: solver={c_solver_8}/{c_solver_1e6}, total={c_evals_8}/{c_evals_1e6}"
+        );
+        assert!(
+            c_solver_1 <= c_solver_1e6,
+            "R18-2 C room=1 thrash: solver={c_solver_1} > {c_solver_1e6}"
         );
     }
 }
