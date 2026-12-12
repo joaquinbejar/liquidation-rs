@@ -1,0 +1,49 @@
+[package]
+name = "liquidation-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../README.md"
+documentation = "https://docs.rs/liquidation-rs"
+keywords.workspace = true
+categories.workspace = true
+description = "Deterministic, sans-I/O liquidation, insurance fund, and auto-deleveraging (ADL) engine for exchanges and trading systems"
+
+[features]
+default = []
+serde = [
+    "liquidation-core/serde",
+    "liquidation-backstop/serde",
+    "liquidation-analytics?/serde",
+    "dep:serde",
+]
+analytics = ["dep:liquidation-analytics"]
+
+[dependencies]
+liquidation-analytics = { workspace = true, optional = true }
+liquidation-backstop.workspace = true
+liquidation-core.workspace = true
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+criterion.workspace = true
+libm.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "core_bench"
+harness = false
+
+[[bench]]
+name = "throughput_bench"
+harness = false
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+float_arithmetic = "deny"

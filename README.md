@@ -107,43 +107,52 @@ A deterministic, sans-I/O liquidation, collateral waterfall, insurance fund, aut
 ## Crate Architecture
 
 ```text
-liquidation-rs/
-├── src/
-│   ├── lib.rs                 # Crate root, #![forbid(unsafe_code)], #![deny(missing_docs)], re-exports
-│   ├── types.rs               # Core domain types, AccountSnapshot, PositionSnapshot, PlanHeader, LiquidationIntent, LiquidationError
-│   ├── math.rs                # U256, I256, RoundingMode, mul_div_i128, ceil_to_tick, floor_to_tick
-│   ├── traits.rs              # BookLiquidityView, MarginModel, PerPositionLinearModel, SingleLegStepCertificate
-│   ├── health.rs              # Pure assess_health, compute_insurance_draw, stateful LiquidationStateTracker
-│   ├── prices.rs              # Exact linear/inverse liquidation & bankruptcy prices, guarded option_liquidation_price
-│   ├── scratch.rs             # Reusable caller-owned LiquidationScratch workspace & Euclid buffers
-│   ├── waterfall.rs           # Stage-2 multi-asset spot collateral waterfall (plan_collateral_waterfall)
-│   ├── closeout.rs            # Phase-1 plan_batch_with_scratch & Stage-3 plan_closeout[_for_phase]_with_scratch
-│   ├── insurance.rs           # InsuranceFund (2-choice 8-slot buckets + AVL OverflowTree) & decide_residual
-│   ├── adl.rs                 # AdlRankingPolicy (Adr0014Ranking), AdlPolicy, plan_adl_with_scratch
-│   ├── default_waterfall.rs   # Floored plan_socialized_loss & 4-stage TradFi evaluate_ccp_waterfall
-│   ├── auction.rs             # Deterministic Dutch auction pricing & U256-conserved penalty splits
-│   └── analytics/             # Optional quantitative analytics (feature = "analytics", libm, zero FMA)
-│       ├── mod.rs             # AnalyticsError & module re-exports
-│       ├── almgren_chriss.rs  # Almgren-Chriss optimal schedule & temporary impact calibration
-│       └── cascade.rs         # Deterministic multi-round reflexive cascade simulator (simulate_cascade)
-├── benches/
-│   ├── core_bench.rs          # Criterion microbenchmark suite
-│   └── throughput_bench.rs    # Batched percentile latency & sustained throughput suite
-├── alloc-tests/               # Companion global-allocator zero-allocation verification crate
-│   ├── Cargo.toml
-│   └── src/lib.rs
-└── tests/                     # Acceptance, property, analytics, and regression test suites
+liquidation-rs/                  # Multi-crate Cargo workspace (resolver = "3", MSRV 1.90)
+├── Cargo.toml                   # Virtual workspace manifest & shared dependency versions
+├── Makefile                     # Verification targets (fmt, clippy, msrv, feature-matrix, test, release, doc, alloc-test, hygiene, bench, pre-push)
+├── rules/global_rules.md        # Workspace architecture, determinism, and safety invariants
+├── scripts/check_public_hygiene.sh # Public repository hygiene verification script
+├── liquidation-core/            # Integer-only core (`float_arithmetic = "deny"`)
+│   └── src/
+│       ├── lib.rs & prelude.rs  # Core crate root & ergonomics prelude
+│       ├── types/               # Domain types, snapshots, intents, phases, outcomes, errors
+│       ├── math/                # U256, I256, RoundingMode, mul_div_i128, tick rounding
+│       ├── traits/              # BookLiquidityView, MarginModel, PerPositionLinearModel
+│       ├── health/              # assess_health, compute_insurance_draw, LiquidationStateTracker
+│       ├── prices/              # Linear, inverse, and guarded option liquidation prices
+│       ├── scratch/             # Reusable LiquidationScratch & Euclid buffers
+│       ├── waterfall/           # Stage-2 multi-asset spot collateral waterfall
+│       ├── closeout/            # Ranked/affine/pro-rata closeout planner & split test modules
+│       └── adl/                 # Adr0014Ranking, AdlPolicy, plan_adl_with_scratch
+├── liquidation-backstop/        # Integer-only backstop (`float_arithmetic = "deny"`)
+│   └── src/
+│       ├── lib.rs & prelude.rs  # Backstop crate root & prelude
+│       ├── auction/             # Dutch auction pricing & U256-conserved penalty splits
+│       ├── insurance/           # InsuranceFund (2-choice 8-slot buckets + AVL OverflowTree)
+│       └── default_waterfall/   # Residual decision, socialized loss, TradFi CCP waterfall
+├── liquidation-analytics/       # Deterministic IEEE-754 f64 + libm analytics (zero f64::mul_add)
+│   └── src/
+│       ├── lib.rs & prelude.rs  # Analytics crate root & prelude
+│       ├── error.rs             # AnalyticsError
+│       ├── almgren_chriss.rs    # Almgren-Chris optimal schedule & impact calibration
+│       └── cascade/             # Multi-round reflexive cascade simulator & watch queues
+├── liquidation-rs/              # Facade crate re-exporting all layers + `prelude::*`
+│   ├── src/{lib.rs,prelude.rs}  # Facade exports & optional `analytics` module
+│   ├── benches/                 # Criterion microbenchmark & batched throughput suites
+│   └── tests/                   # Cross-crate acceptance, property, analytics, and regression suites
+├── examples/                    # `liquidation-examples` (`publish = false`): 5 end-to-end binaries + runner test
+└── alloc-tests/                 # Excluded global-allocator zero-allocation verification crate
 ```
 
 ### Feature Flags
 
 | Feature | Default | Enables | Extra Dependencies |
 |---|---|---|---|
-| `default` | Yes | Exact integer/fixed-point core (`health`, `prices`, `closeout`, `waterfall`, `insurance`, `adl`, `default_waterfall`, `auction`, `scratch`) | `thiserror` |
+| `default` | Yes | Re-exports `liquidation-core` and `liquidation-backstop` (`health`, `prices`, `closeout`, `waterfall`, `insurance`, `adl`, `default_waterfall`, `auction`, `scratch`, `prelude`) | `liquidation-core`, `liquidation-backstop`, `thiserror` |
 | `serde` | No | `Serialize` / `Deserialize` derives across configs, snapshots, plans, intents, and `InsuranceFund` | `serde` |
-| `analytics` | No | `analytics` module (`compute_optimal_schedule`, `calibrate_temporary_impact_eta`, `simulate_cascade`) | `libm` |
+| `analytics` | No | Re-exports `liquidation-analytics` as `liquidation_rs::analytics` (`compute_optimal_schedule`, `calibrate_temporary_impact_eta`, `simulate_cascade`) | `liquidation-analytics`, `libm` |
 
-Enable optional features in `Cargo.toml` as needed:
+Enable optional features in `Cargo.toml` as needed (all core types and functions can be imported directly from `liquidation_rs::prelude::*`):
 
 ```toml
 [dependencies]
@@ -152,7 +161,7 @@ liquidation-rs = { version = "0.4", features = ["serde", "analytics"] }
 
 ## Status
 
-`liquidation-rs` is currently at **`v0.4.0`** (Rust Edition **2024**, MSRV **`1.88`**). The core crate enforces `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`, and `[lints.clippy] float_arithmetic = "deny"` (with `#[allow(clippy::float_arithmetic)]` confined strictly to `src/analytics/` using `libm` and zero `f64::mul_add`), uses zero `HashMap`/`HashSet`, and passes unit, property, acceptance, doc-warning, and zero-allocation (`alloc-tests`) verification gates.
+`liquidation-rs` uses Rust Edition **2024** with MSRV **`1.90`** across a layered multi-crate workspace. Every crate enforces `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`. The integer crates (`liquidation-core`, `liquidation-backstop`, and `liquidation-rs`) enforce `[lints.clippy] float_arithmetic = "deny"`, while `liquidation-analytics` isolates deterministic IEEE-754 `f64` + `libm` computations without `f64::mul_add`. The workspace uses zero `HashMap`/`HashSet` and passes unit, property, acceptance, example-runner, doc-warning, hygiene, and zero-allocation (`alloc-tests`) verification gates. See [rules/global_rules.md](rules/global_rules.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -438,26 +447,30 @@ Representative single-threaded baselines on Apple Silicon (`Apple M5 Max`, `rust
 
 ## Makefile Commands
 
-This project includes a `Makefile` with targets for formatting, linting, testing, zero-allocation verification, documentation, benchmarking, and pre-push gating:
+This project includes a `Makefile` with workspace targets for formatting, linting, MSRV verification, per-crate feature matrix checks, testing, zero-allocation verification, documentation, hygiene checks, benchmarking, and pre-push gating:
 
 ```sh
-make fmt         # Check rustfmt formatting (cargo fmt --check)
-make clippy      # Run clippy across all targets, default & --all-features (-D warnings)
-make test        # Run test suite (default and --all-features)
-make alloc-test  # Run zero-allocation test suite (alloc-tests, --release)
-make doc         # Build crate documentation without dependencies (cargo doc --no-deps)
-make bench       # Run Criterion microbenchmarks (cargo bench --bench core_bench)
-make throughput  # Run batched throughput benchmarks (cargo bench --bench throughput_bench)
-make pre-push    # Full local gate (fmt, clippy, test, alloc-test, doc, bench --no-run)
+make fmt             # Check rustfmt formatting (cargo fmt --all -- --check)
+make clippy          # Run clippy across workspace, all targets & features (-D warnings)
+make msrv            # Check workspace compilation on MSRV (1.90.0)
+make feature-matrix  # Check each workspace crate across isolated feature combinations
+make test            # Run workspace test suite (--all-features, including examples)
+make release         # Run workspace test suite in --release mode (--no-fail-fast)
+make doc             # Build workspace documentation with RUSTDOCFLAGS="-D warnings"
+make alloc-test      # Run zero-allocation test suite (alloc-tests, --release)
+make hygiene         # Verify public repository hygiene (./scripts/check_public_hygiene.sh)
+make bench           # Compile Criterion benchmarks (--workspace --all-features --no-run)
+make throughput      # Run batched throughput benchmarks (-p liquidation-rs --bench throughput_bench)
+make pre-push        # Full local gate (fmt, clippy, msrv, feature-matrix, test, doc, alloc-test, hygiene, bench)
 ```
 
 ## Contribution and Contact
 
-Contributions are welcome! To contribute:
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) and [rules/global_rules.md](rules/global_rules.md) before opening a pull request:
 
 1. Fork the repository.
 2. Create a feature or bug-fix branch.
-3. Make your changes and run `make pre-push` (plus `RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps`) to verify formatting, lints, tests, zero-allocation checks, docs, and benchmark compilation.
+3. Make your changes, update [CHANGELOG.md](CHANGELOG.md), and run `make pre-push` plus `make release` to verify formatting, lints, MSRV, feature combinations, tests, zero-allocation checks, docs, hygiene, and benchmark compilation.
 4. Commit your changes and push your branch to your fork.
 5. Open a pull request against `main`.
 

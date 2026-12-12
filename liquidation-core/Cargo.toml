@@ -1,0 +1,28 @@
+[package]
+name = "liquidation-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../README.md"
+documentation = "https://docs.rs/liquidation-core"
+keywords.workspace = true
+categories.workspace = true
+description = "Deterministic, sans-I/O core math, health, pricing, closeout, waterfall, and ADL engine"
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+float_arithmetic = "deny"

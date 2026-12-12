@@ -1,0 +1,29 @@
+[package]
+name = "liquidation-backstop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../README.md"
+documentation = "https://docs.rs/liquidation-backstop"
+keywords.workspace = true
+categories.workspace = true
+description = "Deterministic insurance fund, residual waterfall, CCP default waterfall, and Dutch auction engine"
+
+[features]
+default = []
+serde = ["liquidation-core/serde", "dep:serde"]
+
+[dependencies]
+liquidation-core.workspace = true
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+float_arithmetic = "deny"

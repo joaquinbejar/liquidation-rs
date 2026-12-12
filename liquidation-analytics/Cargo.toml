@@ -1,0 +1,27 @@
+[package]
+name = "liquidation-analytics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../README.md"
+documentation = "https://docs.rs/liquidation-analytics"
+keywords.workspace = true
+categories.workspace = true
+description = "Deterministic Almgren-Chriss execution scheduling and reflexive liquidation cascade simulation"
+
+[features]
+default = []
+serde = ["liquidation-core/serde", "dep:serde"]
+
+[dependencies]
+libm.workspace = true
+liquidation-core.workspace = true
+serde = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
