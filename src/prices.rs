@@ -97,7 +97,29 @@ pub struct OptionLiqParams {
     pub max_search_evals: u32,
 }
 
-const fn validate_linear_params(p: &LinearPositionParams) -> Result<(), &'static str> {
+const fn validate_effective_rate_sum(
+    rate_den: i128,
+    maintenance_rate_num: i128,
+    fee_rate_num: i128,
+    include_mm: bool,
+) -> Result<(), &'static str> {
+    let m_num = if include_mm { maintenance_rate_num } else { 0 };
+    if let Some(sub) = rate_den.checked_sub(m_num)
+        && let Some(rem) = sub.checked_sub(fee_rate_num)
+        && rem > 0
+    {
+        Ok(())
+    } else if include_mm {
+        Err("1 - m - f must be strictly positive")
+    } else {
+        Err("1 - f must be strictly positive")
+    }
+}
+
+const fn validate_linear_params(
+    p: &LinearPositionParams,
+    include_mm: bool,
+) -> Result<(), &'static str> {
     if p.quantity_lots == 0 {
         return Err("quantity_lots must be non-zero");
     }
@@ -110,21 +132,19 @@ const fn validate_linear_params(p: &LinearPositionParams) -> Result<(), &'static
     if p.rate_den <= 0 || p.maintenance_rate_num < 0 || p.fee_rate_num < 0 {
         return Err("rates must be non-negative with positive rate_den");
     }
-    if let Some(sub) = p.rate_den.checked_sub(p.maintenance_rate_num)
-        && let Some(rem) = sub.checked_sub(p.fee_rate_num)
-        && rem > 0
-    {
-        Ok(())
-    } else {
-        Err("1 - m - f must be strictly positive")
-    }
+    validate_effective_rate_sum(
+        p.rate_den,
+        p.maintenance_rate_num,
+        p.fee_rate_num,
+        include_mm,
+    )
 }
 
 fn linear_price_core(
     p: &LinearPositionParams,
     include_mm: bool,
 ) -> Result<LiquidationPriceResult, LiquidationError> {
-    if let Err(msg) = validate_linear_params(p) {
+    if let Err(msg) = validate_linear_params(p, include_mm) {
         return Ok(LiquidationPriceResult::InvalidParameters(msg));
     }
     let m_num = if include_mm {
@@ -197,7 +217,8 @@ fn linear_price_core(
     Ok(LiquidationPriceResult::Found(price))
 }
 
-/// Computes exact linear bankruptcy price (`m = 0`), rounded conservatively (long UP, short DOWN).
+/// Computes exact linear bankruptcy price (`m = 0`, `1 - f > 0` validated), rounded conservatively
+/// (long **UP** to tick, short **DOWN** to tick).
 ///
 /// # Errors
 /// Returns [`LiquidationError::ArithmeticOverflow`] only if intermediate 256-bit math overflows `u128` ticks.
@@ -250,7 +271,10 @@ pub fn linear_liquidation_price_cross_ceteris_paribus(
     linear_liquidation_price_cross(params, buffer)
 }
 
-const fn validate_inverse_params(p: &InversePositionParams) -> Result<(), &'static str> {
+const fn validate_inverse_params(
+    p: &InversePositionParams,
+    include_mm: bool,
+) -> Result<(), &'static str> {
     if p.notional_units == 0 || p.entry_price_ticks == 0 || p.tick_size == 0 {
         return Err("notional_units, entry_price_ticks, and tick_size must be positive");
     }
@@ -260,21 +284,19 @@ const fn validate_inverse_params(p: &InversePositionParams) -> Result<(), &'stat
     if p.maintenance_rate_num < 0 || p.fee_rate_num < 0 {
         return Err("maintenance and fee rates must be non-negative");
     }
-    if let Some(sub) = p.rate_den.checked_sub(p.maintenance_rate_num)
-        && let Some(rem) = sub.checked_sub(p.fee_rate_num)
-        && rem > 0
-    {
-        Ok(())
-    } else {
-        Err("1 - m - f must be strictly positive")
-    }
+    validate_effective_rate_sum(
+        p.rate_den,
+        p.maintenance_rate_num,
+        p.fee_rate_num,
+        include_mm,
+    )
 }
 
 fn inverse_price_core(
     p: &InversePositionParams,
     include_mm: bool,
 ) -> Result<LiquidationPriceResult, LiquidationError> {
-    if let Err(msg) = validate_inverse_params(p) {
+    if let Err(msg) = validate_inverse_params(p, include_mm) {
         return Ok(LiquidationPriceResult::InvalidParameters(msg));
     }
     let m_num = if include_mm {
@@ -338,7 +360,8 @@ fn inverse_price_core(
     Ok(LiquidationPriceResult::Found(price))
 }
 
-/// Computes exact inverse contract bankruptcy price (`m = 0`), rounded conservatively (long UP, short DOWN).
+/// Computes exact inverse contract bankruptcy price (`m = 0`, `1 - f > 0` validated), rounded conservatively
+/// (long **UP** to tick, short **DOWN** to tick).
 ///
 /// # Errors
 /// Returns [`LiquidationError::ArithmeticOverflow`] on 256-bit overflow.
