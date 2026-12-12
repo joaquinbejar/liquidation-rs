@@ -3690,7 +3690,6 @@ const MAX_EXACT_Y_QUERIES: usize = 256;
 const EAGER_EXACT_Y_QUERIES: u128 = 32;
 const MAX_Z_LIFT_QUERIES: usize = 32;
 const SHORT_SPAN_LINEAR_LIMIT: u128 = 64;
-const EUCLID_OPS_PER_EVAL_CONST: u32 = 16;
 
 struct LocalEuclidVars {
     escalated: bool,
@@ -4068,18 +4067,11 @@ fn initial_ylift_fallback(
             state,
         ));
     }
-    if ctx.total_chunks_all > 1 {
-        let first_chunk_evals = ctx
-            .total_exact_entries
-            .min(MAX_EXACT_Y_QUERIES as u128)
-            .div_ceil(u128::from(EUCLID_OPS_PER_EVAL_CONST));
-        let rem_room = u128::from(eval_limit.saturating_sub(*evals_used));
-        if rem_room < first_chunk_evals {
-            if state.valid {
-                state.valid = false;
-            }
-            return Some(EuclidBlockStep::LowerBound(lv.cur_lo));
+    if *evals_used >= eval_limit {
+        if state.valid {
+            state.valid = false;
         }
+        return Some(EuclidBlockStep::LowerBound(lv.cur_lo));
     }
     lv.escalated = true;
     lv.has_superset = false;
@@ -4308,9 +4300,7 @@ fn advance_euclid_chunk(
                 state,
             ));
         }
-        let next_chunk_evals = next_chunk_entries.div_ceil(u128::from(EUCLID_OPS_PER_EVAL_CONST));
-        let rem_room = u128::from(eval_limit.saturating_sub(*evals_used));
-        if rem_room < next_chunk_evals {
+        if *evals_used >= eval_limit {
             euclid_queries.clear();
             return Some(write_euclid_state_and_pause(
                 state,
@@ -4446,6 +4436,69 @@ fn escalate_or_linear_on_z_reject(
     Ok(false)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeBoxBound {
+    CannotCureAll,
+    OnlyHiCanCure,
+    MayCureInterior,
+}
+
+#[inline]
+fn req_min_at_rem_q(
+    rem_q: u64,
+    e_u256: U256,
+    c_d: u128,
+    r_n: u128,
+    r_d: u128,
+) -> Option<(U256, u128)> {
+    if rem_q == 0 {
+        return Some((U256::ZERO, 0_u128));
+    }
+    let req_min_n = e_u256.mul_u256_u128(u128::from(rem_q))?;
+    let notional_min = req_min_n.div_round_u128(c_d, RoundingMode::Up).ok()?;
+    let req_min = U256::mul_u128(notional_min, r_n)
+        .div_round_u128(r_d, RoundingMode::Up)
+        .ok()?;
+    Some((req_min_n, req_min))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn fee_min_at_lo(
+    lo: u64,
+    dir: PnlDirection,
+    is_sell: bool,
+    e_u256: U256,
+    a: u128,
+    c_d: u128,
+    f_n: u128,
+    f_d: u128,
+) -> Option<u128> {
+    let lo_e = e_u256.mul_u256_u128(u128::from(lo))?;
+    let eg_num_min = match dir {
+        PnlDirection::AtMark => Some(lo_e),
+        PnlDirection::Favorable => {
+            let lo_a = U256::mul_u128(u128::from(lo), a);
+            if is_sell {
+                lo_e.checked_add(lo_a)
+            } else {
+                lo_e.checked_sub(lo_a)
+            }
+        }
+        PnlDirection::Adverse => {
+            let lo_a = U256::mul_u128(u128::from(lo), a);
+            if is_sell {
+                lo_e.checked_sub(lo_a)
+            } else {
+                lo_e.checked_add(lo_a)
+            }
+        }
+    }?;
+    let (eg_min, _) = eg_num_min.div_rem_u128(c_d).ok()?;
+    let fee_num_min = eg_min.mul_u256_u128(f_n)?;
+    fee_num_min.div_round_u128(f_d, RoundingMode::Up).ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn range_cannot_cure(
@@ -4472,50 +4525,78 @@ fn range_cannot_cure(
     let Some(rem_q) = q.checked_sub(hi) else {
         return false;
     };
-    let Some(req_min_n) = e_u256.mul_u256_u128(u128::from(rem_q)) else {
+    let Some((_, req_min)) = req_min_at_rem_q(rem_q, e_u256, c_d, r_n, r_d) else {
         return false;
     };
-    let Ok(notional_min) = req_min_n.div_round_u128(c_d, RoundingMode::Up) else {
-        return false;
-    };
-    let Ok(req_min) = U256::mul_u128(notional_min, r_n).div_round_u128(r_d, RoundingMode::Up)
-    else {
-        return false;
-    };
-    let Some(lo_e) = e_u256.mul_u256_u128(u128::from(lo)) else {
-        return false;
-    };
-    let Some(eg_num_min) = (match dir {
-        PnlDirection::AtMark => Some(lo_e),
-        PnlDirection::Favorable => {
-            let lo_a = U256::mul_u128(u128::from(lo), a);
-            if is_sell {
-                lo_e.checked_add(lo_a)
-            } else {
-                lo_e.checked_sub(lo_a)
-            }
-        }
-        PnlDirection::Adverse => {
-            let lo_a = U256::mul_u128(u128::from(lo), a);
-            if is_sell {
-                lo_e.checked_sub(lo_a)
-            } else {
-                lo_e.checked_add(lo_a)
-            }
-        }
-    }) else {
-        return false;
-    };
-    let Ok((eg_min, _)) = eg_num_min.div_rem_u128(c_d) else {
-        return false;
-    };
-    let Some(fee_num_min) = eg_min.mul_u256_u128(f_n) else {
-        return false;
-    };
-    let Ok(fee_min) = fee_num_min.div_round_u128(f_d, RoundingMode::Up) else {
+    let Some(fee_min) = fee_min_at_lo(lo, dir, is_sell, e_u256, a, c_d, f_n, f_d) else {
         return false;
     };
     req_min.saturating_add(fee_min) > target_u
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn range_box_bound(
+    lo: u64,
+    hi: u64,
+    q: u64,
+    dir: PnlDirection,
+    is_sell: bool,
+    e_u256: U256,
+    a: u128,
+    c_d: u128,
+    r_n: u128,
+    r_d: u128,
+    f_n: u128,
+    f_d: u128,
+    target_u: u128,
+) -> RangeBoxBound {
+    if lo > hi {
+        return RangeBoxBound::CannotCureAll;
+    }
+    if e_u256 < U256::from_u128(a) {
+        return RangeBoxBound::MayCureInterior;
+    }
+    let Some(rem_q) = q.checked_sub(hi) else {
+        return RangeBoxBound::MayCureInterior;
+    };
+    let Some((req_min_n, req_min)) = req_min_at_rem_q(rem_q, e_u256, c_d, r_n, r_d) else {
+        return RangeBoxBound::MayCureInterior;
+    };
+    let Some(fee_min) = fee_min_at_lo(lo, dir, is_sell, e_u256, a, c_d, f_n, f_d) else {
+        return RangeBoxBound::MayCureInterior;
+    };
+    let sum_hi = req_min.saturating_add(fee_min);
+    if sum_hi > target_u {
+        return RangeBoxBound::CannotCureAll;
+    }
+    if hi <= lo {
+        return RangeBoxBound::MayCureInterior;
+    }
+    let slack = target_u - sum_hi;
+    if slack > 0
+        && let Some(e_plus) = e_u256.checked_add(U256::from_u128(c_d - 1))
+        && let Some(lhs) = e_plus.mul_u256_u128(r_n)
+        && let Some(rhs) = U256::mul_u128(slack, r_d).mul_u256_u128(c_d)
+        && lhs <= rhs
+    {
+        return RangeBoxBound::MayCureInterior;
+    }
+    let Some(req_prev_n) = req_min_n.checked_add(e_u256) else {
+        return RangeBoxBound::MayCureInterior;
+    };
+    let Ok(notional_prev) = req_prev_n.div_round_u128(c_d, RoundingMode::Up) else {
+        return RangeBoxBound::MayCureInterior;
+    };
+    let Ok(req_prev) = U256::mul_u128(notional_prev, r_n).div_round_u128(r_d, RoundingMode::Up)
+    else {
+        return RangeBoxBound::MayCureInterior;
+    };
+    if req_prev.saturating_add(fee_min) > target_u {
+        RangeBoxBound::OnlyHiCanCure
+    } else {
+        RangeBoxBound::MayCureInterior
+    }
 }
 
 /// Solves for the smallest `k' in (k + 1)..=block_end` satisfying the margin leg inside a
@@ -5533,8 +5614,8 @@ fn exact_next_cure_in_pnl_block_with_state(
                 return EuclidBlockStep::LowerBound(k + 1);
             }
             let remaining_span = u128::from(block_end - k);
-            if remaining_span <= 8
-                && range_cannot_cure(
+            if remaining_span <= 8 {
+                if range_cannot_cure(
                     k + 1,
                     block_end,
                     q,
@@ -5548,14 +5629,12 @@ fn exact_next_cure_in_pnl_block_with_state(
                     f_n,
                     f_d,
                     target_u,
-                )
-            {
-                if state.valid {
-                    state.valid = false;
+                ) {
+                    if state.valid {
+                        state.valid = false;
+                    }
+                    return EuclidBlockStep::Exact(k_pnl);
                 }
-                return EuclidBlockStep::Exact(k_pnl);
-            }
-            if remaining_span <= 8 {
                 let prob_ctx = make_prob_ctx!();
                 st_escalated = false;
                 st_has_superset = false;
@@ -5575,7 +5654,7 @@ fn exact_next_cure_in_pnl_block_with_state(
                     state,
                 );
             }
-            if range_cannot_cure(
+            match range_box_bound(
                 k + 1,
                 block_end,
                 q,
@@ -5590,10 +5669,25 @@ fn exact_next_cure_in_pnl_block_with_state(
                 f_d,
                 target_u,
             ) {
-                if state.valid {
-                    state.valid = false;
+                RangeBoxBound::CannotCureAll => {
+                    if state.valid {
+                        state.valid = false;
+                    }
+                    return EuclidBlockStep::Exact(k_pnl);
                 }
-                return EuclidBlockStep::Exact(k_pnl);
+                RangeBoxBound::OnlyHiCanCure => {
+                    if state.valid {
+                        state.valid = false;
+                    }
+                    return match plateau_k_cures_eval(
+                        block_end, q, dir, is_sell, e_u256, a, c_d, r_n, r_d, f_n, f_d, target_u,
+                    ) {
+                        Some(true) => EuclidBlockStep::Exact(Some(block_end)),
+                        Some(false) => EuclidBlockStep::Exact(k_pnl),
+                        None => EuclidBlockStep::Unsupported,
+                    };
+                }
+                RangeBoxBound::MayCureInterior => {}
             }
 
             if total_exact_entries <= EAGER_EXACT_Y_QUERIES
@@ -10394,5 +10488,530 @@ mod tests {
             c_solver_1 <= c_solver_1e6,
             "R18-2 C room=1 thrash: solver={c_solver_1} > {c_solver_1e6}"
         );
+    }
+
+    #[test]
+    fn issue_150_151_r19_block_end_prune_and_chunk_pause() {
+        let mut frames = Vec::with_capacity(192);
+        let mut queries = Vec::with_capacity(256);
+        let c_d = 1_000_000_000_u128;
+
+        // 1. #150 (R19-2) solver pin: D t=135126 fresh (Adverse a=2, sell) -> Exact(Some(27_709)),
+        //    evals_used == 0, !state.valid.
+        let pos_d135 = PositionSnapshot {
+            instrument_id: 1,
+            quantity_lots: 27_709,
+            mark_price_ticks: 78_741,
+            index_price_ticks: 78_741,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1_000_000_000,
+            lot_size: 1,
+            initial_margin: 0,
+            maintenance_margin: 0,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: 0,
+            estimated_slippage_bps: 0,
+        };
+        let mut ev_d135 = 0_u32;
+        let mut st_d135 = EuclidBlockState::empty();
+        queries.clear();
+        let step_d135 = exact_next_cure_in_pnl_block_with_state(
+            &pos_d135,
+            15_101,
+            27_709,
+            None,
+            U256::from_u128(78_741),
+            PnlDirection::Adverse,
+            U256::from_u128(2),
+            c_d,
+            254,
+            20_000,
+            127,
+            10_000,
+            30,
+            28,
+            &mut ev_d135,
+            1_000_000,
+            &mut frames,
+            &mut queries,
+            &mut st_d135,
+        );
+        assert!(matches!(step_d135, EuclidBlockStep::Exact(Some(27_709))));
+        assert_eq!(ev_d135, 0);
+        assert!(!st_d135.valid);
+
+        // 2. #150 (R19-2) solver pin: D t=124961 fresh -> Exact(Some(57_332)), evals_used == 0, !state.valid.
+        let pos_d124 = PositionSnapshot {
+            instrument_id: 2,
+            quantity_lots: 57_332,
+            mark_price_ticks: 649_480,
+            index_price_ticks: 649_480,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1_000_000_000,
+            lot_size: 1,
+            initial_margin: 0,
+            maintenance_margin: 0,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: 0,
+            estimated_slippage_bps: 0,
+        };
+        let mut ev_d124 = 0_u32;
+        let mut st_d124 = EuclidBlockState::empty();
+        queries.clear();
+        let step_d124 = exact_next_cure_in_pnl_block_with_state(
+            &pos_d124,
+            11_098,
+            57_332,
+            None,
+            U256::from_u128(649_480),
+            PnlDirection::AtMark,
+            U256::ZERO,
+            c_d,
+            198,
+            20_000,
+            99,
+            10_000,
+            27,
+            26,
+            &mut ev_d124,
+            1_000_000,
+            &mut frames,
+            &mut queries,
+            &mut st_d124,
+        );
+        assert!(matches!(step_d124, EuclidBlockStep::Exact(Some(57_332))));
+        assert_eq!(ev_d124, 0);
+        assert!(!st_d124.valid);
+
+        // 3. #150 range_box_bound parity check against range_cannot_cure across edge cases.
+        #[allow(clippy::too_many_arguments)]
+        fn check_box_parity(
+            label: &str,
+            lo: u64,
+            hi: u64,
+            q: u64,
+            dir: PnlDirection,
+            is_sell: bool,
+            e: u128,
+            a: u128,
+            c_d: u128,
+            r_n: u128,
+            r_d: u128,
+            f_n: u128,
+            f_d: u128,
+            target_u: u128,
+            expected: RangeBoxBound,
+        ) {
+            let e_u256 = U256::from_u128(e);
+            let got = range_box_bound(
+                lo, hi, q, dir, is_sell, e_u256, a, c_d, r_n, r_d, f_n, f_d, target_u,
+            );
+            let cannot_all = range_cannot_cure(
+                lo, hi, q, dir, is_sell, e_u256, a, c_d, r_n, r_d, f_n, f_d, target_u,
+            );
+            let cannot_prev = hi > lo
+                && range_cannot_cure(
+                    lo,
+                    hi - 1,
+                    q,
+                    dir,
+                    is_sell,
+                    e_u256,
+                    a,
+                    c_d,
+                    r_n,
+                    r_d,
+                    f_n,
+                    f_d,
+                    target_u,
+                );
+            let ref_bound = if cannot_all {
+                RangeBoxBound::CannotCureAll
+            } else if cannot_prev {
+                RangeBoxBound::OnlyHiCanCure
+            } else {
+                RangeBoxBound::MayCureInterior
+            };
+            assert_eq!(got, ref_bound, "{label}: parity mismatch");
+            assert_eq!(got, expected, "{label}: unexpected bound");
+        }
+
+        // (a) hi == lo: MayCureInterior and CannotCureAll
+        check_box_parity(
+            "hi_eq_lo_may",
+            27_709,
+            27_709,
+            27_709,
+            PnlDirection::AtMark,
+            true,
+            78_741,
+            0,
+            c_d,
+            254,
+            20_000,
+            127,
+            10_000,
+            1_000,
+            RangeBoxBound::MayCureInterior,
+        );
+        check_box_parity(
+            "hi_eq_lo_cannot",
+            27_709,
+            27_709,
+            27_709,
+            PnlDirection::AtMark,
+            true,
+            78_741,
+            0,
+            c_d,
+            254,
+            20_000,
+            127,
+            10_000,
+            0,
+            RangeBoxBound::CannotCureAll,
+        );
+        // (b) hi == q: OnlyHiCanCure (D t=135126, D t=124961) and MayCureInterior
+        check_box_parity(
+            "hi_eq_q_d135_only_hi",
+            15_102,
+            27_709,
+            27_709,
+            PnlDirection::AtMark,
+            true,
+            78_741,
+            0,
+            c_d,
+            254,
+            20_000,
+            127,
+            10_000,
+            1,
+            RangeBoxBound::OnlyHiCanCure,
+        );
+        check_box_parity(
+            "hi_eq_q_d124_only_hi",
+            11_099,
+            57_332,
+            57_332,
+            PnlDirection::AtMark,
+            true,
+            649_480,
+            0,
+            c_d,
+            198,
+            20_000,
+            99,
+            10_000,
+            1,
+            RangeBoxBound::OnlyHiCanCure,
+        );
+        // (c) slack == 0: sum_hi == target_u (hi=90 < q=100, e=1_000, c_d=100, r=1/10, f=1/100):
+        //     at hi=90: rem_q=10, notional_min=100, req_min=10; lo=50: eg_min=500, fee_min=5 -> sum_hi=15.
+        //     At hi-1=89: rem_q=11, notional_min=110, req_prev=11 -> 11 + 5 = 16 > 15 -> OnlyHiCanCure.
+        check_box_parity(
+            "slack_zero_only_hi",
+            50,
+            90,
+            100,
+            PnlDirection::AtMark,
+            true,
+            1_000,
+            0,
+            100,
+            1,
+            10,
+            1,
+            100,
+            15,
+            RangeBoxBound::OnlyHiCanCure,
+        );
+        //     slack == 0 with small e=1, c_d=100, r=1/10, f=0, hi=90, q=100:
+        //     at hi=90: rem_q=10, req_min_n=10, notional_min=1, req_min=1.
+        //     at hi-1=89: rem_q=11, req_prev_n=11, notional_prev=1, req_prev=1 -> sum=1 <= 1 -> MayCureInterior.
+        check_box_parity(
+            "slack_zero_may",
+            50,
+            90,
+            100,
+            PnlDirection::AtMark,
+            true,
+            1,
+            0,
+            100,
+            1,
+            10,
+            0,
+            100,
+            1,
+            RangeBoxBound::MayCureInterior,
+        );
+        // (d) slack > 0 with lhs <= rhs (division-free fast path):
+        //     e=1_000, c_d=100, r=1/10, sum_hi=15, target_u=20 -> slack=5.
+        //     lhs = (1000+99)*1 = 1099 <= rhs = 5*10*100 = 5000.
+        check_box_parity(
+            "slack_pos_lhs_le_rhs",
+            50,
+            90,
+            100,
+            PnlDirection::AtMark,
+            true,
+            1_000,
+            0,
+            100,
+            1,
+            10,
+            1,
+            100,
+            20,
+            RangeBoxBound::MayCureInterior,
+        );
+        // (e) slack > 0 with lhs > rhs:
+        //     e=2_500, c_d=100, r=1/10, f=1/100, hi=90, q=100, lo=50:
+        //     req_min=25, fee_min=1250/100=13, sum_hi=38.
+        //     With target_u=39 (slack=1): lhs=(2500+99)*1=2599 > rhs=1*10*100=1000.
+        //     req_prev: rem_q=11 -> notional=275 -> req_prev=28 -> 28+13=41 > 39 -> OnlyHiCanCure.
+        check_box_parity(
+            "slack_pos_lhs_gt_rhs_only_hi",
+            50,
+            90,
+            100,
+            PnlDirection::AtMark,
+            true,
+            2_500,
+            0,
+            100,
+            1,
+            10,
+            1,
+            100,
+            39,
+            RangeBoxBound::OnlyHiCanCure,
+        );
+        //     Same params with target_u=41 (slack=3): lhs=2599 <= rhs=3000 (skip),
+        //     so use target_u=40 (slack=2): lhs=2599 > rhs=2000, req_prev=28, 28+13=41 > 40 -> OnlyHiCanCure;
+        //     and with e=1_500, c_d=100, r=1/10, f=1/100, hi=90, q=100, lo=50:
+        //     req_min=15, fee_min=8, sum_hi=23, req_prev (rem_q=11 -> notional=165 -> req=17), 17+8=25.
+        //     At target_u=25 (slack=2): lhs=(1500+99)*1=1599, rhs=2*10*100=2000;
+        //     wait with e=1_500, c_d=100, r=1/100, hi=90, lo=50, f=0:
+        //     rem_q=10 -> req_min_n=15000 -> notional=150 -> req_min=2;
+        //     rem_q=11 -> req_prev_n=16500 -> notional=165 -> req_prev=2 -> delta=0!
+        //     At target_u=3 (slack=1): lhs=1599*1=1599 <= rhs=1*100*100;
+        //     to get lhs > rhs while MayCureInterior: e=100, c_d=100, r=1/200, rem_q=1 (req_min_n=100, notional=1, req_min=1),
+        //     hi-1: req_prev_n=200, notional=2, req_prev=1!
+        //     With target_u=2 (slack=1): lhs=(100+99)*1=199, rhs=1*200*100=20000;
+        //     scale c_d=100, r_n=1, r_d=2, e=201, rem_q=1: req_min_n=201, notional=3, req_min=2;
+        //     hi-1: req_prev_n=402, notional=5, req_prev=3 -> +1.
+        //     With c_d=2, e=200, r_n=3, r_d=200, rem_q=1, fee_min=0:
+        //     notional_min=100, req_min=ceil(300/200)=2; notional_prev=200, req_prev=ceil(600/200)=3.
+        //     If target_u=3 (slack=1): lhs=(200+1)*3=603 > rhs=1*200*2=400, and req_prev=3 <= target_u=3 -> MayCureInterior!
+        check_box_parity(
+            "slack_pos_lhs_gt_rhs_may",
+            50,
+            99,
+            100,
+            PnlDirection::AtMark,
+            true,
+            200,
+            0,
+            2,
+            3,
+            200,
+            0,
+            100,
+            3,
+            RangeBoxBound::MayCureInterior,
+        );
+
+        // 4. #151 (R19-3) pin: C t=23004 call count & eval count at room = 16, 15, 8.
+        let pos_c = PositionSnapshot {
+            instrument_id: 3,
+            quantity_lots: 93_542,
+            mark_price_ticks: 707_069_378_540,
+            index_price_ticks: 707_069_378_540,
+            tick_size: 1,
+            contract_num: 1,
+            contract_den: 1_000_000_000,
+            lot_size: 1,
+            initial_margin: 0,
+            maintenance_margin: 0,
+            estimated_cash_release_per_lot: 0,
+            delta_notional: 0,
+            estimated_slippage_bps: 0,
+        };
+        let e_c = U256::from_u128(707_069_378_540);
+        let mut drive_c_calls = |room: u32| -> (u32, u32) {
+            let mut cur_k = 49_769_u64;
+            let mut solver_ev = 0_u32;
+            let mut calls = 0_u32;
+            let mut st = EuclidBlockState::empty();
+            queries.clear();
+            for _ in 0..1024_u32 {
+                calls += 1;
+                let mut ev = 0_u32;
+                match exact_next_cure_in_pnl_block_with_state(
+                    &pos_c,
+                    cur_k,
+                    93_542,
+                    None,
+                    e_c,
+                    PnlDirection::AtMark,
+                    U256::ZERO,
+                    c_d,
+                    297,
+                    30_000,
+                    99,
+                    10_000,
+                    654_793,
+                    0,
+                    &mut ev,
+                    room,
+                    &mut frames,
+                    &mut queries,
+                    &mut st,
+                ) {
+                    EuclidBlockStep::Exact(ans) => {
+                        solver_ev += ev;
+                        assert_eq!(ans, Some(75_297));
+                        assert!(!st.valid);
+                        return (calls, solver_ev);
+                    }
+                    EuclidBlockStep::LowerBound(next_k)
+                    | EuclidBlockStep::LowerBoundHasCure(next_k) => {
+                        assert!(next_k > cur_k && next_k <= 93_542);
+                        solver_ev += ev;
+                        if plateau_k_cures_eval(
+                            next_k,
+                            93_542,
+                            PnlDirection::AtMark,
+                            true,
+                            e_c,
+                            0,
+                            c_d,
+                            297,
+                            30_000,
+                            99,
+                            10_000,
+                            654_793,
+                        ) == Some(true)
+                        {
+                            assert_eq!(next_k, 75_297);
+                            return (calls, solver_ev);
+                        }
+                        cur_k = next_k;
+                    }
+                    EuclidBlockStep::Unsupported => panic!("unexpected Unsupported at room={room}"),
+                }
+            }
+            panic!("C t=23004 did not finish at room={room}");
+        };
+        let (calls_16, solver_ev_16) = drive_c_calls(16);
+        let (calls_15, solver_ev_15) = drive_c_calls(15);
+        let (_calls_8, solver_ev_8) = drive_c_calls(8);
+        assert!(
+            calls_15 <= calls_16 + 1,
+            "R19-3 C room=15 calls={calls_15} > calls_16+1={}",
+            calls_16 + 1
+        );
+        assert!(
+            solver_ev_15 <= solver_ev_16,
+            "R19-3 C room=15 solver_ev={solver_ev_15} > solver_ev_16={solver_ev_16}"
+        );
+        assert!(
+            solver_ev_8 <= solver_ev_16,
+            "R19-3 C room=8 solver_ev={solver_ev_8} > solver_ev_16={solver_ev_16}"
+        );
+
+        // 5. #151 (R19-4) pin: multi-chunk initial_ylift_fallback builds chunk 0 when room > 0
+        //    (instead of stateless LowerBound bailout when rem_room < first_chunk_evals) and only
+        //    returns LowerBound when evals_used >= eval_limit.
+        let specs_r4 = [RegimeCaseSpec {
+            ivs: [(0, 599), (0, 0), (0, 0), (0, 0)],
+            n_ivs: 1,
+            r_lo: 0,
+            r_hi: 1,
+            k_lo: 192_965,
+            k_hi: 202_964,
+            is_borrow: false,
+        }];
+        let ctx_r4 = EuclidProblemCtx {
+            specs: &specs_r4,
+            q: 381_634,
+            k_pnl: None,
+            block_end: 202_964,
+            dir: PnlDirection::Adverse,
+            dir_code: 2,
+            is_sell: true,
+            e_u256: U256::from_u128(2_358_064),
+            a: 2,
+            c_d,
+            c_pnl: 1,
+            rn_red: 99,
+            d_raw: 10_000,
+            r_n: 198,
+            r_d: 20_000,
+            f_n: 99,
+            f_d: 10_000,
+            target_u: 8,
+            expanded_x_total: 600,
+            total_exact_entries: 600,
+            total_chunks_all: 3,
+        };
+        let mut lv_r4 = LocalEuclidVars {
+            escalated: false,
+            has_superset: true,
+            z_rejects: 0,
+            chunk_idx: 0,
+            total_chunks: 3,
+            chunk_search_lo: 192_965,
+            chunk_search_hi: 202_964,
+            chunk_best_cure: None,
+            cur_lo: 192_965,
+            borrow_lo: 192_965,
+            m_mod: c_d * 10_000,
+            step_w: 0,
+            step_z: 1,
+        };
+        let mut st_r4 = EuclidBlockState::empty();
+        queries.clear();
+        let mut ev_r4 = 0_u32;
+        let step_r4 = initial_ylift_fallback(
+            192_964,
+            &ctx_r4,
+            &mut lv_r4,
+            &mut ev_r4,
+            4,
+            &mut queries,
+            &mut st_r4,
+        );
+        assert!(
+            step_r4.is_none(),
+            "R19-4: must build chunk 0 when rem_room > 0 even if rem_room < first_chunk_evals"
+        );
+        assert!(lv_r4.escalated, "R19-4 lv.escalated must be true");
+        assert_eq!(lv_r4.total_chunks, 3);
+        assert_eq!(queries.len(), MAX_EXACT_Y_QUERIES);
+        assert_eq!(ev_r4, 0);
+
+        // With rem_room == 0 (evals_used == eval_limit), still returns LowerBound(cur_lo) and clears state.valid.
+        st_r4.valid = true;
+        queries.clear();
+        let mut ev_r4_zero = 4_u32;
+        let step_r4_zero = initial_ylift_fallback(
+            192_964,
+            &ctx_r4,
+            &mut lv_r4,
+            &mut ev_r4_zero,
+            4,
+            &mut queries,
+            &mut st_r4,
+        );
+        assert!(matches!(
+            step_r4_zero,
+            Some(EuclidBlockStep::LowerBound(192_965))
+        ));
+        assert!(!st_r4.valid);
     }
 }
