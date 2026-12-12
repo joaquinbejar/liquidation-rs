@@ -6947,3 +6947,103 @@ fn issue_150_r19_2_q9c_214_block_end_only_prune() {
         );
     }
 }
+
+#[test]
+fn issue_155_r20_chunk_advance_linear_threshold_and_box_fast_path() {
+    let model = linear_model(521, 1_042, 10_000);
+    let pos = make_pos(3, 41_411, 6_716_001_400_000, 1, 1_000_000_000, 1, 0, &model);
+    let mm_cur = pos.maintenance_margin;
+    let target_cash = 1_000_000_000_000_i128;
+    let book = MapBook::sell_only(vec![(3, vec![lvl(6_716_001_400_000, 41_411)])]);
+    let col0 = mm_cur - 1;
+    let snap = AccountSnapshot::new(target_cash, col0, col0, pos.initial_margin, mm_cur);
+    let (bo, borders, _, _) = brute_sweep(
+        &[pos],
+        target_cash,
+        col0,
+        CloseoutTarget::Maintenance,
+        &book,
+        &cfg_with(sweep(CloseoutTarget::Maintenance), 99, 100, 521, 10_000, 1),
+        &model,
+    );
+    assert_eq!(bo, CloseoutOutcome::TargetMet);
+    let expected_lots: u64 = borders.iter().map(|b| b.2).sum();
+
+    let mut scratch = LiquidationScratch::default();
+    let plan_unlim = plan_closeout_for_phase_with_scratch(
+        155,
+        7,
+        1,
+        0,
+        &snap,
+        None,
+        LiquidationPhase::Active,
+        &[pos],
+        &[],
+        &cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            99,
+            100,
+            521,
+            10_000,
+            1_000_000,
+        ),
+        &model,
+        &book,
+        &mut scratch,
+    )
+    .unwrap();
+    assert_eq!(plan_unlim.outcome, CloseoutOutcome::TargetMet);
+    let unlim_lots: u64 = close_orders(&scratch).iter().map(|o| o.2).sum();
+    assert_eq!(unlim_lots, expected_lots);
+    // Verify monotone non-increasing lots (`>= expected_lots`), TargetMet, and evals <= budget
+    // across all budgets `[1, 4, 8, 16, 32, 48, 64, 128, 1_000_000]`, plus exact `expected_lots`
+    // (`1_422`) and `evals_used <= plan_unlim.evals_used + 1` once Phase 1 has full walk room.
+    let mut prev_lots = u64::MAX;
+    for budget in [1_u32, 4, 8, 16, 32, 48, 64, 128, 1_000_000] {
+        let plan = plan_closeout_for_phase_with_scratch(
+            155,
+            7,
+            1,
+            0,
+            &snap,
+            None,
+            LiquidationPhase::Active,
+            &[pos],
+            &[],
+            &cfg_with(
+                sweep(CloseoutTarget::Maintenance),
+                99,
+                100,
+                521,
+                10_000,
+                budget,
+            ),
+            &model,
+            &book,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(plan.outcome, CloseoutOutcome::TargetMet, "b={budget}");
+        let lots: u64 = close_orders(&scratch).iter().map(|o| o.2).sum();
+        assert!(
+            lots >= expected_lots && lots <= prev_lots,
+            "b={budget} lots={lots} prev_lots={prev_lots}"
+        );
+        prev_lots = lots;
+        assert!(
+            plan.evals_used <= budget,
+            "b={budget} evals={}",
+            plan.evals_used
+        );
+        if budget >= 64 {
+            assert_eq!(lots, expected_lots, "b={budget}");
+            assert!(
+                plan.evals_used <= plan_unlim.evals_used + 1,
+                "b={budget} evals={} > unlim+1={}",
+                plan.evals_used,
+                plan_unlim.evals_used + 1
+            );
+        }
+    }
+}
