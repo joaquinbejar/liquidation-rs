@@ -6221,7 +6221,7 @@ fn exact_next_cure_in_pnl_block_with_state(
         }
 
         let eval_limit = effective_eval_limit;
-        let step = (|| -> EuclidBlockStep {
+        let step = 'fresh: {
             let c_pnl_cd = U256::mul_u128(c_pnl, c_d);
             let (win_base, win_max_val) = if dir == PnlDirection::Favorable && !is_sell {
                 (c_pnl_cd, r_a_hi)
@@ -6292,14 +6292,14 @@ fn exact_next_cure_in_pnl_block_with_state(
                             state,
                         ) {
                             Ok(lv) => unpack_lv!(lv),
-                            Err(step) => return step,
+                            Err(step) => break 'fresh step,
                         }
                         continue;
                     }
                     if state.valid {
                         state.valid = false;
                     }
-                    return EuclidBlockStep::Exact(st_chunk_best_cure.or(k_pnl));
+                    break 'fresh EuclidBlockStep::Exact(st_chunk_best_cure.or(k_pnl));
                 }
 
                 let has_main = euclid_queries.iter().any(|q_entry| !q_entry.is_borrow);
@@ -6378,7 +6378,7 @@ fn exact_next_cure_in_pnl_block_with_state(
                             // falling back to span-doubling from h+1 only on a false borrow hit.
                             if q_entry.mod_kind == 1 && q_entry.win_k_hi == 0 && w_lo <= eff_k_hi {
                                 if *evals_used >= eval_limit {
-                                    return pause_lb!();
+                                    break 'fresh pause_lb!();
                                 }
                                 let h_full = min_k_with_mod_in_range(
                                     w_lo,
@@ -6428,20 +6428,20 @@ fn exact_next_cure_in_pnl_block_with_state(
                                     if *evals_used >= eval_limit
                                         && (!handled_full || hit_found.is_none())
                                     {
-                                        return pause_lb!();
+                                        break 'fresh pause_lb!();
                                     }
                                 }
                             }
                             if !handled_full {
                                 if zero_room_probe_saved_evals.is_some() && win_max_val > 4_096 {
-                                    return pause_lb!();
+                                    break 'fresh pause_lb!();
                                 }
                                 loop {
                                     if w_lo > eff_k_hi || best.is_some_and(|b| w_lo >= b) {
                                         break;
                                     }
                                     if *evals_used >= eval_limit {
-                                        return pause_lb!();
+                                        break 'fresh pause_lb!();
                                     }
                                     let val_s_u =
                                         U256::mul_u128(u128::from(w_lo), a).checked_sub(win_base);
@@ -6494,7 +6494,7 @@ fn exact_next_cure_in_pnl_block_with_state(
                                         euclid_ops = 0;
                                         *evals_used += 1;
                                         if *evals_used >= eval_limit {
-                                            return pause_lb!();
+                                            break 'fresh pause_lb!();
                                         }
                                     }
                                     if let Some(h) = hit_w {
@@ -6519,7 +6519,7 @@ fn exact_next_cure_in_pnl_block_with_state(
                                 }
                                 Some(rn) if rn.hi == 0 => {
                                     if *evals_used >= eval_limit {
-                                        return pause_lb!();
+                                        break 'fresh pause_lb!();
                                     }
                                     let win_r_hi = q_entry.base_r_hi.min(rn.lo - 1);
                                     let lo_m = q_entry.y_offset + q_entry.base_r_lo;
@@ -6540,14 +6540,14 @@ fn exact_next_cure_in_pnl_block_with_state(
                                         euclid_ops = 0;
                                         *evals_used += 1;
                                         if *evals_used >= eval_limit {
-                                            return pause_lb!();
+                                            break 'fresh pause_lb!();
                                         }
                                     }
                                     h
                                 }
                                 _ => {
                                     if *evals_used >= eval_limit {
-                                        return pause_lb!();
+                                        break 'fresh pause_lb!();
                                     }
                                     let h = min_k_with_mod_in_range(
                                         eff_lo,
@@ -6565,7 +6565,7 @@ fn exact_next_cure_in_pnl_block_with_state(
                                         euclid_ops = 0;
                                         *evals_used += 1;
                                         if *evals_used >= eval_limit {
-                                            return pause_lb!();
+                                            break 'fresh pause_lb!();
                                         }
                                     }
                                     h
@@ -6573,7 +6573,7 @@ fn exact_next_cure_in_pnl_block_with_state(
                             }
                         } else {
                             if *evals_used >= eval_limit {
-                                return pause_lb!();
+                                break 'fresh pause_lb!();
                             }
                             let h = min_k_with_mod_in_range(
                                 eff_lo,
@@ -6591,7 +6591,7 @@ fn exact_next_cure_in_pnl_block_with_state(
                                 euclid_ops = 0;
                                 *evals_used += 1;
                                 if *evals_used >= eval_limit {
-                                    return pause_lb!();
+                                    break 'fresh pause_lb!();
                                 }
                             }
                             h
@@ -6647,14 +6647,14 @@ fn exact_next_cure_in_pnl_block_with_state(
                             state,
                         ) {
                             Ok(lv) => unpack_lv!(lv),
-                            Err(step) => return step,
+                            Err(step) => break 'fresh step,
                         }
                         continue;
                     }
                     if state.valid {
                         state.valid = false;
                     }
-                    return EuclidBlockStep::Exact(st_chunk_best_cure.or(k_pnl));
+                    break 'fresh EuclidBlockStep::Exact(st_chunk_best_cure.or(k_pnl));
                 };
                 let Some(cures) = plateau_k_cures_eval(
                     cand, q, dir, is_sell, e_u256, a, c_d, r_n, r_d, f_n, f_d, target_u,
@@ -6662,21 +6662,21 @@ fn exact_next_cure_in_pnl_block_with_state(
                     if state.valid {
                         state.valid = false;
                     }
-                    return EuclidBlockStep::Unsupported;
+                    break 'fresh EuclidBlockStep::Unsupported;
                 };
                 if cures {
                     if st_total_chunks <= 1 {
                         if state.valid {
                             state.valid = false;
                         }
-                        return EuclidBlockStep::Exact(Some(cand));
+                        break 'fresh EuclidBlockStep::Exact(Some(cand));
                     }
                     st_chunk_best_cure = Some(st_chunk_best_cure.map_or(cand, |b| b.min(cand)));
                     if cand <= st_chunk_search_lo {
                         if state.valid {
                             state.valid = false;
                         }
-                        return EuclidBlockStep::Exact(Some(cand));
+                        break 'fresh EuclidBlockStep::Exact(Some(cand));
                     }
                     st_chunk_search_hi = st_chunk_search_hi.min(cand - 1);
                     if range_cannot_cure(
@@ -6697,7 +6697,7 @@ fn exact_next_cure_in_pnl_block_with_state(
                         if state.valid {
                             state.valid = false;
                         }
-                        return EuclidBlockStep::Exact(st_chunk_best_cure);
+                        break 'fresh EuclidBlockStep::Exact(st_chunk_best_cure);
                     }
                     if st_chunk_idx + 1 < st_total_chunks {
                         match advance_euclid_chunk_scalar(
@@ -6729,14 +6729,14 @@ fn exact_next_cure_in_pnl_block_with_state(
                             state,
                         ) {
                             Ok(lv) => unpack_lv!(lv),
-                            Err(step) => return step,
+                            Err(step) => break 'fresh step,
                         }
                         continue;
                     }
                     if state.valid {
                         state.valid = false;
                     }
-                    return EuclidBlockStep::Exact(st_chunk_best_cure);
+                    break 'fresh EuclidBlockStep::Exact(st_chunk_best_cure);
                 }
                 euclid_ops += 1;
                 if euclid_ops >= EUCLID_OPS_PER_EVAL {
@@ -6792,11 +6792,11 @@ fn exact_next_cure_in_pnl_block_with_state(
                         if state.valid {
                             state.valid = false;
                         }
-                        return EuclidBlockStep::Exact(st_chunk_best_cure.or(k_pnl));
+                        break 'fresh EuclidBlockStep::Exact(st_chunk_best_cure.or(k_pnl));
                     }
                     if u128::from(st_z_rejects) >= z_escalate_threshold {
                         if zero_room_probe_saved_evals.is_some() {
-                            return pause_lb!();
+                            break 'fresh pause_lb!();
                         }
                         match escalate_or_linear_scalar(
                             &specs[..n_specs],
@@ -6829,12 +6829,12 @@ fn exact_next_cure_in_pnl_block_with_state(
                             Ok(Some(lv)) => {
                                 unpack_lv!(lv);
                                 if *evals_used >= eval_limit {
-                                    return pause_lb!();
+                                    break 'fresh pause_lb!();
                                 }
                                 continue;
                             }
                             Ok(None) => {}
-                            Err(step) => return step,
+                            Err(step) => break 'fresh step,
                         }
                     }
                 }
@@ -6847,14 +6847,14 @@ fn exact_next_cure_in_pnl_block_with_state(
                         euclid_ops,
                     )
                 {
-                    return pause_lb!();
+                    break 'fresh pause_lb!();
                 }
                 if *evals_used >= eval_limit {
-                    return pause_lb!();
+                    break 'fresh pause_lb!();
                 }
             }
             pause_lb!()
-        })();
+        };
         if let Some(saved) = zero_room_probe_saved_evals
             && (*evals_used > saved
                 || matches!(
