@@ -5,4 +5,4 @@ edition = "2024"
 publish = false
 
 [dev-dependencies]
-liquidation-rs = { path = ".." }
+liquidation-rs = { path = "../liquidation-rs" }

@@ -1,0 +1,17 @@
+[package]
+name = "liquidation-examples"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Runnable end-to-end integration examples for liquidation-rs"
+
+[dependencies]
+liquidation-rs = { workspace = true, features = ["serde", "analytics"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"

@@ -10,10 +10,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "liquidation-rs"
-version = "0.4.0"
+name = "liquidation-backstop"
+version = "0.5.0"
+dependencies = [
+ "liquidation-core",
+ "thiserror",
+]
+
+[[package]]
+name = "liquidation-core"
+version = "0.5.0"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "liquidation-rs"
+version = "0.5.0"
+dependencies = [
+ "liquidation-backstop",
+ "liquidation-core",
 ]
 
 [[package]]
