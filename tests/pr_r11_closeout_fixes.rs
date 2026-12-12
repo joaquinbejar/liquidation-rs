@@ -7047,3 +7047,152 @@ fn issue_155_r20_chunk_advance_linear_threshold_and_box_fast_path() {
         }
     }
 }
+
+#[test]
+fn issue_157_r21_1_q7c_q9c_zero_room_free_work() {
+    let mut scratch = LiquidationScratch::default();
+    type QRow = (
+        &'static str,
+        i128,
+        i128,
+        i128,
+        u64,
+        i128,
+        u128,
+        bool,
+        u128,
+        i64,
+        i128,
+    );
+    let rows: [QRow; 5] = [
+        (
+            "Q7C-716",
+            99,
+            10_000,
+            100,
+            1,
+            3,
+            3,
+            false,
+            608_828_548,
+            1_845,
+            333_616_693,
+        ),
+        (
+            "Q7C-1180",
+            27,
+            10_000,
+            100,
+            1,
+            1,
+            4,
+            false,
+            262_663_170,
+            2_436,
+            17_275_871,
+        ),
+        (
+            "Q7C-1414",
+            27,
+            10_000,
+            100,
+            3,
+            1,
+            4,
+            true,
+            823_038_670,
+            26_924,
+            1_794_918_753,
+        ),
+        (
+            "Q7C-2309",
+            7,
+            300,
+            997,
+            1,
+            3,
+            2,
+            false,
+            398_860_464,
+            9_350,
+            261_839_653,
+        ),
+        (
+            "Q9C-354", 13, 100_000, 100, 3, 3, 1, false, 2_329_725, 2_572, 69_930,
+        ),
+    ];
+
+    for (label, rn, rd, cd, lot, cn, dp, long, mark, q, col0) in rows {
+        let model = linear_model(rn, rn * 2, rd);
+        let qty = if long { q } else { -q };
+        let pos = make_pos(1, qty, mark, cn, cd, lot, 0, &model);
+        let snap = AccountSnapshot::new(
+            1_000_000_000_000,
+            col0,
+            col0,
+            pos.initial_margin,
+            pos.maintenance_margin,
+        );
+        let px = if long { mark + dp } else { mark - dp };
+        let book = if long {
+            MapBook::sell_only(vec![(1, vec![lvl(px, q.unsigned_abs())])])
+        } else {
+            MapBook::buy_only(vec![(1, vec![lvl(px, q.unsigned_abs())])])
+        };
+        let (bo, borders, _, _) = brute_sweep(
+            &[pos],
+            1_000_000_000_000,
+            col0,
+            CloseoutTarget::Maintenance,
+            &book,
+            &cfg_with(sweep(CloseoutTarget::Maintenance), 99, 100, rn, rd, 1),
+            &model,
+        );
+        assert_eq!(bo, CloseoutOutcome::TargetMet, "{label} brute outcome");
+        let ref_lots: u64 = borders.iter().map(|b| b.2).sum();
+
+        let mut expected_ev = None;
+        for budget in [3_u32, 4, 5, 6, 7, 8, 16, 64, 1_000_000] {
+            let cfg = cfg_with(sweep(CloseoutTarget::Maintenance), 99, 100, rn, rd, budget);
+            let plan = plan_closeout_for_phase_with_scratch(
+                157,
+                7,
+                1,
+                0,
+                &snap,
+                None,
+                LiquidationPhase::Active,
+                &[pos],
+                &[],
+                &cfg,
+                &model,
+                &book,
+                &mut scratch,
+            )
+            .unwrap();
+            assert_eq!(
+                plan.outcome,
+                CloseoutOutcome::TargetMet,
+                "{label} b={budget}"
+            );
+            let lots: u64 = close_orders(&scratch).iter().map(|o| o.2).sum();
+            assert_eq!(lots, ref_lots, "{label} b={budget} lots");
+            assert!(
+                plan.evals_used <= budget,
+                "{label} b={budget} evals={}",
+                plan.evals_used
+            );
+            assert!(
+                plan.evals_used <= 3,
+                "{label} b={budget} expected <= 3 evals, got {}",
+                plan.evals_used
+            );
+            let ev_pin = *expected_ev.get_or_insert(plan.evals_used);
+            assert_eq!(
+                plan.evals_used, ev_pin,
+                "{label} b={budget} eval inversion: {} != {ev_pin}",
+                plan.evals_used
+            );
+        }
+    }
+}
