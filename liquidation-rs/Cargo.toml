@@ -18,7 +18,6 @@ serde = [
     "liquidation-core/serde",
     "liquidation-backstop/serde",
     "liquidation-analytics?/serde",
-    "dep:serde",
 ]
 analytics = ["dep:liquidation-analytics"]
 
@@ -26,12 +25,12 @@ analytics = ["dep:liquidation-analytics"]
 liquidation-analytics = { workspace = true, optional = true }
 liquidation-backstop.workspace = true
 liquidation-core.workspace = true
-serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 criterion.workspace = true
 libm.workspace = true
 proptest.workspace = true
+serde.workspace = true
 
 [[bench]]
 name = "core_bench"

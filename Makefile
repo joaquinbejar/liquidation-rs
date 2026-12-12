@@ -9,10 +9,12 @@ fmt:
 	cargo fmt --all -- --check
 
 clippy:
+	cargo clippy --locked --workspace --exclude liquidation-examples --all-targets -- -D warnings
 	cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 	cargo clippy --locked -p liquidation-rs --all-targets --no-default-features -- -D warnings
 
 msrv:
+	cargo +$(MSRV) check --locked --workspace --exclude liquidation-examples --all-targets
 	cargo +$(MSRV) check --locked --workspace --all-targets --all-features
 
 feature-matrix:
@@ -32,6 +34,7 @@ test:
 	cargo test --locked -p liquidation-core --no-default-features
 	cargo test --locked -p liquidation-backstop --no-default-features
 	cargo test --locked -p liquidation-rs --no-default-features
+	cargo test --locked --workspace --exclude liquidation-examples --all-targets
 	cargo test --locked --workspace --all-features
 
 release:

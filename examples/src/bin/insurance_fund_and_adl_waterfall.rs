@@ -51,13 +51,14 @@ fn main() -> Result<(), LiquidationError> {
         is_option: false,
         candidates: &candidates,
     }];
+    let bankrupt_positions = [liquidation_examples::sample_position(1, 10, 100)];
     let mut scratch = LiquidationScratch::with_capacity(4, 8, 4);
     let adl_plan = plan_adl_with_scratch(
         2,
         99,
         8,
         0,
-        &[],
+        &bankrupt_positions,
         300,
         &inst,
         AdlPolicy::Adr0014 {
@@ -67,6 +68,10 @@ fn main() -> Result<(), LiquidationError> {
         &Adr0014Ranking,
         &mut scratch,
     )?;
+    assert_eq!(
+        adl_plan.header.expected_position_digest,
+        position_digest(&bankrupt_positions)
+    );
     assert_eq!(adl_plan.record.y_prime, 300);
     assert_eq!(adl_plan.record.actual_assigned, 300);
 

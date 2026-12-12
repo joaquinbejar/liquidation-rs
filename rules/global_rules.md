@@ -8,12 +8,12 @@ Engineering rules and architectural invariants for the `liquidation-rs` Cargo wo
 
 `liquidation-rs` is structured as a layered multi-crate Cargo workspace (`resolver = "3"`, Rust Edition `2024`, MSRV `1.90`):
 
-1. **`liquidation-core`**: Integer-only deterministic core: `types`, `math` (`U256`, `I256`, exact `mul_div`, `RoundingMode`), `traits` (`MarginModel`, `BookLiquidityView`, `PerPositionLinearModel`), `health` (`assess_health`, `AccountHealthTracker`), `prices` (`linear`, `inverse`, `option`), `scratch` (`LiquidationScratch`, Euclid scratch), `waterfall` (`CollateralWaterfall`), `closeout` (single/affine/pro-rata closeout planner), `adl` (ADL ranking & planner), and `prelude`.
-2. **`liquidation-backstop`**: Integer-only backstop and default management depending on `liquidation-core`: `auction` (`dutch`, `penalty`), `insurance` (`InsuranceFund`, earmarks, config, decisions), `default_waterfall` (`ccp`, `socialized`), and `prelude`.
-3. **`liquidation-analytics`** *(optional via `liquidation-rs` `analytics` feature)*: Deterministic IEEE-754 `f64` + `libm` analytics depending on `liquidation-core`, `libm`, and `thiserror`: `error`, `almgren_chriss`, `cascade` (`types`, `watch`, `sim`), and `prelude`.
+1. **`liquidation-core`**: Integer-only deterministic core: `types`, `math` (`U256`, `I256`, `mul_div_i128`, `RoundingMode`), `traits` (`MarginModel`, `BookLiquidityView`, `PerPositionLinearModel`), `health` (`assess_health`, `compute_insurance_draw`, `LiquidationStateTracker`), `prices` (`linear_liquidation_price`, `inverse_liquidation_price`, `option_liquidation_price`), `scratch` (`LiquidationScratch`), `waterfall` (`plan_collateral_waterfall`, `CollateralPriority`, `WaterfallSummary`), `closeout` (`plan_batch_with_scratch`, `plan_closeout_with_scratch`), `adl` (`plan_adl_with_scratch`, `AdlPolicy`, `Adr0014Ranking`), and `prelude`.
+2. **`liquidation-backstop`**: Integer-only backstop and default management depending on `liquidation-core`: `auction` (`dutch_auction_clearing_price`, `split_liquidation_penalty`), `insurance` (`InsuranceFund`, `InsuranceFundConfig`, `DefaultWaterfallPolicy`, `ResidualDecision`, `decide_residual`), `default_waterfall` (`evaluate_ccp_waterfall`, `plan_socialized_loss`), and `prelude`.
+3. **`liquidation-analytics`** *(optional via `liquidation-rs` `analytics` feature)*: Deterministic IEEE-754 `f64` + `libm` analytics depending on `liquidation-core`, `libm`, and `thiserror`: `error` (`AnalyticsError`), `almgren_chriss` (`compute_optimal_schedule`, `calibrate_temporary_impact_eta`), `cascade` (`CascadeConfig`, `CascadeReport`, `SimulatedAccount`, `simulate_cascade`), and `prelude`.
 4. **`liquidation-rs`**: Facade crate re-exporting all modules from `liquidation-core`, `liquidation-backstop`, optional `liquidation-analytics` (as `analytics`), top-level public symbols, and `prelude` (`liquidation_rs::prelude::*`). Owns cross-crate integration tests (`liquidation-rs/tests/`) and benchmarks (`liquidation-rs/benches/`).
 5. **`examples`** (`liquidation-examples`, `publish = false`): Five runnable end-to-end integration binaries in `examples/src/bin/` plus `examples/tests/run_all_examples.rs` verifying all binaries exit with status `0`.
-6. **`alloc-tests`** *(excluded from workspace to isolate `#[global_allocator]`)*: Deterministic zero-heap-allocation verification suite for hot-path operations.
+6. **`alloc-tests`** *(excluded from workspace to isolate `#[global_allocator]`)*: Deterministic zero-heap-allocation verification suite (`liquidation-alloc-tests`) for hot-path operations.
 
 ### Dependency & Version Hygiene
 - Pin workspace dependencies in root `Cargo.toml` using **`X.X`** precision (e.g., `thiserror = "2.0"`, `serde = { version = "1.0", features = ["derive"] }`, `libm = "0.2"`, `criterion = { version = "0.8", default-features = false }`, `proptest = "1.12"`).
@@ -25,7 +25,7 @@ Engineering rules and architectural invariants for the `liquidation-rs` Cargo wo
 
 - **Strict integer determinism in core & backstop**:
   - `liquidation-core`, `liquidation-backstop`, and `liquidation-rs` MUST enforce `[lints.clippy] float_arithmetic = "deny"`.
-  - Use explicit integer rounding (`RoundingMode::Floor`, `Ceil`, `Trunc`, `HalfUp`, `HalfEven`), `U256`/`I256`, and checked/overflow-reporting helpers instead of silent wrapping or unchecked truncation.
+  - Use explicit integer rounding (`RoundingMode::Floor`, `Up`, `Down`, `TowardZero`, `HalfToEven`), `U256`/`I256`, and checked/overflow-reporting helpers instead of silent wrapping or unchecked truncation.
 - **Deterministic analytics (`liquidation-analytics`)**:
   - `liquidation-analytics` does NOT set `float_arithmetic = "deny"`, because it implements IEEE-754 `f64` Almgren-Chris optimal execution schedules and multi-round cascade simulations.
   - All transcendental/rounding operations in `liquidation-analytics` MUST use `libm` (`libm::sqrt`, `libm::sinh`, `libm::cosh`, `libm::round`, etc.) rather than platform-dependent `std` float methods.
