@@ -6811,3 +6811,70 @@ fn issue_136_r18b_1_h_rows_and_fresh_room_gt0_prune() {
         );
     }
 }
+
+#[test]
+fn issue_150_r19_2_q9c_214_block_end_only_prune() {
+    // Q9C it=214: rate = 13/100_000 (im = 26/100_000, mm = 13/100_000, fee = 13/100_000,
+    // slippage = 99/100), qty = 4_842, mark = 1_204, cn = 3, cd = 10_007, lot = 1,
+    // exec_px = 1_206 (dp = 2, long favorable), col0 = -1, cash = 1_000_000_000_000.
+    let mut scratch = LiquidationScratch::default();
+    let model = linear_model(13, 26, 100_000);
+    let pos = make_pos(1, 4_842, 1_204, 3, 10_007, 1, 0, &model);
+    let snap = AccountSnapshot::new(
+        1_000_000_000_000,
+        -1,
+        -1,
+        pos.initial_margin,
+        pos.maintenance_margin,
+    );
+    let book = MapBook::sell_only(vec![(1, vec![lvl(1_206, 4_842)])]);
+    let (bo, borders, _, _) = brute_sweep(
+        &[pos],
+        1_000_000_000_000,
+        -1,
+        CloseoutTarget::Maintenance,
+        &book,
+        &cfg_with(sweep(CloseoutTarget::Maintenance), 99, 100, 13, 100_000, 1),
+        &model,
+    );
+    assert_eq!(bo, CloseoutOutcome::TargetMet);
+    assert_eq!(borders[0].2, 4_842);
+
+    for budget in [3_u32, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256, 1_000, 1_000_000] {
+        let cfg = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            99,
+            100,
+            13,
+            100_000,
+            budget,
+        );
+        let plan = plan_closeout_for_phase_with_scratch(
+            150,
+            7,
+            1,
+            0,
+            &snap,
+            None,
+            LiquidationPhase::Active,
+            &[pos],
+            &[],
+            &cfg,
+            &model,
+            &book,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(plan.outcome, CloseoutOutcome::TargetMet, "b={budget}");
+        let lots: u64 = close_orders(&scratch).iter().map(|o| o.2).sum();
+        assert_eq!(lots, 4_842, "b={budget}");
+        assert!(
+            plan.evals_used <= budget,
+            "b={budget} evals={}",
+            plan.evals_used
+        );
+        if budget >= 5 || budget == 3 {
+            assert_eq!(plan.evals_used, 3, "b={budget}");
+        }
+    }
+}
