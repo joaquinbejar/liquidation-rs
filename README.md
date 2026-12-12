@@ -156,12 +156,20 @@ Enable optional features in `Cargo.toml` as needed (all core types and functions
 
 ```toml
 [dependencies]
-liquidation-rs = { version = "0.4", features = ["serde", "analytics"] }
+liquidation-rs = { version = "0.5", features = ["serde", "analytics"] }
 ```
+
+### Publishing Order
+
+Publishable workspace crates follow a strict topological dependency order on crates.io:
+
+1. `liquidation-core`
+2. `liquidation-backstop` and `liquidation-analytics`
+3. `liquidation-rs`
 
 ## Status
 
-`liquidation-rs` uses Rust Edition **2024** with MSRV **`1.90`** across a layered multi-crate workspace. Every crate enforces `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`. The integer crates (`liquidation-core`, `liquidation-backstop`, and `liquidation-rs`) enforce `[lints.clippy] float_arithmetic = "deny"`, while `liquidation-analytics` isolates deterministic IEEE-754 `f64` + `libm` computations without `f64::mul_add`. The workspace uses zero `HashMap`/`HashSet` and passes unit, property, acceptance, example-runner, doc-warning, hygiene, and zero-allocation (`alloc-tests`) verification gates. See [rules/global_rules.md](rules/global_rules.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [CHANGELOG.md](CHANGELOG.md).
+`liquidation-rs` is at **`v0.5.0`** using Rust Edition **2024** with MSRV **`1.90`** across a layered multi-crate workspace. Every crate enforces `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`. The integer crates (`liquidation-core`, `liquidation-backstop`, and `liquidation-rs`) enforce `[lints.clippy] float_arithmetic = "deny"`, while `liquidation-analytics` isolates deterministic IEEE-754 `f64` + `libm` computations without `f64::mul_add`. The workspace uses zero `HashMap`/`HashSet` and passes unit, property, acceptance, example-runner, doc-warning, hygiene, and zero-allocation (`alloc-tests`) verification gates. See [rules/global_rules.md](rules/global_rules.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -171,7 +179,7 @@ Add `liquidation-rs` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-liquidation-rs = "0.4"
+liquidation-rs = "0.5"
 ```
 
 ### 1. Health Assessment, Phase Tracking & Liquidation Prices
@@ -451,17 +459,18 @@ This project includes a `Makefile` with workspace targets for formatting, lintin
 
 ```sh
 make fmt             # Check rustfmt formatting (cargo fmt --all -- --check)
-make clippy          # Run clippy across workspace, all targets & features (-D warnings)
+make clippy          # Run clippy across workspace (plus liquidation-rs --no-default-features) (-D warnings)
 make msrv            # Check workspace compilation on MSRV (1.90.0)
 make feature-matrix  # Check each workspace crate across isolated feature combinations
-make test            # Run workspace test suite (--all-features, including examples)
+make test            # Run workspace tests (--all-features) + --no-default-features tests on core crates
 make release         # Run workspace test suite in --release mode (--no-fail-fast)
 make doc             # Build workspace documentation with RUSTDOCFLAGS="-D warnings"
 make alloc-test      # Run zero-allocation test suite (alloc-tests, --release)
 make hygiene         # Verify public repository hygiene (./scripts/check_public_hygiene.sh)
+make package-check   # Verify cargo package --list for all publishable crates (LICENSE present, no private files)
 make bench           # Compile Criterion benchmarks (--workspace --all-features --no-run)
 make throughput      # Run batched throughput benchmarks (-p liquidation-rs --bench throughput_bench)
-make pre-push        # Full local gate (fmt, clippy, msrv, feature-matrix, test, doc, alloc-test, hygiene, bench)
+make pre-push        # Full local gate (fmt, clippy, msrv, feature-matrix, test, doc, alloc-test, hygiene, package-check, bench)
 ```
 
 ## Contribution and Contact

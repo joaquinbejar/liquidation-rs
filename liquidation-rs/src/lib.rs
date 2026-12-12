@@ -71,7 +71,3 @@ pub use types::{
     position_digest,
 };
 pub use waterfall::{CollateralPriority, WaterfallSummary, plan_collateral_waterfall};
-
-#[cfg(doctest)]
-#[doc = include_str!("../../README.md")]
-mod _readme_doctests {}

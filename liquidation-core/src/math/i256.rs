@@ -146,7 +146,7 @@ impl I256 {
     /// Returns [`LiquidationError::ArithmeticOverflow`] if the rounded magnitude falls outside
     /// `[i128::MIN, i128::MAX]`.
     #[inline]
-    pub fn round_quotient_parts(
+    pub(crate) fn round_quotient_parts(
         neg: bool,
         q: U256,
         r: U256,

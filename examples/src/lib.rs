@@ -64,3 +64,7 @@ pub const fn sample_position(
         estimated_slippage_bps: 10,
     }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../../README.md")]
+mod _readme_doctests {}

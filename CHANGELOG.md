@@ -7,17 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-12
+
 ### Added
 - Multi-crate Cargo workspace (`resolver = "3"`, Edition `2024`, MSRV `1.90`) composed of `liquidation-core`, `liquidation-backstop`, `liquidation-analytics`, `liquidation-rs` (facade), and `liquidation-examples` (`publish = false`).
 - `prelude` module (`prelude::*`) across `liquidation-core`, `liquidation-backstop`, `liquidation-analytics`, and `liquidation-rs`.
 - Five end-to-end runnable integration examples in `examples/src/bin/` (`health_and_liquidation_prices`, `partial_and_full_closeout_flow`, `collateral_waterfall_and_auction`, `insurance_fund_and_adl_waterfall`, `almgren_chriss_and_cascade_sim`) and automated test runner `examples/tests/run_all_examples.rs`.
-- Repository engineering docs and hygiene tooling: `rules/global_rules.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `scripts/check_public_hygiene.sh`, and expanded `Makefile` targets (`feature-matrix`, `release`, `hygiene`, `pre-push`).
-- Public `I256::round_quotient_parts` method in `liquidation_core::math` for cross-crate exact rounding.
+- Repository engineering docs and hygiene tooling: `rules/global_rules.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `scripts/check_public_hygiene.sh`, per-crate `LICENSE` files, and expanded `Makefile` targets (`feature-matrix`, `release`, `package-check`, `hygiene`, `pre-push`).
+- Documented topological crates.io publish order: `liquidation-core`, then `liquidation-backstop` and `liquidation-analytics`, then `liquidation-rs`.
 
 ### Changed
+- Bumped workspace version to `0.5.0` across all workspace crates (`liquidation-core`, `liquidation-backstop`, `liquidation-analytics`, `liquidation-rs`).
 - Decomposed monolithic library modules into focused, cohesive submodules across `liquidation-core`, `liquidation-backstop`, and `liquidation-analytics`, including splitting the closeout planner and its unit tests under `liquidation-core/src/closeout/`.
 - Bumped workspace MSRV from Rust `1.88` to `1.90` and standardized `[workspace.dependencies]` versions to `X.X` (`thiserror = "2.0"`, `serde = "1.0"`, `libm = "0.2"`, `criterion = "0.8"`, `proptest = "1.12"`).
-- Moved cross-crate integration tests (`tests/*.rs`) and Criterion benchmarks (`benches/*.rs`) under `liquidation-rs/`, while keeping `alloc-tests/` updated against the facade crate.
+- Moved cross-crate integration tests (`tests/*.rs`) and Criterion benchmarks (`benches/*.rs`) under `liquidation-rs/`, moved README doctest inclusion to `liquidation-examples`, and kept `alloc-tests/` updated against the facade crate.
 
 ## [0.4.0] - 2026-06-01
 

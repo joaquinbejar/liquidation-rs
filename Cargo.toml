@@ -12,7 +12,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -27,10 +27,10 @@ serde = { version = "1.0", features = ["derive"] }
 libm = "0.2"
 criterion = { version = "0.8", default-features = false }
 proptest = "1.12"
-liquidation-core = { path = "liquidation-core", version = "0.4" }
-liquidation-backstop = { path = "liquidation-backstop", version = "0.4" }
-liquidation-analytics = { path = "liquidation-analytics", version = "0.4" }
-liquidation-rs = { path = "liquidation-rs", version = "0.4" }
+liquidation-core = { path = "liquidation-core", version = "0.5" }
+liquidation-backstop = { path = "liquidation-backstop", version = "0.5" }
+liquidation-analytics = { path = "liquidation-analytics", version = "0.5" }
+liquidation-rs = { path = "liquidation-rs", version = "0.5" }
 
 [profile.release]
 lto = "thin"

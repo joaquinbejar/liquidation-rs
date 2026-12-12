@@ -352,7 +352,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "liquidation-analytics"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libm",
  "liquidation-core",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "liquidation-backstop"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "liquidation-core",
  "serde",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "liquidation-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -379,14 +379,14 @@ dependencies = [
 
 [[package]]
 name = "liquidation-examples"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "liquidation-rs",
 ]
 
 [[package]]
 name = "liquidation-rs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "criterion",
  "libm",
