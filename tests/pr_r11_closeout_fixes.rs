@@ -6873,8 +6873,77 @@ fn issue_150_r19_2_q9c_214_block_end_only_prune() {
             "b={budget} evals={}",
             plan.evals_used
         );
-        if budget >= 5 || budget == 3 {
-            assert_eq!(plan.evals_used, 3, "b={budget}");
-        }
+        assert_eq!(plan.evals_used, 3, "b={budget}");
+    }
+
+    // Q9C it=225: rate = 27/100_000 (im = 54/100_000, mm = 27/100_000, fee = 27/100_000,
+    // slippage = 99/100), qty = 634, mark = 125, cn = 1, cd = 997, lot = 1,
+    // exec_px = 129 (dp = 4, long favorable), col0 = -1, cash = 1_000_000_000_000.
+    let model_225 = linear_model(27, 54, 100_000);
+    let pos_225 = make_pos(1, 634, 125, 1, 997, 1, 0, &model_225);
+    let snap_225 = AccountSnapshot::new(
+        1_000_000_000_000,
+        -1,
+        -1,
+        pos_225.initial_margin,
+        pos_225.maintenance_margin,
+    );
+    let book_225 = MapBook::sell_only(vec![(1, vec![lvl(129, 634)])]);
+    let (bo_225, borders_225, _, _) = brute_sweep(
+        &[pos_225],
+        1_000_000_000_000,
+        -1,
+        CloseoutTarget::Maintenance,
+        &book_225,
+        &cfg_with(sweep(CloseoutTarget::Maintenance), 99, 100, 27, 100_000, 1),
+        &model_225,
+    );
+    assert_eq!(bo_225, CloseoutOutcome::TargetMet);
+    assert_eq!(borders_225[0].2, 634);
+
+    let mut evals_1m_225 = None;
+    for budget in [3_u32, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256, 1_000, 1_000_000] {
+        let cfg = cfg_with(
+            sweep(CloseoutTarget::Maintenance),
+            99,
+            100,
+            27,
+            100_000,
+            budget,
+        );
+        let plan = plan_closeout_for_phase_with_scratch(
+            225,
+            7,
+            1,
+            0,
+            &snap_225,
+            None,
+            LiquidationPhase::Active,
+            &[pos_225],
+            &[],
+            &cfg,
+            &model_225,
+            &book_225,
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.outcome,
+            CloseoutOutcome::TargetMet,
+            "it=225 b={budget}"
+        );
+        let lots: u64 = close_orders(&scratch).iter().map(|o| o.2).sum();
+        assert_eq!(lots, 634, "it=225 b={budget}");
+        assert!(
+            plan.evals_used <= budget,
+            "it=225 b={budget} evals={}",
+            plan.evals_used
+        );
+        let expected_ev = *evals_1m_225.get_or_insert(plan.evals_used);
+        assert_eq!(
+            plan.evals_used, expected_ev,
+            "it=225 b={budget} evals={} != {expected_ev}",
+            plan.evals_used
+        );
     }
 }
