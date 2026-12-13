@@ -1,0 +1,35 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "liquidation-rs"
+version = "0.6.0a1"
+description = "Deterministic sans-I/O liquidation, backstop, and analytics engine for Python (backed by liquidation-rs)"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Joaquin Bejar", email = "jb@taunais.com" }]
+requires-python = ">=3.10"
+keywords = ["finance", "liquidation", "adl", "margin", "risk", "trading"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+
+[project.urls]
+Repository = "https://github.com/joaquinbejar/liquidation-rs"
+
+[tool.maturin]
+python-source = "python"
+module-name = "liquidation_rs._liquidation_rs"
+features = ["pyo3/extension-module"]

@@ -1,0 +1,19 @@
+[package]
+name = "liquidation-py"
+version = "0.6.0-alpha.1"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+authors = ["Joaquin Bejar <jb@taunais.com>"]
+repository = "https://github.com/joaquinbejar/liquidation-rs"
+description = "Python bindings for liquidation-rs — deterministic liquidation, backstop, and analytics engine"
+
+[lib]
+name = "_liquidation_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+liquidation-core = { path = "../liquidation-core" }
+liquidation-backstop = { path = "../liquidation-backstop" }
+liquidation-analytics = { path = "../liquidation-analytics" }
+pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py310"] }

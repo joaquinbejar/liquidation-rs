@@ -26,3 +26,18 @@ target/
 # Local planning state (not GitHub state)
 .issues/
 .docs/
+
+# Python build / test artifacts
+.venv/
+**/.venv/
+**/__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
