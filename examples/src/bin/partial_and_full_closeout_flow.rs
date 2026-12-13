@@ -29,7 +29,7 @@ fn main() -> Result<(), LiquidationError> {
 
     // 1. Phase-1 deterministic batch cancellation.
     let due = [303_u64, 101, 202, 101];
-    let queue = plan_batch_with_scratch(&due, 1, &mut scratch);
+    let queue = plan_batch_with_scratch(&due, 1, &mut scratch)?;
     assert_eq!(queue, &[101, 202, 303]);
     assert_eq!(scratch.intents_buf.len(), 3);
 

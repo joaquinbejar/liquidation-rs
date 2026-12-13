@@ -5,7 +5,7 @@ use crate::traits::{
 };
 use crate::types::{
     AccountSnapshot, CloseTimeInForce, CloseoutOrdering, CloseoutOutcome, CloseoutTarget,
-    LiquidationIntent, PositionSnapshot, ReferencePriceMode,
+    LiquidationError, LiquidationIntent, PositionSnapshot, ReferencePriceMode,
 };
 
 struct BidBook {
@@ -26,7 +26,7 @@ impl BookLiquidityView for BidBook {
 fn batch_and_stepped_closeout_basic_flow() {
     let mut scratch = LiquidationScratch::with_capacity(4, 8, 4);
     let due = [30_u64, 10, 20, 10];
-    let ordered = plan_batch_with_scratch(&due, 1, &mut scratch);
+    let ordered = plan_batch_with_scratch(&due, 1, &mut scratch).unwrap();
     assert_eq!(ordered, &[10, 20, 30]);
     assert_eq!(scratch.intents_buf.len(), 3);
 
@@ -103,4 +103,32 @@ fn batch_and_stepped_closeout_basic_flow() {
             ..
         }
     ));
+}
+
+#[test]
+fn plan_batch_u64_max_dedup_succeeds_for_single_unique_account() {
+    let mut scratch = LiquidationScratch::with_capacity(4, 8, 4);
+    let ordered = plan_batch_with_scratch(&[7, 7], u64::MAX, &mut scratch).unwrap();
+    assert_eq!(ordered, &[7]);
+    assert_eq!(
+        scratch.intents_buf,
+        vec![LiquidationIntent::CancelRestingOrders {
+            intent_id: u64::MAX,
+            account: 7,
+        }]
+    );
+}
+
+#[test]
+fn plan_batch_u64_max_overflows_for_two_unique_accounts_without_partial_intents() {
+    let mut scratch = LiquidationScratch::with_capacity(4, 8, 4);
+    scratch
+        .intents_buf
+        .push(LiquidationIntent::CancelRestingOrders {
+            intent_id: 1,
+            account: 99,
+        });
+    let err = plan_batch_with_scratch(&[7, 8], u64::MAX, &mut scratch).unwrap_err();
+    assert_eq!(err, LiquidationError::ArithmeticOverflow);
+    assert!(scratch.intents_buf.is_empty());
 }

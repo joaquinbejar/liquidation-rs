@@ -206,7 +206,7 @@ mod tests {
         let due = [3_u64, 1, 2];
 
         // Warm-up passes outside allocation counting.
-        let _ = plan_batch_with_scratch(&due, 1, &mut scratch);
+        let _ = plan_batch_with_scratch(&due, 1, &mut scratch).unwrap();
         let _ = plan_closeout_with_scratch(
             1,
             1,
@@ -282,7 +282,7 @@ mod tests {
             let h = assess_health(&snap, Some(AccountHealth::Healthy));
             let d = compute_insurance_draw(500, 200);
             let p = linear_liquidation_price(&linear).unwrap();
-            let batch = plan_batch_with_scratch(&due, 1, &mut scratch);
+            let batch = plan_batch_with_scratch(&due, 1, &mut scratch).unwrap();
             let batch_len = batch.len();
             let plan = plan_closeout_with_scratch(
                 2,
