@@ -120,8 +120,8 @@ pub struct CloseoutPlan {
 ///
 /// # Errors
 /// Returns [`LiquidationError::ArithmeticOverflow`] if assigning sequential intent identifiers starting
-/// at `start_intent_id` across the deduplicated due accounts overflows `u64`. When this occurs,
-/// `scratch.intents_buf` is left empty.
+/// at `start_intent_id` across the deduplicated due accounts overflows `u64`. When this occurs, both
+/// `scratch.due_accounts_buf` and `scratch.intents_buf` are left empty.
 pub fn plan_batch_with_scratch<'a>(
     due_accounts: &[u64],
     start_intent_id: u64,
@@ -135,18 +135,19 @@ pub fn plan_batch_with_scratch<'a>(
     scratch.due_accounts_buf.dedup();
 
     if let Some(last_offset) = scratch.due_accounts_buf.len().checked_sub(1) {
-        let last_offset_u64 =
-            u64::try_from(last_offset).map_err(|_| LiquidationError::ArithmeticOverflow)?;
-        if start_intent_id.checked_add(last_offset_u64).is_none() {
+        let overflows = u64::try_from(last_offset)
+            .ok()
+            .and_then(|offset| start_intent_id.checked_add(offset))
+            .is_none();
+        if overflows {
+            scratch.due_accounts_buf.clear();
             return Err(LiquidationError::ArithmeticOverflow);
         }
     }
 
     for (idx, &account) in scratch.due_accounts_buf.iter().enumerate() {
-        let offset = u64::try_from(idx).map_err(|_| LiquidationError::ArithmeticOverflow)?;
-        let intent_id = start_intent_id
-            .checked_add(offset)
-            .ok_or(LiquidationError::ArithmeticOverflow)?;
+        // Cannot fail: `idx <= last_offset`, which is bounded by the pre-check above.
+        let intent_id = start_intent_id + idx as u64;
         scratch
             .intents_buf
             .push(LiquidationIntent::CancelRestingOrders { intent_id, account });

@@ -130,5 +130,6 @@ fn plan_batch_u64_max_overflows_for_two_unique_accounts_without_partial_intents(
         });
     let err = plan_batch_with_scratch(&[7, 8], u64::MAX, &mut scratch).unwrap_err();
     assert_eq!(err, LiquidationError::ArithmeticOverflow);
+    assert!(scratch.due_accounts_buf.is_empty());
     assert!(scratch.intents_buf.is_empty());
 }
