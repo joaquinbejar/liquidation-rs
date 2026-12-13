@@ -404,16 +404,35 @@ fn bench_stepped_closeout_and_batch(c: &mut Criterion) {
     let due_64 = shuffled_u64s(64);
     let due_4096 = shuffled_u64s(4_096);
 
-    assert_eq!(plan_batch_with_scratch(&due_64, 1, &mut scratch).len(), 64);
+    assert_eq!(
+        plan_batch_with_scratch(&due_64, 1, &mut scratch)
+            .unwrap()
+            .len(),
+        64
+    );
     c.bench_function("plan_batch_64_accounts", |b| {
-        b.iter(|| black_box(plan_batch_with_scratch(black_box(&due_64), 1, &mut scratch).len()));
+        b.iter(|| {
+            black_box(
+                plan_batch_with_scratch(black_box(&due_64), 1, &mut scratch)
+                    .unwrap()
+                    .len(),
+            )
+        });
     });
     assert_eq!(
-        plan_batch_with_scratch(&due_4096, 1, &mut scratch).len(),
+        plan_batch_with_scratch(&due_4096, 1, &mut scratch)
+            .unwrap()
+            .len(),
         4_096
     );
     c.bench_function("plan_batch_4096_accounts", |b| {
-        b.iter(|| black_box(plan_batch_with_scratch(black_box(&due_4096), 1, &mut scratch).len()));
+        b.iter(|| {
+            black_box(
+                plan_batch_with_scratch(black_box(&due_4096), 1, &mut scratch)
+                    .unwrap()
+                    .len(),
+            )
+        });
     });
     let sweep_plan = plan_closeout_with_scratch(
         1,

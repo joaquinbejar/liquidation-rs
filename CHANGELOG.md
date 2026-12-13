@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed (Breaking for `0.6.0`)
+- **`plan_batch_with_scratch` checked intent IDs**: Changed `plan_batch_with_scratch` return type from `&'a [u64]` to `Result<&'a [u64], LiquidationError>` and replaced `saturating_add` on `start_intent_id` with `checked_add` after deduplicating due accounts, returning `Err(LiquidationError::ArithmeticOverflow)` with an empty `scratch.intents_buf` when sequential intent ID assignment would overflow `u64`.
+
 ## [0.5.0] - 2026-12-12
 
 ### Added

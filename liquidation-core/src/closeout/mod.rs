@@ -117,11 +117,16 @@ pub struct CloseoutPlan {
 ///
 /// Phase 2 (`plan_closeout_with_scratch`) MUST be called per account sequentially by the host against
 /// the real confirmed ledger and post-execution book after executing each preceding account's pass.
+///
+/// # Errors
+/// Returns [`LiquidationError::ArithmeticOverflow`] if assigning sequential intent identifiers starting
+/// at `start_intent_id` across the deduplicated due accounts overflows `u64`. When this occurs, both
+/// `scratch.due_accounts_buf` and `scratch.intents_buf` are left empty.
 pub fn plan_batch_with_scratch<'a>(
     due_accounts: &[u64],
     start_intent_id: u64,
     scratch: &'a mut LiquidationScratch,
-) -> &'a [u64] {
+) -> Result<&'a [u64], LiquidationError> {
     scratch.due_accounts_buf.clear();
     scratch.intents_buf.clear();
 
@@ -129,13 +134,25 @@ pub fn plan_batch_with_scratch<'a>(
     scratch.due_accounts_buf.sort_unstable();
     scratch.due_accounts_buf.dedup();
 
+    if let Some(last_offset) = scratch.due_accounts_buf.len().checked_sub(1) {
+        let overflows = u64::try_from(last_offset)
+            .ok()
+            .and_then(|offset| start_intent_id.checked_add(offset))
+            .is_none();
+        if overflows {
+            scratch.due_accounts_buf.clear();
+            return Err(LiquidationError::ArithmeticOverflow);
+        }
+    }
+
     for (idx, &account) in scratch.due_accounts_buf.iter().enumerate() {
-        let intent_id = start_intent_id.saturating_add(idx as u64);
+        // Cannot fail: `idx <= last_offset`, which is bounded by the pre-check above.
+        let intent_id = start_intent_id + idx as u64;
         scratch
             .intents_buf
             .push(LiquidationIntent::CancelRestingOrders { intent_id, account });
     }
-    &scratch.due_accounts_buf
+    Ok(&scratch.due_accounts_buf)
 }
 
 /// Evaluates Stage 2 (collateral waterfall) and Stage 3 (position closeout) for **one** account on its

@@ -481,16 +481,31 @@ fn main() {
     let due_64 = shuffled_u64s(64);
     let due_4096 = shuffled_u64s(4_096);
 
-    assert_eq!(plan_batch_with_scratch(&due_64, 1, &mut scratch).len(), 64);
+    assert_eq!(
+        plan_batch_with_scratch(&due_64, 1, &mut scratch)
+            .unwrap()
+            .len(),
+        64
+    );
     let s8 = measure("plan_batch_64_accounts", 1, 256, 2_000, || {
-        let _ = black_box(plan_batch_with_scratch(black_box(&due_64), 1, &mut scratch).len());
+        let _ = black_box(
+            plan_batch_with_scratch(black_box(&due_64), 1, &mut scratch)
+                .unwrap()
+                .len(),
+        );
     });
     assert_eq!(
-        plan_batch_with_scratch(&due_4096, 1, &mut scratch).len(),
+        plan_batch_with_scratch(&due_4096, 1, &mut scratch)
+            .unwrap()
+            .len(),
         4_096
     );
     let s_batch_4096 = measure("plan_batch_4096_accounts", 1, 8, 1_000, || {
-        let _ = black_box(plan_batch_with_scratch(black_box(&due_4096), 1, &mut scratch).len());
+        let _ = black_box(
+            plan_batch_with_scratch(black_box(&due_4096), 1, &mut scratch)
+                .unwrap()
+                .len(),
+        );
     });
     let sweep_plan = plan_closeout_with_scratch(
         1,

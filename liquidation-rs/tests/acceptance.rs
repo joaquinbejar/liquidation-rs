@@ -247,7 +247,7 @@ fn two_account_sequential_phase2_on_real_confirmed_book() {
     // Claude L2-1 acceptance test: plan_batch emits ONLY Phase-1 cancels in AccountId order;
     // executing Account 1 depletes real book before planning Account 2.
     let mut scratch = LiquidationScratch::with_capacity(4, 16, 8);
-    let queue = plan_batch_with_scratch(&[20, 10, 20], 1, &mut scratch);
+    let queue = plan_batch_with_scratch(&[20, 10, 20], 1, &mut scratch).unwrap();
     assert_eq!(queue, &[10, 20]);
     assert_eq!(
         scratch.intents_buf,
