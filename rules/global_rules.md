@@ -14,10 +14,11 @@ Engineering rules and architectural invariants for the `liquidation-rs` Cargo wo
 4. **`liquidation-rs`**: Facade crate re-exporting all modules from `liquidation-core`, `liquidation-backstop`, optional `liquidation-analytics` (as `analytics`), top-level public symbols, and `prelude` (`liquidation_rs::prelude::*`). Owns cross-crate integration tests (`liquidation-rs/tests/`) and benchmarks (`liquidation-rs/benches/`).
 5. **`examples`** (`liquidation-examples`, `publish = false`): Five runnable end-to-end integration binaries in `examples/src/bin/` plus `examples/tests/run_all_examples.rs` verifying all binaries exit with status `0`.
 6. **`alloc-tests`** *(excluded from workspace to isolate `#[global_allocator]`)*: Deterministic zero-heap-allocation verification suite (`liquidation-alloc-tests`) for hot-path operations.
+7. **`liquidation-ffi`**: Stable C11 ABI (`0.1`) bindings (`cdylib`, `staticlib`, `rlib`) over `liquidation-core` and `liquidation-backstop`, with `cbindgen`-generated `liquidation-ffi/include/liquidation.h` and companion header-only C++20 RAII wrapper (`liquidation-cpp/include/liquidation.hpp`).
 
 ### Dependency & Version Hygiene
 - Pin workspace dependencies in root `Cargo.toml` using **`X.X`** precision (e.g., `thiserror = "2.0"`, `serde = { version = "1.0", features = ["derive"] }`, `libm = "0.2"`, `criterion = { version = "0.8", default-features = false }`, `proptest = "1.12"`).
-- Keep dependency direction strictly acyclic: `liquidation-core` <- (`liquidation-backstop`, `liquidation-analytics`) <- `liquidation-rs` <- `examples` / `alloc-tests`.
+- Keep dependency direction strictly acyclic: `liquidation-core` <- (`liquidation-backstop`, `liquidation-analytics`) <- `liquidation-rs` <- `examples` / `alloc-tests`, and (`liquidation-core`, `liquidation-backstop`) <- `liquidation-ffi`.
 
 ---
 
@@ -38,9 +39,14 @@ Engineering rules and architectural invariants for the `liquidation-rs` Cargo wo
 
 ## 3. Safety, Lints & Zero-Allocation Invariants
 
-- Every workspace crate MUST enforce:
+- Every pure-Rust library and example crate (`liquidation-core`, `liquidation-backstop`, `liquidation-analytics`, `liquidation-rs`, `examples`) MUST enforce:
   - `unsafe_code = "forbid"`
   - `missing_docs = "deny"`
+- **`liquidation-ffi`-only `unsafe` exception**:
+  - `liquidation-ffi` is the sole workspace crate permitted to contain `unsafe` code for the `extern "C"` ABI boundary.
+  - `liquidation-ffi` MUST enforce `unsafe_op_in_unsafe_fn = "deny"`, `undocumented_unsafe_blocks = "deny"`, `missing_docs = "deny"`, and `float_arithmetic = "deny"`.
+  - Every `unsafe` block MUST carry a `// SAFETY:` justification comment, and every `unsafe fn` MUST document a `# Safety` section.
+  - Every `extern "C"` entry point MUST run inside `std::panic::catch_unwind`, validate `struct_size` / pointers / alignment / enums before forming Rust references or slices, and poison mutable handles on caught panics.
 - **Zero-allocation hot paths**:
   - Steady-state closeout, health, collateral waterfall, auction, and ADL operations reuse caller-owned `LiquidationScratch` buffers and preallocated structures.
   - Changes touching hot paths MUST pass `make alloc-test` (confirming `0` unexpected heap allocations in `alloc-tests`).

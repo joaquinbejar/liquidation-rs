@@ -5,6 +5,7 @@ members = [
     "liquidation-backstop",
     "liquidation-analytics",
     "liquidation-rs",
+    "liquidation-ffi",
     "examples",
 ]
 exclude = [
