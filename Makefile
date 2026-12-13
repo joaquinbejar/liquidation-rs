@@ -144,8 +144,8 @@ pkg-config-check:
 
 py-test:
 	@if [ ! -d "$(PY_VENV)" ]; then \
-		python3 -m venv "$(PY_VENV)"; \
-		"$(PY_VENV)/bin/pip" install --upgrade pip maturin pytest mypy; \
+		uv venv "$(PY_VENV)" --python 3.12; \
+		uv pip install --python "$(PY_VENV)/bin/python" maturin pytest mypy; \
 	fi
 	VIRTUAL_ENV="$(abspath $(PY_VENV))" "$(PY_VENV)/bin/maturin" develop --release --manifest-path liquidation-py/Cargo.toml
 	"$(PY_VENV)/bin/pytest" -v liquidation-py/tests/
