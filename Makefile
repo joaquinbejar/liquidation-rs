@@ -12,7 +12,7 @@ FFI_LIB := target/debug/libliquidation_ffi.a
 ifeq ($(UNAME_S),Linux)
 	FFI_LINK_FLAGS := -lpthread -ldl -lm
 else
-	FFI_LINK_FLAGS := -lpthread -ldl -lm
+	FFI_LINK_FLAGS :=
 endif
 
 .PHONY: all fmt clippy msrv feature-matrix test release doc alloc-test hygiene package-check bench throughput ffi-header ffi-header-check c-test cpp-test pkg-config-check pre-push
@@ -122,14 +122,15 @@ cpp-test:
 
 pkg-config-check:
 	cargo build --locked -p $(FFI_CRATE)
-	@tmp_dir=$$(mktemp -d); \
+	@ver=$$(cargo pkgid -p $(FFI_CRATE) | sed -E 's/.*[#@]//'); \
+	tmp_dir=$$(mktemp -d); \
 	trap 'rm -rf "$$tmp_dir"' EXIT; \
 	mkdir -p "$$tmp_dir/lib"; \
 	cp $(FFI_LIB) "$$tmp_dir/lib/"; \
 	sed -e "s|@PREFIX@|$$(pwd)|g" \
 		-e "s|@LIBDIR@|$$tmp_dir/lib|g" \
 		-e "s|@INCLUDEDIR@|$$(pwd)/$(FFI_CRATE)/include|g" \
-		-e "s|@VERSION@|0.5.0|g" \
+		-e "s|@VERSION@|$$ver|g" \
 		-e "s|@LIBS_PRIVATE@|$(FFI_LINK_FLAGS)|g" \
 		$(FFI_CRATE)/liquidation_ffi.pc.in > "$$tmp_dir/liquidation_ffi.pc"; \
 	PKG_CONFIG_PATH="$$tmp_dir" pkg-config --cflags --libs --static liquidation_ffi >/dev/null; \

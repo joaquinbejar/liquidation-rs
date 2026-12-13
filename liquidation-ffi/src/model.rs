@@ -4,7 +4,7 @@ use liquidation_core::traits::{LinearInstrumentRates, PerPositionLinearModel};
 use liquidation_core::types::{LiquidationError, PositionSnapshot};
 
 use crate::error::{FfiError, LIQ_STATUS_INVALID_PARAMETERS};
-use crate::guard::{check_non_overlap, decode_slice, ffi_guard, read_ref, write_ref};
+use crate::guard::{check_non_overlap, decode_slice, ffi_guard, read_ref, write_uninit};
 use crate::types::{liq_i128_t, liq_position_snapshot_t};
 
 /// Exact rational IM/MM rate schedule for a single instrument (`im_rate_num / rate_den`,
@@ -76,12 +76,14 @@ pub unsafe extern "C" fn liq_linear_model_create(
     out_model: *mut *mut liq_linear_model_t,
 ) -> crate::error::liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees pointer validity for the duration of the call.
+        check_non_overlap(entries, entries_len, out_model, 1)?;
+        check_non_overlap(default_rates, 1, out_model, 1)?;
+        // SAFETY: Non-overlap checked above; caller guarantees pointer validity for the call.
         let default_ref = unsafe { read_ref(default_rates)? };
-        // SAFETY: Caller guarantees pointer validity for the duration of the call.
-        let out_ref = unsafe { write_ref(out_model)? };
-        // SAFETY: `decode_slice` validates non-null (when len > 0), alignment, and byte bounds.
+        // SAFETY: Non-overlap checked above; `decode_slice` validates non-null (when len > 0), alignment, and byte bounds.
         let entries_slice = unsafe { decode_slice(entries, entries_len)? };
+        // SAFETY: Non-overlap checked above; caller guarantees writable output slot.
+        let out_slot = unsafe { write_uninit(out_model)? };
 
         let max_elems =
             (isize::MAX as usize) / core::mem::size_of::<(u64, LinearInstrumentRates)>().max(1);
@@ -103,7 +105,7 @@ pub unsafe extern "C" fn liq_linear_model_create(
         }
 
         let inner = PerPositionLinearModel::new(parsed, LinearInstrumentRates::from(default_ref))?;
-        *out_ref = Box::into_raw(Box::new(liq_linear_model_t { inner }));
+        out_slot.write(Box::into_raw(Box::new(liq_linear_model_t { inner })));
         Ok(())
     })
 }
@@ -139,9 +141,9 @@ pub unsafe extern "C" fn liq_linear_model_rates_for(
     ffi_guard(|| {
         // SAFETY: Caller guarantees valid immutable `liq_linear_model_t`.
         let model_ref = unsafe { read_ref(model)? };
-        // SAFETY: Caller guarantees valid writable `liq_linear_instrument_rates_t`.
-        let out_ref = unsafe { write_ref(out_rates)? };
-        *out_ref = model_ref.inner.rates_for(instrument_id).into();
+        // SAFETY: Caller guarantees valid writable `liq_linear_instrument_rates_t` slot.
+        let out_slot = unsafe { write_uninit(out_rates)? };
+        out_slot.write(model_ref.inner.rates_for(instrument_id).into());
         Ok(())
     })
 }
@@ -162,15 +164,17 @@ pub unsafe extern "C" fn liq_linear_model_margin_for(
     out_mm: *mut liq_i128_t,
 ) -> crate::error::liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid pointers.
-        let model_ref = unsafe { read_ref(model)? };
-        // SAFETY: Caller guarantees valid slice when `positions_len > 0`.
-        let pos_slice = unsafe { decode_slice(positions, positions_len)? };
         check_non_overlap(out_im, 1, out_mm, 1)?;
-        // SAFETY: Non-overlapping verified above.
-        let im_ref = unsafe { write_ref(out_im)? };
-        // SAFETY: Non-overlapping verified above.
-        let mm_ref = unsafe { write_ref(out_mm)? };
+        check_non_overlap(positions, positions_len, out_im, 1)?;
+        check_non_overlap(positions, positions_len, out_mm, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid pointers.
+        let model_ref = unsafe { read_ref(model)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid slice when `positions_len > 0`.
+        let pos_slice = unsafe { decode_slice(positions, positions_len)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slots.
+        let im_slot = unsafe { write_uninit(out_im)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slots.
+        let mm_slot = unsafe { write_uninit(out_mm)? };
 
         let mut total_im = 0_i128;
         let mut total_mm = 0_i128;
@@ -184,8 +188,8 @@ pub unsafe extern "C" fn liq_linear_model_margin_for(
                 .checked_add(mm)
                 .ok_or(LiquidationError::ArithmeticOverflow)?;
         }
-        *im_ref = total_im.into();
-        *mm_ref = total_mm.into();
+        im_slot.write(total_im.into());
+        mm_slot.write(total_mm.into());
         Ok(())
     })
 }
@@ -203,21 +207,23 @@ pub unsafe extern "C" fn liq_linear_model_position_margin(
     out_mm: *mut liq_i128_t,
 ) -> crate::error::liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid pointers.
-        let model_ref = unsafe { read_ref(model)? };
-        // SAFETY: Caller guarantees valid snapshot pointer.
-        let pos_ref = unsafe { read_ref(pos)? };
         check_non_overlap(out_im, 1, out_mm, 1)?;
-        // SAFETY: Non-overlapping verified above.
-        let im_ref = unsafe { write_ref(out_im)? };
-        // SAFETY: Non-overlapping verified above.
-        let mm_ref = unsafe { write_ref(out_mm)? };
+        check_non_overlap(pos, 1, out_im, 1)?;
+        check_non_overlap(pos, 1, out_mm, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid pointers.
+        let model_ref = unsafe { read_ref(model)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid snapshot pointer.
+        let pos_ref = unsafe { read_ref(pos)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slots.
+        let im_slot = unsafe { write_uninit(out_im)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slots.
+        let mm_slot = unsafe { write_uninit(out_mm)? };
 
         let (im, mm) = model_ref
             .inner
             .position_margin(&PositionSnapshot::from(pos_ref))?;
-        *im_ref = im.into();
-        *mm_ref = mm.into();
+        im_slot.write(im.into());
+        mm_slot.write(mm.into());
         Ok(())
     })
 }

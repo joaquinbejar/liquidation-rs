@@ -9,7 +9,7 @@ use liquidation_core::types::{PlanHeader, PositionSnapshot, TimestampNs, positio
 use crate::error::{FfiError, LIQ_STATUS_INVALID_PARAMETERS, liq_status_t};
 use crate::guard::{
     Poisonable, check_bool, check_non_overlap, check_struct_size, decode_slice, ffi_guard,
-    ffi_guard_ptr_mut, ffi_guard_ptr_read, read_ref, write_ref,
+    ffi_guard_ptr_mut, ffi_guard_ptr_read, read_ref, write_sized_uninit, write_uninit,
 };
 use crate::types::{
     account_health_from_c, account_health_to_c, close_outcome_from_c, closeout_outcome_from_c,
@@ -88,16 +88,17 @@ pub unsafe extern "C" fn liq_assess_health(
     out_health: *mut u32,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid snapshot pointer.
+        check_non_overlap(snapshot, 1, out_health, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid snapshot pointer.
         let snap = unsafe { read_ref(snapshot)? }.decode()?;
         let prev = if check_bool(has_previous)? {
             Some(account_health_from_c(previous)?)
         } else {
             None
         };
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_health)? };
-        *out_ref = account_health_to_c(assess_health(&snap, prev));
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_health)? };
+        out_slot.write(account_health_to_c(assess_health(&snap, prev)));
         Ok(())
     })
 }
@@ -113,13 +114,12 @@ pub unsafe extern "C" fn liq_compute_insurance_draw(
     out_draw: *mut liq_insurance_draw_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_draw)? };
-        check_struct_size::<liq_insurance_draw_t>(out_ref.struct_size)?;
-        *out_ref = liq_insurance_draw_t::from_core(compute_insurance_draw(
+        // SAFETY: Caller guarantees valid writable slot with `struct_size` set.
+        let out_slot = unsafe { write_sized_uninit(out_draw)? };
+        out_slot.write(liq_insurance_draw_t::from_core(compute_insurance_draw(
             shortfall.into(),
             available_fund.into(),
-        ));
+        )));
         Ok(())
     })
 }
@@ -136,10 +136,11 @@ pub unsafe extern "C" fn liq_position_digest(
     out_digest: *mut u64,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: `decode_slice` checks `(NULL, len > 0)`, alignment, and byte bounds.
+        check_non_overlap(positions, positions_len, out_digest, 1)?;
+        // SAFETY: Non-overlapping verified above; `decode_slice` checks `(NULL, len > 0)`, alignment, and byte bounds.
         let slice = unsafe { decode_slice(positions, positions_len)? };
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_digest)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_digest)? };
 
         const STACK_CAP: usize = 16;
         if slice.len() <= STACK_CAP {
@@ -161,13 +162,13 @@ pub unsafe extern "C" fn liq_position_digest(
             for (dst, src) in stack[..slice.len()].iter_mut().zip(slice.iter()) {
                 *dst = PositionSnapshot::from(src);
             }
-            *out_ref = position_digest(&stack[..slice.len()]);
+            out_slot.write(position_digest(&stack[..slice.len()]));
         } else {
             let mut vec = Vec::with_capacity(slice.len());
             for src in slice {
                 vec.push(PositionSnapshot::from(src));
             }
-            *out_ref = position_digest(&vec);
+            out_slot.write(position_digest(&vec));
         }
         Ok(())
     })
@@ -215,18 +216,19 @@ pub unsafe extern "C" fn liq_state_tracker_create(
     out_tracker: *mut *mut liq_state_tracker_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_tracker)? };
+        check_non_overlap(config, 1, out_tracker, 1)?;
         let cfg = if config.is_null() {
             MarginCallConfig::default()
         } else {
-            // SAFETY: Caller guarantees valid config pointer when non-null.
+            // SAFETY: Non-overlapping verified above; caller guarantees valid config pointer when non-null.
             unsafe { read_ref(config)? }.decode()?
         };
-        *out_ref = Box::into_raw(Box::new(liq_state_tracker_t {
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_tracker)? };
+        out_slot.write(Box::into_raw(Box::new(liq_state_tracker_t {
             inner: LiquidationStateTracker::new(cfg),
             poisoned: false,
-        }));
+        })));
         Ok(())
     })
 }
@@ -255,15 +257,14 @@ pub unsafe extern "C" fn liq_state_tracker_phase(
     tracker: *const liq_state_tracker_t,
     out_phase: *mut liq_phase_state_t,
 ) -> liq_status_t {
+    let body = |t: &liq_state_tracker_t| -> Result<(), FfiError> {
+        // SAFETY: Caller guarantees valid writable slot with `struct_size` set.
+        let out_slot = unsafe { write_sized_uninit(out_phase)? };
+        out_slot.write(liq_phase_state_t::from_core(t.inner.phase()));
+        Ok(())
+    };
     // SAFETY: Caller guarantees `tracker` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_read(tracker, |t| {
-            let out_ref = write_ref(out_phase)?;
-            check_struct_size::<liq_phase_state_t>(out_ref.struct_size)?;
-            *out_ref = liq_phase_state_t::from_core(t.inner.phase());
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_read(tracker, body) }
 }
 
 /// Reads the most recently assessed health from `tracker`.
@@ -277,25 +278,26 @@ pub unsafe extern "C" fn liq_state_tracker_last_health(
     out_has_health: *mut u8,
     out_health: *mut u32,
 ) -> liq_status_t {
-    // SAFETY: Caller guarantees `tracker` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_read(tracker, |t| {
-            check_non_overlap(out_has_health, 1, out_health, 1)?;
-            let has_ref = write_ref(out_has_health)?;
-            let health_ref = write_ref(out_health)?;
-            match t.inner.last_health() {
-                Some(h) => {
-                    *has_ref = 1;
-                    *health_ref = account_health_to_c(h);
-                }
-                None => {
-                    *has_ref = 0;
-                    *health_ref = 0;
-                }
+    let body = |t: &liq_state_tracker_t| -> Result<(), FfiError> {
+        check_non_overlap(out_has_health, 1, out_health, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slots.
+        let has_slot = unsafe { write_uninit(out_has_health)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slots.
+        let health_slot = unsafe { write_uninit(out_health)? };
+        match t.inner.last_health() {
+            Some(h) => {
+                has_slot.write(1);
+                health_slot.write(account_health_to_c(h));
             }
-            Ok(())
-        })
-    }
+            None => {
+                has_slot.write(0);
+                health_slot.write(0);
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `tracker` is valid when non-null.
+    unsafe { ffi_guard_ptr_read(tracker, body) }
 }
 
 /// Reads the configured cure target from `tracker`.
@@ -307,14 +309,14 @@ pub unsafe extern "C" fn liq_state_tracker_cure_target(
     tracker: *const liq_state_tracker_t,
     out_target: *mut u32,
 ) -> liq_status_t {
+    let body = |t: &liq_state_tracker_t| -> Result<(), FfiError> {
+        // SAFETY: Caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_target)? };
+        out_slot.write(closeout_target_to_c(t.inner.cure_target()));
+        Ok(())
+    };
     // SAFETY: Caller guarantees `tracker` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_read(tracker, |t| {
-            let out_ref = write_ref(out_target)?;
-            *out_ref = closeout_target_to_c(t.inner.cure_target());
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_read(tracker, body) }
 }
 
 /// Updates `tracker` phase from `snapshot` and monotonic `now_ns`.
@@ -329,17 +331,18 @@ pub unsafe extern "C" fn liq_state_tracker_on_snapshot(
     now_ns: u64,
     out_phase: *mut liq_phase_state_t,
 ) -> liq_status_t {
+    let body = |t: &mut liq_state_tracker_t| -> Result<(), FfiError> {
+        check_non_overlap(snapshot, 1, out_phase, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid snapshot pointer.
+        let snap = unsafe { read_ref(snapshot)? }.decode()?;
+        // SAFETY: Non-overlapping verified above; caller guarantees writable slot with `struct_size` set.
+        let out_slot = unsafe { write_sized_uninit(out_phase)? };
+        let phase = t.inner.on_snapshot(&snap, TimestampNs(now_ns))?;
+        out_slot.write(liq_phase_state_t::from_core(phase));
+        Ok(())
+    };
     // SAFETY: Caller guarantees `tracker` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(tracker, |t| {
-            let snap = read_ref(snapshot)?.decode()?;
-            let out_ref = write_ref(out_phase)?;
-            check_struct_size::<liq_phase_state_t>(out_ref.struct_size)?;
-            let phase = t.inner.on_snapshot(&snap, TimestampNs(now_ns))?;
-            *out_ref = liq_phase_state_t::from_core(phase);
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_mut(tracker, body) }
 }
 
 /// Updates `tracker` phase from `snapshot`, monotonic `now_ns`, and explicit `has_open_positions`.
@@ -355,20 +358,21 @@ pub unsafe extern "C" fn liq_state_tracker_on_snapshot_with_open_positions(
     has_open_positions: u8,
     out_phase: *mut liq_phase_state_t,
 ) -> liq_status_t {
+    let body = |t: &mut liq_state_tracker_t| -> Result<(), FfiError> {
+        check_non_overlap(snapshot, 1, out_phase, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid snapshot pointer.
+        let snap = unsafe { read_ref(snapshot)? }.decode()?;
+        let open_pos = check_bool(has_open_positions)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees writable slot with `struct_size` set.
+        let out_slot = unsafe { write_sized_uninit(out_phase)? };
+        let phase =
+            t.inner
+                .on_snapshot_with_open_positions(&snap, TimestampNs(now_ns), open_pos)?;
+        out_slot.write(liq_phase_state_t::from_core(phase));
+        Ok(())
+    };
     // SAFETY: Caller guarantees `tracker` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(tracker, |t| {
-            let snap = read_ref(snapshot)?.decode()?;
-            let open_pos = check_bool(has_open_positions)?;
-            let out_ref = write_ref(out_phase)?;
-            check_struct_size::<liq_phase_state_t>(out_ref.struct_size)?;
-            let phase =
-                t.inner
-                    .on_snapshot_with_open_positions(&snap, TimestampNs(now_ns), open_pos)?;
-            *out_ref = liq_phase_state_t::from_core(phase);
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_mut(tracker, body) }
 }
 
 /// Transitions `tracker` into `LIQ_PHASE_AUCTION_PENDING`.
@@ -381,14 +385,13 @@ pub unsafe extern "C" fn liq_state_tracker_on_auction_started(
     auction_id: u64,
     deadline_ns: u64,
 ) -> liq_status_t {
+    let body = |t: &mut liq_state_tracker_t| -> Result<(), FfiError> {
+        t.inner
+            .on_auction_started(auction_id, TimestampNs(deadline_ns));
+        Ok(())
+    };
     // SAFETY: Caller guarantees `tracker` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(tracker, |t| {
-            t.inner
-                .on_auction_started(auction_id, TimestampNs(deadline_ns));
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_mut(tracker, body) }
 }
 
 /// Applies the outcome of a Stage-2/3 closeout plan and writes the resulting `liq_xynthex_outcome_t`.
@@ -403,17 +406,19 @@ pub unsafe extern "C" fn liq_state_tracker_on_closeout_result(
     has_deficit: u8,
     out_xynthex_outcome: *mut u32,
 ) -> liq_status_t {
+    let body = |t: &mut liq_state_tracker_t| -> Result<(), FfiError> {
+        let out_c = closeout_outcome_from_c(outcome)?;
+        let has_open = check_bool(has_open_positions_or_sellable)?;
+        let deficit = check_bool(has_deficit)?;
+        // SAFETY: Caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_xynthex_outcome)? };
+        out_slot.write(xynthex_outcome_to_c(
+            t.inner.on_closeout_result(out_c, has_open, deficit),
+        ));
+        Ok(())
+    };
     // SAFETY: Caller guarantees `tracker` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(tracker, |t| {
-            let out_c = closeout_outcome_from_c(outcome)?;
-            let has_open = check_bool(has_open_positions_or_sellable)?;
-            let deficit = check_bool(has_deficit)?;
-            let out_ref = write_ref(out_xynthex_outcome)?;
-            *out_ref = xynthex_outcome_to_c(t.inner.on_closeout_result(out_c, has_open, deficit));
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_mut(tracker, body) }
 }
 
 /// Records a terminal confirmed deficit resolution outcome and writes the `liq_xynthex_outcome_t`.
@@ -426,13 +431,13 @@ pub unsafe extern "C" fn liq_state_tracker_on_deficit_resolved(
     outcome: u32,
     out_xynthex_outcome: *mut u32,
 ) -> liq_status_t {
+    let body = |t: &mut liq_state_tracker_t| -> Result<(), FfiError> {
+        let close_c = close_outcome_from_c(outcome)?;
+        // SAFETY: Caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_xynthex_outcome)? };
+        out_slot.write(xynthex_outcome_to_c(t.inner.on_deficit_resolved(close_c)));
+        Ok(())
+    };
     // SAFETY: Caller guarantees `tracker` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(tracker, |t| {
-            let close_c = close_outcome_from_c(outcome)?;
-            let out_ref = write_ref(out_xynthex_outcome)?;
-            *out_ref = xynthex_outcome_to_c(t.inner.on_deficit_resolved(close_c));
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_mut(tracker, body) }
 }

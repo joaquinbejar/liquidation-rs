@@ -358,33 +358,32 @@ pub(crate) fn tls_record_error(err: &FfiError) {
 /// `out` must be a valid, aligned, writable `liq_error_detail_t` with `out->struct_size == sizeof(liq_error_detail_t)`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn liq_last_error_detail(out: *mut liq_error_detail_t) -> liq_status_t {
-    if out.is_null() {
-        return LIQ_STATUS_NULL_POINTER;
-    }
-    #[allow(clippy::manual_is_multiple_of)]
-    if (out as usize) % core::mem::align_of::<liq_error_detail_t>() != 0 {
-        return LIQ_STATUS_INVALID_ALIGNMENT;
-    }
-    // SAFETY: Non-null and aligned checked above; caller guarantees writable `liq_error_detail_t`.
-    let out_ref = unsafe { &mut *out };
-    if out_ref.struct_size as usize != core::mem::size_of::<liq_error_detail_t>() {
-        return LIQ_STATUS_INVALID_STRUCT_SIZE;
-    }
+    // SAFETY: Caller guarantees `out` is valid, aligned, exclusively writable, and has
+    // `struct_size` initialized at offset 0.
+    let out_slot = match unsafe { crate::guard::write_sized_uninit(out) } {
+        Ok(slot) => slot,
+        Err(err) => return err.status(),
+    };
     LAST_ERROR.with(|cell| {
         // SAFETY: Thread-local `UnsafeCell` is read solely on the owning thread with no active mutable borrow.
         let state = unsafe { &*cell.get() };
-        out_ref.status = state.status;
-        out_ref.precondition_field = state.precondition_field;
-        out_ref._pad0 = 0;
-        out_ref.stale_expected_seq = state.stale_expected_seq;
-        out_ref.stale_actual_seq = state.stale_actual_seq;
-        out_ref.precondition_expected = state.precondition_expected;
-        out_ref.precondition_actual = state.precondition_actual;
-        out_ref.non_mono_prev_ns = state.non_mono_prev_ns;
-        out_ref.non_mono_now_ns = state.non_mono_now_ns;
-        for (dst, &src) in out_ref.message.iter_mut().zip(state.message.iter()) {
+        let mut msg = [0 as c_char; 256];
+        for (dst, &src) in msg.iter_mut().zip(state.message.iter()) {
             *dst = src as c_char;
         }
+        out_slot.write(liq_error_detail_t {
+            struct_size: core::mem::size_of::<liq_error_detail_t>() as u32,
+            status: state.status,
+            precondition_field: state.precondition_field,
+            _pad0: 0,
+            stale_expected_seq: state.stale_expected_seq,
+            stale_actual_seq: state.stale_actual_seq,
+            precondition_expected: state.precondition_expected,
+            precondition_actual: state.precondition_actual,
+            non_mono_prev_ns: state.non_mono_prev_ns,
+            non_mono_now_ns: state.non_mono_now_ns,
+            message: msg,
+        });
     });
     LIQ_STATUS_OK
 }

@@ -12,7 +12,10 @@ use liquidation_core::prices::{
 use liquidation_core::types::PositionSnapshot;
 
 use crate::error::{FfiError, liq_status_t};
-use crate::guard::{check_bool, check_struct_size, decode_slice, ffi_guard, read_ref, write_ref};
+use crate::guard::{
+    check_bool, check_non_overlap, check_struct_size, decode_slice, ffi_guard, read_ref,
+    write_sized_uninit,
+};
 use crate::model::liq_linear_model_t;
 use crate::types::{liq_account_snapshot_t, liq_i128_t, liq_position_snapshot_t, liq_u128_t};
 
@@ -237,12 +240,12 @@ pub unsafe extern "C" fn liq_linear_liquidation_price(
     out_result: *mut liq_price_result_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid pointers.
+        check_non_overlap(params, 1, out_result, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid pointers.
         let p = unsafe { read_ref(params)? }.decode()?;
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_result)? };
-        check_struct_size::<liq_price_result_t>(out_ref.struct_size)?;
-        *out_ref = liq_price_result_t::from_core(linear_liquidation_price(&p)?);
+        // SAFETY: Non-overlapping verified above; caller guarantees writable slot with `struct_size` set.
+        let out_slot = unsafe { write_sized_uninit(out_result)? };
+        out_slot.write(liq_price_result_t::from_core(linear_liquidation_price(&p)?));
         Ok(())
     })
 }
@@ -257,12 +260,12 @@ pub unsafe extern "C" fn liq_linear_bankruptcy_price(
     out_result: *mut liq_price_result_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid pointers.
+        check_non_overlap(params, 1, out_result, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid pointers.
         let p = unsafe { read_ref(params)? }.decode()?;
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_result)? };
-        check_struct_size::<liq_price_result_t>(out_ref.struct_size)?;
-        *out_ref = liq_price_result_t::from_core(linear_bankruptcy_price(&p)?);
+        // SAFETY: Non-overlapping verified above; caller guarantees writable slot with `struct_size` set.
+        let out_slot = unsafe { write_sized_uninit(out_result)? };
+        out_slot.write(liq_price_result_t::from_core(linear_bankruptcy_price(&p)?));
         Ok(())
     })
 }
@@ -278,15 +281,14 @@ pub unsafe extern "C" fn liq_linear_liquidation_price_cross(
     out_result: *mut liq_price_result_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid pointers.
+        check_non_overlap(params, 1, out_result, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid pointers.
         let p = unsafe { read_ref(params)? }.decode()?;
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_result)? };
-        check_struct_size::<liq_price_result_t>(out_ref.struct_size)?;
-        *out_ref = liq_price_result_t::from_core(linear_liquidation_price_cross(
-            p,
-            available_cross_buffer.into(),
-        )?);
+        // SAFETY: Non-overlapping verified above; caller guarantees writable slot with `struct_size` set.
+        let out_slot = unsafe { write_sized_uninit(out_result)? };
+        out_slot.write(liq_price_result_t::from_core(
+            linear_liquidation_price_cross(p, available_cross_buffer.into())?,
+        ));
         Ok(())
     })
 }
@@ -303,16 +305,18 @@ pub unsafe extern "C" fn liq_linear_liquidation_price_cross_ceteris_paribus(
     out_result: *mut liq_price_result_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid pointers.
+        check_non_overlap(params, 1, out_result, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid pointers.
         let p = unsafe { read_ref(params)? }.decode()?;
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_result)? };
-        check_struct_size::<liq_price_result_t>(out_ref.struct_size)?;
-        *out_ref = liq_price_result_t::from_core(linear_liquidation_price_cross_ceteris_paribus(
-            p,
-            account_collateral.into(),
-            other_positions_mm.into(),
-        )?);
+        // SAFETY: Non-overlapping verified above; caller guarantees writable slot with `struct_size` set.
+        let out_slot = unsafe { write_sized_uninit(out_result)? };
+        out_slot.write(liq_price_result_t::from_core(
+            linear_liquidation_price_cross_ceteris_paribus(
+                p,
+                account_collateral.into(),
+                other_positions_mm.into(),
+            )?,
+        ));
         Ok(())
     })
 }
@@ -327,12 +331,14 @@ pub unsafe extern "C" fn liq_inverse_liquidation_price(
     out_result: *mut liq_price_result_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid pointers.
+        check_non_overlap(params, 1, out_result, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid pointers.
         let p = unsafe { read_ref(params)? }.decode()?;
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_result)? };
-        check_struct_size::<liq_price_result_t>(out_ref.struct_size)?;
-        *out_ref = liq_price_result_t::from_core(inverse_liquidation_price(&p)?);
+        // SAFETY: Non-overlapping verified above; caller guarantees writable slot with `struct_size` set.
+        let out_slot = unsafe { write_sized_uninit(out_result)? };
+        out_slot.write(liq_price_result_t::from_core(inverse_liquidation_price(
+            &p,
+        )?));
         Ok(())
     })
 }
@@ -347,12 +353,12 @@ pub unsafe extern "C" fn liq_inverse_bankruptcy_price(
     out_result: *mut liq_price_result_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid pointers.
+        check_non_overlap(params, 1, out_result, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid pointers.
         let p = unsafe { read_ref(params)? }.decode()?;
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_result)? };
-        check_struct_size::<liq_price_result_t>(out_ref.struct_size)?;
-        *out_ref = liq_price_result_t::from_core(inverse_bankruptcy_price(&p)?);
+        // SAFETY: Non-overlapping verified above; caller guarantees writable slot with `struct_size` set.
+        let out_slot = unsafe { write_sized_uninit(out_result)? };
+        out_slot.write(liq_price_result_t::from_core(inverse_bankruptcy_price(&p)?));
         Ok(())
     })
 }
@@ -377,17 +383,19 @@ pub unsafe extern "C" fn liq_option_liquidation_price(
     out_result: *mut liq_price_result_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid immutable model pointer.
+        check_non_overlap(snapshot, 1, out_result, 1)?;
+        check_non_overlap(positions, positions_len, out_result, 1)?;
+        check_non_overlap(params, 1, out_result, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid immutable model pointer.
         let model_ref = unsafe { read_ref(model)? };
-        // SAFETY: Caller guarantees valid snapshot pointer.
+        // SAFETY: Non-overlapping verified above; caller guarantees valid snapshot pointer.
         let snap = unsafe { read_ref(snapshot)? }.decode()?;
-        // SAFETY: `decode_slice` checks `(NULL, len > 0)`, alignment, and byte bounds.
+        // SAFETY: Non-overlapping verified above; `decode_slice` checks `(NULL, len > 0)`, alignment, and byte bounds.
         let pos_slice = unsafe { decode_slice(positions, positions_len)? };
-        // SAFETY: Caller guarantees valid params pointer.
+        // SAFETY: Non-overlapping verified above; caller guarantees valid params pointer.
         let opt_params = unsafe { read_ref(params)? }.decode()?;
-        // SAFETY: Caller guarantees valid writable result pointer.
-        let out_ref = unsafe { write_ref(out_result)? };
-        check_struct_size::<liq_price_result_t>(out_ref.struct_size)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees writable slot with `struct_size` set.
+        let out_slot = unsafe { write_sized_uninit(out_result)? };
 
         let res = if pos_slice.is_empty() {
             option_liquidation_price(&model_ref.inner, &snap, &[], &opt_params, |_| Ok(false))?
@@ -401,7 +409,7 @@ pub unsafe extern "C" fn liq_option_liquidation_price(
             ];
             option_liquidation_price(&model_ref.inner, &snap, &pair, &opt_params, |_| Ok(false))?
         };
-        *out_ref = liq_price_result_t::from_core(res);
+        out_slot.write(liq_price_result_t::from_core(res));
         Ok(())
     })
 }

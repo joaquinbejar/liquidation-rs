@@ -1,6 +1,7 @@
 //! Reusable opaque scratch workspace, converted book-liquidity view, and generation-checked
 //! pending-result retrieval (`liq_scratch_copy_intents`, `liq_scratch_copy_batch_queue`).
 
+use core::mem::MaybeUninit;
 use core::ops::Range;
 
 use liquidation_backstop::default_waterfall::{
@@ -18,8 +19,9 @@ use crate::error::{
     LIQ_STATUS_INVALID_PARAMETERS, LIQ_STATUS_NO_PENDING_RESULT, liq_status_t,
 };
 use crate::guard::{
-    Poisonable, check_non_overlap, check_struct_size, decode_mut_slice, decode_slice, ffi_guard,
-    ffi_guard_ptr_mut, ffi_guard_ptr_read, read_ref, write_ref,
+    Poisonable, check_mut_slice_ptr, check_non_overlap, check_out_ptr, check_sized_out_ptr,
+    check_struct_size, decode_mut_slice, decode_slice, ffi_guard, ffi_guard_ptr_mut,
+    ffi_guard_ptr_read, read_ref, write_uninit,
 };
 use crate::intent::liq_intent_t;
 use crate::types::{closeout_outcome_to_c, liq_i128_t, liq_plan_header_t, liq_u128_t};
@@ -614,7 +616,10 @@ impl liq_scratch_t {
         }
     }
 
-    pub(crate) fn fill_meta(&self, meta: &mut liq_plan_meta_t) -> Result<(), FfiError> {
+    pub(crate) fn fill_meta(
+        &self,
+        meta: &mut MaybeUninit<liq_plan_meta_t>,
+    ) -> Result<(), FfiError> {
         let mut out = liq_plan_meta_t {
             struct_size: core::mem::size_of::<liq_plan_meta_t>() as u32,
             ..liq_plan_meta_t::default()
@@ -662,7 +667,7 @@ impl liq_scratch_t {
                 out.socialized = summary;
             }
         }
-        *meta = out;
+        meta.write(out);
         Ok(())
     }
 }
@@ -698,8 +703,8 @@ pub unsafe extern "C" fn liq_scratch_create(
     out_scratch: *mut *mut liq_scratch_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_scratch)? };
+        // SAFETY: Caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_scratch)? };
 
         let levels_cap = positions_cap.saturating_mul(4);
         let positions_conv = try_vec_cap::<PositionSnapshot>(positions_cap)?;
@@ -723,7 +728,7 @@ pub unsafe extern "C" fn liq_scratch_create(
         let _ = try_vec_cap::<LiquidityLevel>(levels_cap)?;
 
         let inner = LiquidationScratch::with_capacity(positions_cap, intents_cap, accounts_cap);
-        *out_ref = Box::into_raw(Box::new(liq_scratch_t {
+        out_slot.write(Box::into_raw(Box::new(liq_scratch_t {
             inner,
             positions_conv,
             priorities_conv,
@@ -742,7 +747,7 @@ pub unsafe extern "C" fn liq_scratch_create(
             pending: PendingPlan::None,
             ccp_debits_gen: None,
             poisoned: false,
-        }));
+        })));
         Ok(())
     })
 }
@@ -774,9 +779,9 @@ pub unsafe extern "C" fn liq_scratch_is_poisoned(
     ffi_guard(|| {
         // SAFETY: Caller guarantees valid pointer.
         let s = unsafe { read_ref(scratch)? };
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out = unsafe { write_ref(out_poisoned)? };
-        *out = u8::from(s.poisoned);
+        // SAFETY: Caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_poisoned)? };
+        out_slot.write(u8::from(s.poisoned));
         Ok(())
     })
 }
@@ -787,28 +792,27 @@ pub unsafe extern "C" fn liq_scratch_is_poisoned(
 /// `scratch` must be a valid, non-null, aligned mutable pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn liq_scratch_clear(scratch: *mut liq_scratch_t) -> liq_status_t {
+    let body = |s: &mut liq_scratch_t| -> Result<(), FfiError> {
+        s.inner.clear();
+        s.positions_conv.clear();
+        s.priorities_conv.clear();
+        s.due_accounts_conv.clear();
+        s.book_instruments.clear();
+        s.book_levels.clear();
+        s.adl_candidates_storage.clear();
+        s.adl_instr_metas.clear();
+        s.adl_inputs_buf.clear();
+        s.winners_conv.clear();
+        s.winners_scratch.clear();
+        s.survivors_conv.clear();
+        s.survivors_scratch.clear();
+        s.ccp_debits_buf.clear();
+        s.pending = PendingPlan::None;
+        s.ccp_debits_gen = None;
+        Ok(())
+    };
     // SAFETY: Caller guarantees `scratch` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(scratch, |s| {
-            s.inner.clear();
-            s.positions_conv.clear();
-            s.priorities_conv.clear();
-            s.due_accounts_conv.clear();
-            s.book_instruments.clear();
-            s.book_levels.clear();
-            s.adl_candidates_storage.clear();
-            s.adl_instr_metas.clear();
-            s.adl_inputs_buf.clear();
-            s.winners_conv.clear();
-            s.winners_scratch.clear();
-            s.survivors_conv.clear();
-            s.survivors_scratch.clear();
-            s.ccp_debits_buf.clear();
-            s.pending = PendingPlan::None;
-            s.ccp_debits_gen = None;
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_mut(scratch, body) }
 }
 
 /// Copies pending intents stored in `scratch` for `expected_result_gen` without re-running the planner.
@@ -832,53 +836,56 @@ pub unsafe extern "C" fn liq_scratch_copy_intents(
     out_intents_len: *mut usize,
     out_meta: *mut liq_plan_meta_t,
 ) -> liq_status_t {
+    let body = |s: &liq_scratch_t| -> Result<(), FfiError> {
+        check_out_ptr(out_intents_len)?;
+        check_mut_slice_ptr(out_intents, intents_cap)?;
+        check_non_overlap(out_intents, intents_cap, out_intents_len, 1)?;
+        check_non_overlap(out_intents, intents_cap, out_meta, 1)?;
+        check_non_overlap(out_intents_len, 1, out_meta, 1)?;
+        if !out_meta.is_null() {
+            // SAFETY: Caller guarantees `out_meta->struct_size` is initialized when non-null.
+            unsafe { check_sized_out_ptr(out_meta)? };
+        }
+
+        let pending_gen = match s.pending {
+            PendingPlan::None => None,
+            PendingPlan::Batch { result_gen, .. }
+            | PendingPlan::Closeout { result_gen, .. }
+            | PendingPlan::CollateralWaterfall { result_gen, .. }
+            | PendingPlan::Adl { result_gen, .. }
+            | PendingPlan::SocializedLoss { result_gen, .. } => Some(result_gen),
+        };
+        if pending_gen != Some(expected_result_gen) || expected_result_gen == 0 {
+            return Err(FfiError::from(LIQ_STATUS_NO_PENDING_RESULT));
+        }
+
+        let needed = s.inner.intents_buf.len();
+        // SAFETY: Validated non-null, aligned, and non-overlapping above.
+        unsafe { write_uninit(out_intents_len)? }.write(needed);
+        if !out_meta.is_null() {
+            // SAFETY: Validated non-null, aligned, `struct_size`-checked, and non-overlapping above.
+            let meta_slot = unsafe { write_uninit(out_meta)? };
+            s.fill_meta(meta_slot)?;
+        }
+
+        if needed == 0 {
+            return Ok(());
+        }
+        if intents_cap < needed {
+            return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
+        }
+        // SAFETY: Validated non-null, aligned, byte-bounded, and non-overlapping above.
+        let out_slice = unsafe { decode_mut_slice(out_intents, intents_cap)? };
+        for (dst, src) in out_slice[..needed]
+            .iter_mut()
+            .zip(s.inner.intents_buf.iter())
+        {
+            dst.write(liq_intent_t::from_core(src));
+        }
+        Ok(())
+    };
     // SAFETY: Caller guarantees `scratch` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_read(scratch, |s| {
-            let out_len_ref = write_ref(out_intents_len)?;
-            let out_slice = decode_mut_slice(out_intents, intents_cap)?;
-            check_non_overlap(out_intents, intents_cap, out_intents_len, 1)?;
-            if !out_meta.is_null() {
-                check_non_overlap(out_intents, intents_cap, out_meta, 1)?;
-                check_non_overlap(out_intents_len, 1, out_meta, 1)?;
-                let meta_ref = write_ref(out_meta)?;
-                check_struct_size::<liq_plan_meta_t>(meta_ref.struct_size)?;
-            }
-
-            let pending_gen = match s.pending {
-                PendingPlan::None => None,
-                PendingPlan::Batch { result_gen, .. }
-                | PendingPlan::Closeout { result_gen, .. }
-                | PendingPlan::CollateralWaterfall { result_gen, .. }
-                | PendingPlan::Adl { result_gen, .. }
-                | PendingPlan::SocializedLoss { result_gen, .. } => Some(result_gen),
-            };
-            if pending_gen != Some(expected_result_gen) || expected_result_gen == 0 {
-                return Err(FfiError::from(LIQ_STATUS_NO_PENDING_RESULT));
-            }
-
-            let needed = s.inner.intents_buf.len();
-            *out_len_ref = needed;
-            if !out_meta.is_null() {
-                let meta_ref = &mut *out_meta;
-                s.fill_meta(meta_ref)?;
-            }
-
-            if needed == 0 {
-                return Ok(());
-            }
-            if intents_cap < needed {
-                return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
-            }
-            for (dst, src) in out_slice[..needed]
-                .iter_mut()
-                .zip(s.inner.intents_buf.iter())
-            {
-                *dst = liq_intent_t::from_core(src);
-            }
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_read(scratch, body) }
 }
 
 /// Copies the pending Phase-1 due-account queue stored in `scratch` for `expected_result_gen`.
@@ -898,31 +905,38 @@ pub unsafe extern "C" fn liq_scratch_copy_batch_queue(
     due_cap: usize,
     out_due_len: *mut usize,
 ) -> liq_status_t {
+    let body = |s: &liq_scratch_t| -> Result<(), FfiError> {
+        check_out_ptr(out_due_len)?;
+        check_mut_slice_ptr(out_due_accounts, due_cap)?;
+        check_non_overlap(out_due_accounts, due_cap, out_due_len, 1)?;
+
+        match s.pending {
+            PendingPlan::Batch { result_gen, .. }
+                if result_gen == expected_result_gen && result_gen != 0 => {}
+            _ => return Err(FfiError::from(LIQ_STATUS_NO_PENDING_RESULT)),
+        }
+
+        let needed = s.inner.due_accounts_buf.len();
+        // SAFETY: Validated non-null, aligned, and non-overlapping above.
+        unsafe { write_uninit(out_due_len)? }.write(needed);
+        if needed == 0 {
+            return Ok(());
+        }
+        if due_cap < needed {
+            return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
+        }
+        // SAFETY: Validated non-null, aligned, byte-bounded, and non-overlapping above.
+        let out_slice = unsafe { decode_mut_slice(out_due_accounts, due_cap)? };
+        for (dst, &src) in out_slice[..needed]
+            .iter_mut()
+            .zip(s.inner.due_accounts_buf.iter())
+        {
+            dst.write(src);
+        }
+        Ok(())
+    };
     // SAFETY: Caller guarantees `scratch` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_read(scratch, |s| {
-            let out_len_ref = write_ref(out_due_len)?;
-            let out_slice = decode_mut_slice(out_due_accounts, due_cap)?;
-            check_non_overlap(out_due_accounts, due_cap, out_due_len, 1)?;
-
-            match s.pending {
-                PendingPlan::Batch { result_gen, .. }
-                    if result_gen == expected_result_gen && result_gen != 0 => {}
-                _ => return Err(FfiError::from(LIQ_STATUS_NO_PENDING_RESULT)),
-            }
-
-            let needed = s.inner.due_accounts_buf.len();
-            *out_len_ref = needed;
-            if needed == 0 {
-                return Ok(());
-            }
-            if due_cap < needed {
-                return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
-            }
-            out_slice[..needed].copy_from_slice(&s.inner.due_accounts_buf);
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_read(scratch, body) }
 }
 
 /// Copies survivor default-fund debits computed by [`crate::backstop::liq_evaluate_ccp_waterfall`]
@@ -940,34 +954,36 @@ pub unsafe extern "C" fn liq_scratch_copy_ccp_debits(
     debits_cap: usize,
     out_debits_len: *mut usize,
 ) -> liq_status_t {
+    let body = |s: &liq_scratch_t| -> Result<(), FfiError> {
+        check_out_ptr(out_debits_len)?;
+        check_mut_slice_ptr(out_debits, debits_cap)?;
+        check_non_overlap(out_debits, debits_cap, out_debits_len, 1)?;
+
+        if s.ccp_debits_gen != Some(expected_result_gen) || expected_result_gen == 0 {
+            return Err(FfiError::from(LIQ_STATUS_NO_PENDING_RESULT));
+        }
+
+        let needed = s.ccp_debits_buf.len();
+        // SAFETY: Validated non-null, aligned, and non-overlapping above.
+        unsafe { write_uninit(out_debits_len)? }.write(needed);
+        if needed == 0 {
+            return Ok(());
+        }
+        if debits_cap < needed {
+            return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
+        }
+        // SAFETY: Validated non-null, aligned, byte-bounded, and non-overlapping above.
+        let out_slice = unsafe { decode_mut_slice(out_debits, debits_cap)? };
+        for (dst, &(account_id, debit_quanta)) in
+            out_slice[..needed].iter_mut().zip(s.ccp_debits_buf.iter())
+        {
+            dst.write(liq_survivor_debit_t {
+                account_id,
+                debit_quanta: debit_quanta.into(),
+            });
+        }
+        Ok(())
+    };
     // SAFETY: Caller guarantees `scratch` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_read(scratch, |s| {
-            let out_len_ref = write_ref(out_debits_len)?;
-            let out_slice = decode_mut_slice(out_debits, debits_cap)?;
-            check_non_overlap(out_debits, debits_cap, out_debits_len, 1)?;
-
-            if s.ccp_debits_gen != Some(expected_result_gen) || expected_result_gen == 0 {
-                return Err(FfiError::from(LIQ_STATUS_NO_PENDING_RESULT));
-            }
-
-            let needed = s.ccp_debits_buf.len();
-            *out_len_ref = needed;
-            if needed == 0 {
-                return Ok(());
-            }
-            if debits_cap < needed {
-                return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
-            }
-            for (dst, &(account_id, debit_quanta)) in
-                out_slice[..needed].iter_mut().zip(s.ccp_debits_buf.iter())
-            {
-                *dst = liq_survivor_debit_t {
-                    account_id,
-                    debit_quanta: debit_quanta.into(),
-                };
-            }
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_read(scratch, body) }
 }

@@ -12,8 +12,8 @@ use crate::error::{
     LIQ_STATUS_NULL_POINTER, liq_status_t,
 };
 use crate::guard::{
-    check_bool, check_non_overlap, check_struct_size, decode_mut_slice, decode_slice,
-    ffi_guard_ptr_mut, read_ref, write_ref,
+    check_bool, check_mut_slice_ptr, check_non_overlap, check_out_ptr, check_sized_out_ptr,
+    check_struct_size, decode_mut_slice, decode_slice, ffi_guard_ptr_mut, read_ref, write_uninit,
 };
 use crate::intent::liq_intent_t;
 use crate::model::liq_linear_model_t;
@@ -209,85 +209,105 @@ pub unsafe extern "C" fn liq_plan_batch(
     out_due_len: *mut usize,
     out_plan: *mut liq_batch_plan_t,
 ) -> liq_status_t {
-    // SAFETY: Caller guarantees `scratch` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(scratch, |s| {
-            s.invalidate_pending();
+    let body = |s: &mut liq_scratch_t| -> Result<(), FfiError> {
+        s.invalidate_pending();
 
-            let out_intents_len_ref = write_ref(out_intents_len)?;
-            let out_plan_ref = write_ref(out_plan)?;
-            check_struct_size::<liq_batch_plan_t>(out_plan_ref.struct_size)?;
+        check_out_ptr(out_intents_len)?;
+        // SAFETY: Caller guarantees `out_plan->struct_size` is initialized at offset 0.
+        unsafe { check_sized_out_ptr(out_plan)? };
+        check_mut_slice_ptr(out_intents, intents_cap)?;
 
-            let due_in = decode_slice(due_accounts, due_accounts_len)?;
-            let out_intents_slice = decode_mut_slice(out_intents, intents_cap)?;
+        let want_due = !out_due_len.is_null();
+        if !want_due && (!out_due_accounts.is_null() || due_cap > 0) {
+            return Err(FfiError::from(LIQ_STATUS_NULL_POINTER));
+        }
+        if want_due {
+            check_out_ptr(out_due_len)?;
+            check_mut_slice_ptr(out_due_accounts, due_cap)?;
+        }
 
-            let want_due = !out_due_len.is_null();
-            if !want_due && (!out_due_accounts.is_null() || due_cap > 0) {
-                return Err(FfiError::from(LIQ_STATUS_NULL_POINTER));
-            }
-            let out_due_slice = if want_due {
-                decode_mut_slice(out_due_accounts, due_cap)?
-            } else {
-                &mut []
-            };
-
-            check_non_overlap(due_accounts, due_accounts_len, out_intents, intents_cap)?;
+        check_non_overlap(due_accounts, due_accounts_len, out_intents, intents_cap)?;
+        check_non_overlap(due_accounts, due_accounts_len, out_intents_len, 1)?;
+        check_non_overlap(due_accounts, due_accounts_len, out_plan, 1)?;
+        check_non_overlap(out_intents, intents_cap, out_intents_len, 1)?;
+        check_non_overlap(out_intents, intents_cap, out_plan, 1)?;
+        check_non_overlap(out_intents_len, 1, out_plan, 1)?;
+        if want_due {
             check_non_overlap(due_accounts, due_accounts_len, out_due_accounts, due_cap)?;
+            check_non_overlap(due_accounts, due_accounts_len, out_due_len, 1)?;
             check_non_overlap(out_intents, intents_cap, out_due_accounts, due_cap)?;
-            check_non_overlap(out_intents, intents_cap, out_intents_len, 1)?;
-            check_non_overlap(out_intents, intents_cap, out_plan, 1)?;
-            if want_due {
-                check_non_overlap(out_due_accounts, due_cap, out_due_len, 1)?;
-                check_non_overlap(out_due_accounts, due_cap, out_plan, 1)?;
-            }
+            check_non_overlap(out_intents, intents_cap, out_due_len, 1)?;
+            check_non_overlap(out_intents_len, 1, out_due_accounts, due_cap)?;
+            check_non_overlap(out_intents_len, 1, out_due_len, 1)?;
+            check_non_overlap(out_due_accounts, due_cap, out_due_len, 1)?;
+            check_non_overlap(out_due_accounts, due_cap, out_plan, 1)?;
+            check_non_overlap(out_due_len, 1, out_plan, 1)?;
+        }
 
-            let result_gen = s.next_generation()?;
-            s.due_accounts_conv.clear();
-            s.due_accounts_conv.extend_from_slice(due_in);
+        // SAFETY: Non-overlapping verified above; `decode_slice` checks `(NULL, len > 0)`, alignment, and byte bounds.
+        let due_in = unsafe { decode_slice(due_accounts, due_accounts_len)? };
 
-            let due_queue =
-                plan_batch_with_scratch(&s.due_accounts_conv, start_intent_id, &mut s.inner)?;
-            let needed_due = due_queue.len();
-            let needed_intents = s.inner.intents_buf.len();
+        let result_gen = s.next_generation()?;
+        s.due_accounts_conv.clear();
+        s.due_accounts_conv.extend_from_slice(due_in);
 
-            let plan_c = liq_batch_plan_t {
-                struct_size: core::mem::size_of::<liq_batch_plan_t>() as u32,
-                _pad0: 0,
-                result_gen,
-                due_count: needed_due as u64,
-                intents_count: needed_intents as u64,
-            };
-            s.pending = PendingPlan::Batch {
-                result_gen,
-                plan: plan_c,
-            };
+        let due_queue =
+            plan_batch_with_scratch(&s.due_accounts_conv, start_intent_id, &mut s.inner)?;
+        let needed_due = due_queue.len();
+        let needed_intents = s.inner.intents_buf.len();
 
-            *out_intents_len_ref = needed_intents;
-            if want_due {
-                let out_due_len_ref = write_ref(out_due_len)?;
-                *out_due_len_ref = needed_due;
-            }
-            *out_plan_ref = plan_c;
+        let plan_c = liq_batch_plan_t {
+            struct_size: core::mem::size_of::<liq_batch_plan_t>() as u32,
+            _pad0: 0,
+            result_gen,
+            due_count: needed_due as u64,
+            intents_count: needed_intents as u64,
+        };
+        s.pending = PendingPlan::Batch {
+            result_gen,
+            plan: plan_c,
+        };
 
-            if needed_intents == 0 && needed_due == 0 {
-                return Ok(());
-            }
-            if intents_cap < needed_intents || (want_due && due_cap < needed_due) {
-                return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
-            }
+        // SAFETY: Non-null, aligned, and non-overlapping validated above.
+        unsafe { write_uninit(out_intents_len)? }.write(needed_intents);
+        if want_due {
+            // SAFETY: Non-null, aligned, and non-overlapping validated above.
+            unsafe { write_uninit(out_due_len)? }.write(needed_due);
+        }
+        // SAFETY: Non-null, aligned, `struct_size`-checked, and non-overlapping validated above.
+        unsafe { write_uninit(out_plan)? }.write(plan_c);
 
+        if needed_intents == 0 && (!want_due || needed_due == 0) {
+            return Ok(());
+        }
+        if intents_cap < needed_intents || (want_due && due_cap < needed_due) {
+            return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
+        }
+
+        if needed_intents > 0 {
+            // SAFETY: Validated non-null, aligned, byte-bounded, and non-overlapping above.
+            let out_intents_slice = unsafe { decode_mut_slice(out_intents, intents_cap)? };
             for (dst, src) in out_intents_slice[..needed_intents]
                 .iter_mut()
                 .zip(s.inner.intents_buf.iter())
             {
-                *dst = liq_intent_t::from_core(src);
+                dst.write(liq_intent_t::from_core(src));
             }
-            if want_due {
-                out_due_slice[..needed_due].copy_from_slice(&s.inner.due_accounts_buf);
+        }
+        if want_due && needed_due > 0 {
+            // SAFETY: Validated non-null, aligned, byte-bounded, and non-overlapping above.
+            let out_due_slice = unsafe { decode_mut_slice(out_due_accounts, due_cap)? };
+            for (dst, &src) in out_due_slice[..needed_due]
+                .iter_mut()
+                .zip(s.inner.due_accounts_buf.iter())
+            {
+                dst.write(src);
             }
-            Ok(())
-        })
-    }
+        }
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `scratch` is valid when non-null.
+    unsafe { ffi_guard_ptr_mut(scratch, body) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -313,105 +333,141 @@ unsafe fn plan_closeout_impl(
     out_intents_len: *mut usize,
     out_plan: *mut liq_closeout_plan_t,
 ) -> liq_status_t {
+    let body = |s: &mut liq_scratch_t| -> Result<(), FfiError> {
+        s.invalidate_pending();
+
+        check_out_ptr(out_intents_len)?;
+        // SAFETY: Caller guarantees `out_plan->struct_size` is initialized at offset 0.
+        unsafe { check_sized_out_ptr(out_plan)? };
+        check_mut_slice_ptr(out_intents, intents_cap)?;
+
+        check_non_overlap(out_intents, intents_cap, out_intents_len, 1)?;
+        check_non_overlap(out_intents, intents_cap, out_plan, 1)?;
+        check_non_overlap(out_intents_len, 1, out_plan, 1)?;
+
+        check_non_overlap(snapshot, 1, out_intents, intents_cap)?;
+        check_non_overlap(snapshot, 1, out_intents_len, 1)?;
+        check_non_overlap(snapshot, 1, out_plan, 1)?;
+        if let Some(ptr) = phase_opt {
+            check_non_overlap(ptr, 1, out_intents, intents_cap)?;
+            check_non_overlap(ptr, 1, out_intents_len, 1)?;
+            check_non_overlap(ptr, 1, out_plan, 1)?;
+        }
+        check_non_overlap(positions, positions_len, out_intents, intents_cap)?;
+        check_non_overlap(positions, positions_len, out_intents_len, 1)?;
+        check_non_overlap(positions, positions_len, out_plan, 1)?;
+        check_non_overlap(
+            collateral_priorities,
+            priorities_len,
+            out_intents,
+            intents_cap,
+        )?;
+        check_non_overlap(collateral_priorities, priorities_len, out_intents_len, 1)?;
+        check_non_overlap(collateral_priorities, priorities_len, out_plan, 1)?;
+        check_non_overlap(config, 1, out_intents, intents_cap)?;
+        check_non_overlap(config, 1, out_intents_len, 1)?;
+        check_non_overlap(config, 1, out_plan, 1)?;
+        check_non_overlap(book, 1, out_intents, intents_cap)?;
+        check_non_overlap(book, 1, out_intents_len, 1)?;
+        check_non_overlap(book, 1, out_plan, 1)?;
+
+        // SAFETY: Non-overlapping verified above; caller guarantees valid snapshot pointer.
+        let snap = unsafe { read_ref(snapshot)? }.decode()?;
+        let prev = if check_bool(has_previous_health)? {
+            Some(account_health_from_c(previous_health)?)
+        } else {
+            None
+        };
+        let phase: Option<LiquidationPhase> = match phase_opt {
+            // SAFETY: Non-overlapping verified above; caller guarantees valid phase pointer.
+            Some(ptr) => Some(unsafe { read_ref(ptr)? }.decode()?),
+            None => None,
+        };
+        // SAFETY: Non-overlapping verified above; `decode_slice` checks bounds and alignment.
+        let pos_slice = unsafe { decode_slice(positions, positions_len)? };
+        // SAFETY: Non-overlapping verified above; `decode_slice` checks bounds and alignment.
+        let prio_slice = unsafe { decode_slice(collateral_priorities, priorities_len)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid config pointer.
+        let cfg = unsafe { read_ref(config)? }.decode()?;
+        // SAFETY: Caller guarantees valid immutable model pointer.
+        let model_ref = unsafe { read_ref(model)? };
+
+        // SAFETY: Caller guarantees valid book snapshot and nested level slices.
+        unsafe { s.load_book(book)? };
+
+        let result_gen = s.next_generation()?;
+        s.positions_conv.clear();
+        for p in pos_slice {
+            s.positions_conv.push(PositionSnapshot::from(p));
+        }
+        s.priorities_conv.clear();
+        for pr in prio_slice {
+            s.priorities_conv.push(pr.decode()?);
+        }
+
+        let view = crate::scratch::ScratchBookView::new(&s.book_instruments, &s.book_levels);
+        let plan = match phase {
+            Some(ph) => plan_closeout_for_phase_with_scratch(
+                plan_id,
+                account_id,
+                confirmed_seq,
+                open_orders_count,
+                &snap,
+                prev,
+                ph,
+                &s.positions_conv,
+                &s.priorities_conv,
+                &cfg,
+                &model_ref.inner,
+                &view,
+                &mut s.inner,
+            )?,
+            None => plan_closeout_with_scratch(
+                plan_id,
+                account_id,
+                confirmed_seq,
+                open_orders_count,
+                &snap,
+                prev,
+                &s.positions_conv,
+                &s.priorities_conv,
+                &cfg,
+                &model_ref.inner,
+                &view,
+                &mut s.inner,
+            )?,
+        };
+
+        let plan_c = liq_scratch_t::closeout_plan_c(result_gen, plan);
+        s.pending = PendingPlan::Closeout {
+            result_gen,
+            plan: plan_c,
+        };
+
+        let needed = s.inner.intents_buf.len();
+        // SAFETY: Validated non-null, aligned, and non-overlapping above.
+        unsafe { write_uninit(out_intents_len)? }.write(needed);
+        // SAFETY: Validated non-null, aligned, `struct_size`-checked, and non-overlapping above.
+        unsafe { write_uninit(out_plan)? }.write(plan_c);
+
+        if needed == 0 {
+            return Ok(());
+        }
+        if intents_cap < needed {
+            return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
+        }
+        // SAFETY: Validated non-null, aligned, byte-bounded, and non-overlapping above.
+        let out_intents_slice = unsafe { decode_mut_slice(out_intents, intents_cap)? };
+        for (dst, src) in out_intents_slice[..needed]
+            .iter_mut()
+            .zip(s.inner.intents_buf.iter())
+        {
+            dst.write(liq_intent_t::from_core(src));
+        }
+        Ok(())
+    };
     // SAFETY: Caller guarantees `scratch` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(scratch, |s| {
-            s.invalidate_pending();
-
-            let out_intents_len_ref = write_ref(out_intents_len)?;
-            let out_plan_ref = write_ref(out_plan)?;
-            check_struct_size::<liq_closeout_plan_t>(out_plan_ref.struct_size)?;
-
-            let out_intents_slice = decode_mut_slice(out_intents, intents_cap)?;
-            check_non_overlap(out_intents, intents_cap, out_intents_len, 1)?;
-            check_non_overlap(out_intents, intents_cap, out_plan, 1)?;
-            check_non_overlap(out_intents_len, 1, out_plan, 1)?;
-
-            let snap = read_ref(snapshot)?.decode()?;
-            let prev = if check_bool(has_previous_health)? {
-                Some(account_health_from_c(previous_health)?)
-            } else {
-                None
-            };
-            let phase: Option<LiquidationPhase> = match phase_opt {
-                Some(ptr) => Some(read_ref(ptr)?.decode()?),
-                None => None,
-            };
-            let pos_slice = decode_slice(positions, positions_len)?;
-            let prio_slice = decode_slice(collateral_priorities, priorities_len)?;
-            let cfg = read_ref(config)?.decode()?;
-            let model_ref = read_ref(model)?;
-
-            s.load_book(book)?;
-
-            let result_gen = s.next_generation()?;
-            s.positions_conv.clear();
-            for p in pos_slice {
-                s.positions_conv.push(PositionSnapshot::from(p));
-            }
-            s.priorities_conv.clear();
-            for pr in prio_slice {
-                s.priorities_conv.push(pr.decode()?);
-            }
-
-            let view = crate::scratch::ScratchBookView::new(&s.book_instruments, &s.book_levels);
-            let plan = match phase {
-                Some(ph) => plan_closeout_for_phase_with_scratch(
-                    plan_id,
-                    account_id,
-                    confirmed_seq,
-                    open_orders_count,
-                    &snap,
-                    prev,
-                    ph,
-                    &s.positions_conv,
-                    &s.priorities_conv,
-                    &cfg,
-                    &model_ref.inner,
-                    &view,
-                    &mut s.inner,
-                )?,
-                None => plan_closeout_with_scratch(
-                    plan_id,
-                    account_id,
-                    confirmed_seq,
-                    open_orders_count,
-                    &snap,
-                    prev,
-                    &s.positions_conv,
-                    &s.priorities_conv,
-                    &cfg,
-                    &model_ref.inner,
-                    &view,
-                    &mut s.inner,
-                )?,
-            };
-
-            let plan_c = liq_scratch_t::closeout_plan_c(result_gen, plan);
-            s.pending = PendingPlan::Closeout {
-                result_gen,
-                plan: plan_c,
-            };
-
-            let needed = s.inner.intents_buf.len();
-            *out_intents_len_ref = needed;
-            *out_plan_ref = plan_c;
-
-            if needed == 0 {
-                return Ok(());
-            }
-            if intents_cap < needed {
-                return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
-            }
-            for (dst, src) in out_intents_slice[..needed]
-                .iter_mut()
-                .zip(s.inner.intents_buf.iter())
-            {
-                *dst = liq_intent_t::from_core(src);
-            }
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_mut(scratch, body) }
 }
 
 /// Evaluates Stage 2 (collateral waterfall) and Stage 3 (position closeout) for one account
@@ -547,68 +603,79 @@ pub unsafe extern "C" fn liq_plan_collateral_waterfall(
     out_intents_len: *mut usize,
     out_summary: *mut liq_waterfall_summary_t,
 ) -> liq_status_t {
+    let body = |s: &mut liq_scratch_t| -> Result<(), FfiError> {
+        s.invalidate_pending();
+
+        check_out_ptr(out_intents_len)?;
+        // SAFETY: Caller guarantees `out_summary->struct_size` is initialized at offset 0.
+        unsafe { check_sized_out_ptr(out_summary)? };
+        check_mut_slice_ptr(out_intents, intents_cap)?;
+
+        check_non_overlap(out_intents, intents_cap, out_intents_len, 1)?;
+        check_non_overlap(out_intents, intents_cap, out_summary, 1)?;
+        check_non_overlap(out_intents_len, 1, out_summary, 1)?;
+        check_non_overlap(priorities, priorities_len, out_intents, intents_cap)?;
+        check_non_overlap(priorities, priorities_len, out_intents_len, 1)?;
+        check_non_overlap(priorities, priorities_len, out_summary, 1)?;
+        check_non_overlap(book, 1, out_intents, intents_cap)?;
+        check_non_overlap(book, 1, out_intents_len, 1)?;
+        check_non_overlap(book, 1, out_summary, 1)?;
+
+        // SAFETY: Non-overlapping verified above; `decode_slice` checks bounds and alignment.
+        let prio_slice = unsafe { decode_slice(priorities, priorities_len)? };
+        // SAFETY: Caller guarantees valid book snapshot and nested level slices.
+        unsafe { s.load_book(book)? };
+
+        let result_gen = s.next_generation()?;
+        s.priorities_conv.clear();
+        for pr in prio_slice {
+            s.priorities_conv.push(pr.decode()?);
+        }
+        s.inner.intents_buf.clear();
+
+        let mut next_intent_id = start_intent_id;
+        let view = crate::scratch::ScratchBookView::new(&s.book_instruments, &s.book_levels);
+        let summary = plan_collateral_waterfall(
+            account_id,
+            &s.priorities_conv,
+            &view,
+            initial_mm_shortfall.into(),
+            initial_cash_shortfall.into(),
+            max_levels,
+            taker_fee_num.into(),
+            taker_fee_den.into(),
+            &mut next_intent_id,
+            &mut s.inner.intents_buf,
+        )?;
+
+        let summary_c = liq_scratch_t::waterfall_summary_c(result_gen, summary, next_intent_id);
+        s.pending = PendingPlan::CollateralWaterfall {
+            result_gen,
+            summary: summary_c,
+        };
+
+        let needed = s.inner.intents_buf.len();
+        // SAFETY: Validated non-null, aligned, and non-overlapping above.
+        unsafe { write_uninit(out_intents_len)? }.write(needed);
+        // SAFETY: Validated non-null, aligned, `struct_size`-checked, and non-overlapping above.
+        unsafe { write_uninit(out_summary)? }.write(summary_c);
+
+        if needed == 0 {
+            return Ok(());
+        }
+        if intents_cap < needed {
+            return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
+        }
+        // SAFETY: Validated non-null, aligned, byte-bounded, and non-overlapping above.
+        let out_intents_slice = unsafe { decode_mut_slice(out_intents, intents_cap)? };
+        for (dst, src) in out_intents_slice[..needed]
+            .iter_mut()
+            .zip(s.inner.intents_buf.iter())
+        {
+            dst.write(liq_intent_t::from_core(src));
+        }
+        Ok(())
+    };
     // SAFETY: Caller guarantees `scratch` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(scratch, |s| {
-            s.invalidate_pending();
-
-            let out_intents_len_ref = write_ref(out_intents_len)?;
-            let out_summary_ref = write_ref(out_summary)?;
-            check_struct_size::<liq_waterfall_summary_t>(out_summary_ref.struct_size)?;
-
-            let out_intents_slice = decode_mut_slice(out_intents, intents_cap)?;
-            check_non_overlap(out_intents, intents_cap, out_intents_len, 1)?;
-            check_non_overlap(out_intents, intents_cap, out_summary, 1)?;
-            check_non_overlap(out_intents_len, 1, out_summary, 1)?;
-
-            let prio_slice = decode_slice(priorities, priorities_len)?;
-            s.load_book(book)?;
-
-            let result_gen = s.next_generation()?;
-            s.priorities_conv.clear();
-            for pr in prio_slice {
-                s.priorities_conv.push(pr.decode()?);
-            }
-            s.inner.intents_buf.clear();
-
-            let mut next_intent_id = start_intent_id;
-            let view = crate::scratch::ScratchBookView::new(&s.book_instruments, &s.book_levels);
-            let summary = plan_collateral_waterfall(
-                account_id,
-                &s.priorities_conv,
-                &view,
-                initial_mm_shortfall.into(),
-                initial_cash_shortfall.into(),
-                max_levels,
-                taker_fee_num.into(),
-                taker_fee_den.into(),
-                &mut next_intent_id,
-                &mut s.inner.intents_buf,
-            )?;
-
-            let summary_c = liq_scratch_t::waterfall_summary_c(result_gen, summary, next_intent_id);
-            s.pending = PendingPlan::CollateralWaterfall {
-                result_gen,
-                summary: summary_c,
-            };
-
-            let needed = s.inner.intents_buf.len();
-            *out_intents_len_ref = needed;
-            *out_summary_ref = summary_c;
-
-            if needed == 0 {
-                return Ok(());
-            }
-            if intents_cap < needed {
-                return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
-            }
-            for (dst, src) in out_intents_slice[..needed]
-                .iter_mut()
-                .zip(s.inner.intents_buf.iter())
-            {
-                *dst = liq_intent_t::from_core(src);
-            }
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_mut(scratch, body) }
 }

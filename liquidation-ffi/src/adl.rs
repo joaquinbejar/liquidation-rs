@@ -8,8 +8,8 @@ use liquidation_core::types::PositionSnapshot;
 
 use crate::error::{FfiError, LIQ_STATUS_BUFFER_TOO_SMALL, LIQ_STATUS_INVALID_ENUM, liq_status_t};
 use crate::guard::{
-    check_bool, check_non_overlap, check_struct_size, decode_mut_slice, decode_slice,
-    ffi_guard_ptr_mut, read_ref, write_ref,
+    check_bool, check_mut_slice_ptr, check_non_overlap, check_out_ptr, check_sized_out_ptr,
+    check_struct_size, decode_mut_slice, decode_slice, ffi_guard_ptr_mut, read_ref, write_uninit,
 };
 use crate::intent::liq_intent_t;
 use crate::scratch::{AdlInstrMeta, PendingPlan, liq_adl_plan_t, liq_scratch_t};
@@ -206,115 +206,149 @@ pub unsafe extern "C" fn liq_plan_adl(
     out_intents_len: *mut usize,
     out_plan: *mut liq_adl_plan_t,
 ) -> liq_status_t {
-    // SAFETY: Caller guarantees `scratch` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(scratch, |s| {
-            s.invalidate_pending();
+    let body = |s: &mut liq_scratch_t| -> Result<(), FfiError> {
+        s.invalidate_pending();
 
-            let out_intents_len_ref = write_ref(out_intents_len)?;
-            let out_plan_ref = write_ref(out_plan)?;
-            check_struct_size::<liq_adl_plan_t>(out_plan_ref.struct_size)?;
+        check_out_ptr(out_intents_len)?;
+        // SAFETY: Caller guarantees `out_plan->struct_size` is initialized at offset 0.
+        unsafe { check_sized_out_ptr(out_plan)? };
+        check_mut_slice_ptr(out_intents, intents_cap)?;
 
-            let out_intents_slice = decode_mut_slice(out_intents, intents_cap)?;
-            check_non_overlap(out_intents, intents_cap, out_intents_len, 1)?;
-            check_non_overlap(out_intents, intents_cap, out_plan, 1)?;
-            check_non_overlap(out_intents_len, 1, out_plan, 1)?;
+        check_non_overlap(out_intents, intents_cap, out_intents_len, 1)?;
+        check_non_overlap(out_intents, intents_cap, out_plan, 1)?;
+        check_non_overlap(out_intents_len, 1, out_plan, 1)?;
+        check_non_overlap(
+            positions_for_digest,
+            positions_for_digest_len,
+            out_intents,
+            intents_cap,
+        )?;
+        check_non_overlap(
+            positions_for_digest,
+            positions_for_digest_len,
+            out_intents_len,
+            1,
+        )?;
+        check_non_overlap(positions_for_digest, positions_for_digest_len, out_plan, 1)?;
+        check_non_overlap(instruments, instruments_len, out_intents, intents_cap)?;
+        check_non_overlap(instruments, instruments_len, out_intents_len, 1)?;
+        check_non_overlap(instruments, instruments_len, out_plan, 1)?;
+        check_non_overlap(policy, 1, out_intents, intents_cap)?;
+        check_non_overlap(policy, 1, out_intents_len, 1)?;
+        check_non_overlap(policy, 1, out_plan, 1)?;
 
-            let pos_slice = decode_slice(positions_for_digest, positions_for_digest_len)?;
-            let instr_slice = decode_slice(instruments, instruments_len)?;
-            let policy_rust = read_ref(policy)?.decode()?;
+        // SAFETY: Non-overlapping verified above; `decode_slice` checks bounds and alignment.
+        let pos_slice = unsafe { decode_slice(positions_for_digest, positions_for_digest_len)? };
+        // SAFETY: Non-overlapping verified above; `decode_slice` checks bounds and alignment.
+        let instr_slice = unsafe { decode_slice(instruments, instruments_len)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid policy pointer.
+        let policy_rust = unsafe { read_ref(policy)? }.decode()?;
 
-            s.adl_inputs_buf.clear();
-            s.adl_instr_metas.clear();
-            s.adl_candidates_storage.clear();
+        s.adl_inputs_buf.clear();
+        s.adl_instr_metas.clear();
+        s.adl_candidates_storage.clear();
 
-            for instr in instr_slice {
-                let is_option = check_bool(instr.is_option)?;
-                let cands = decode_slice(instr.candidates, instr.candidates_len)?;
-                let cand_start = s.adl_candidates_storage.len();
-                for c in cands {
-                    s.adl_candidates_storage.push(c.decode()?);
-                }
-                let cand_len = s.adl_candidates_storage.len() - cand_start;
-                s.adl_instr_metas.push(AdlInstrMeta {
-                    instrument_id: instr.instrument_id,
-                    bankrupt_qty_lots: instr.bankrupt_qty_lots,
-                    mark_price_ticks: instr.mark_price_ticks.into(),
-                    lot_size: instr.lot_size,
-                    contract_num: instr.contract_num.into(),
-                    contract_den: instr.contract_den.into(),
-                    is_option,
-                    cand_start,
-                    cand_len,
+        for instr in instr_slice {
+            let is_option = check_bool(instr.is_option)?;
+            check_non_overlap(
+                instr.candidates,
+                instr.candidates_len,
+                out_intents,
+                intents_cap,
+            )?;
+            check_non_overlap(instr.candidates, instr.candidates_len, out_intents_len, 1)?;
+            check_non_overlap(instr.candidates, instr.candidates_len, out_plan, 1)?;
+            // SAFETY: Non-overlapping verified above; `decode_slice` checks bounds and alignment.
+            let cands = unsafe { decode_slice(instr.candidates, instr.candidates_len)? };
+            let cand_start = s.adl_candidates_storage.len();
+            for c in cands {
+                s.adl_candidates_storage.push(c.decode()?);
+            }
+            let cand_len = s.adl_candidates_storage.len() - cand_start;
+            s.adl_instr_metas.push(AdlInstrMeta {
+                instrument_id: instr.instrument_id,
+                bankrupt_qty_lots: instr.bankrupt_qty_lots,
+                mark_price_ticks: instr.mark_price_ticks.into(),
+                lot_size: instr.lot_size,
+                contract_num: instr.contract_num.into(),
+                contract_den: instr.contract_den.into(),
+                is_option,
+                cand_start,
+                cand_len,
+            });
+        }
+
+        s.positions_conv.clear();
+        for p in pos_slice {
+            s.positions_conv.push(PositionSnapshot::from(p));
+        }
+
+        let result_gen = s.next_generation()?;
+
+        let adl_plan = {
+            let guard = ClearAdlInputsGuard(&mut s.adl_inputs_buf);
+            let candidates_storage = s.adl_candidates_storage.as_slice();
+            for meta in &s.adl_instr_metas {
+                let slice_ref: &[CounterpartyCandidate] =
+                    &candidates_storage[meta.cand_start..meta.cand_start + meta.cand_len];
+                // SAFETY: `candidates_storage` is not mutated or dropped while `guard.0` holds
+                // slices into it, and `ClearAdlInputsGuard::drop` clears `guard.0` before returning.
+                let static_slice: &'static [CounterpartyCandidate] =
+                    unsafe { core::slice::from_raw_parts(slice_ref.as_ptr(), slice_ref.len()) };
+                guard.0.push(AdlInstrumentInput {
+                    instrument_id: meta.instrument_id,
+                    bankrupt_qty_lots: meta.bankrupt_qty_lots,
+                    mark_price_ticks: meta.mark_price_ticks,
+                    lot_size: meta.lot_size,
+                    contract_num: meta.contract_num,
+                    contract_den: meta.contract_den,
+                    is_option: meta.is_option,
+                    candidates: static_slice,
                 });
             }
 
-            s.positions_conv.clear();
-            for p in pos_slice {
-                s.positions_conv.push(PositionSnapshot::from(p));
-            }
+            plan_adl_with_scratch(
+                plan_id,
+                bankrupt_account,
+                confirmed_seq,
+                open_orders_count,
+                &s.positions_conv,
+                y_requested.into(),
+                guard.0.as_slice(),
+                policy_rust,
+                &Adr0014Ranking,
+                &mut s.inner,
+            )?
+        };
 
-            let result_gen = s.next_generation()?;
+        let plan_c = liq_scratch_t::adl_plan_c(result_gen, adl_plan);
+        s.pending = PendingPlan::Adl {
+            result_gen,
+            plan: plan_c,
+        };
 
-            let adl_plan = {
-                let guard = ClearAdlInputsGuard(&mut s.adl_inputs_buf);
-                let candidates_storage = s.adl_candidates_storage.as_slice();
-                for meta in &s.adl_instr_metas {
-                    let slice_ref: &[CounterpartyCandidate] =
-                        &candidates_storage[meta.cand_start..meta.cand_start + meta.cand_len];
-                    // SAFETY: `candidates_storage` is not mutated or dropped while `guard.0` holds
-                    // slices into it, and `ClearAdlInputsGuard::drop` clears `guard.0` before returning.
-                    let static_slice: &'static [CounterpartyCandidate] =
-                        core::slice::from_raw_parts(slice_ref.as_ptr(), slice_ref.len());
-                    guard.0.push(AdlInstrumentInput {
-                        instrument_id: meta.instrument_id,
-                        bankrupt_qty_lots: meta.bankrupt_qty_lots,
-                        mark_price_ticks: meta.mark_price_ticks,
-                        lot_size: meta.lot_size,
-                        contract_num: meta.contract_num,
-                        contract_den: meta.contract_den,
-                        is_option: meta.is_option,
-                        candidates: static_slice,
-                    });
-                }
+        let needed = s.inner.intents_buf.len();
+        // SAFETY: Validated non-null, aligned, and non-overlapping above.
+        unsafe { write_uninit(out_intents_len)? }.write(needed);
+        // SAFETY: Validated non-null, aligned, `struct_size`-checked, and non-overlapping above.
+        unsafe { write_uninit(out_plan)? }.write(plan_c);
 
-                plan_adl_with_scratch(
-                    plan_id,
-                    bankrupt_account,
-                    confirmed_seq,
-                    open_orders_count,
-                    &s.positions_conv,
-                    y_requested.into(),
-                    guard.0.as_slice(),
-                    policy_rust,
-                    &Adr0014Ranking,
-                    &mut s.inner,
-                )?
-            };
-
-            let plan_c = liq_scratch_t::adl_plan_c(result_gen, adl_plan);
-            s.pending = PendingPlan::Adl {
-                result_gen,
-                plan: plan_c,
-            };
-
-            let needed = s.inner.intents_buf.len();
-            *out_intents_len_ref = needed;
-            *out_plan_ref = plan_c;
-
-            if needed == 0 {
-                return Ok(());
-            }
-            if intents_cap < needed {
-                return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
-            }
-            for (dst, src) in out_intents_slice[..needed]
-                .iter_mut()
-                .zip(s.inner.intents_buf.iter())
-            {
-                *dst = liq_intent_t::from_core(src);
-            }
-            Ok(())
-        })
-    }
+        if needed == 0 {
+            return Ok(());
+        }
+        if intents_cap < needed {
+            return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
+        }
+        // SAFETY: Validated non-null, aligned, byte-bounded, and non-overlapping above.
+        let out_intents_slice = unsafe { decode_mut_slice(out_intents, intents_cap)? };
+        for (dst, src) in out_intents_slice[..needed]
+            .iter_mut()
+            .zip(s.inner.intents_buf.iter())
+        {
+            dst.write(liq_intent_t::from_core(src));
+        }
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `scratch` is valid when non-null.
+    unsafe { ffi_guard_ptr_mut(scratch, body) }
 }

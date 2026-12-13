@@ -17,8 +17,9 @@ use liquidation_core::types::TimestampNs;
 
 use crate::error::{FfiError, LIQ_STATUS_BUFFER_TOO_SMALL, LIQ_STATUS_INVALID_ENUM, liq_status_t};
 use crate::guard::{
-    Poisonable, check_bool, check_non_overlap, check_struct_size, decode_mut_slice, decode_slice,
-    ffi_guard, ffi_guard_ptr_mut, ffi_guard_ptr_read, read_ref, write_ref,
+    Poisonable, check_bool, check_mut_slice_ptr, check_non_overlap, check_out_ptr,
+    check_sized_out_ptr, check_struct_size, decode_mut_slice, decode_slice, ffi_guard,
+    ffi_guard_ptr_mut, ffi_guard_ptr_read, read_ref, write_sized_uninit, write_uninit,
 };
 use crate::intent::liq_intent_t;
 use crate::scratch::{
@@ -315,24 +316,25 @@ pub unsafe extern "C" fn liq_insurance_fund_create(
     out_fund: *mut *mut liq_insurance_fund_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_fund)? };
+        check_non_overlap(config, 1, out_fund, 1)?;
         let cfg = if config.is_null() {
             InsuranceFundConfig::default()
         } else {
-            // SAFETY: Caller guarantees valid pointer when non-null.
+            // SAFETY: Non-overlapping verified above; caller guarantees valid pointer when non-null.
             unsafe { read_ref(config)? }.decode()?
         };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_fund)? };
         let inner = InsuranceFund::with_config_capacity_and_seed(
             initial_balance.into(),
             cfg,
             capacity,
             hash_seed,
         )?;
-        *out_ref = Box::into_raw(Box::new(liq_insurance_fund_t {
+        out_slot.write(Box::into_raw(Box::new(liq_insurance_fund_t {
             inner,
             poisoned: false,
-        }));
+        })));
         Ok(())
     })
 }
@@ -364,9 +366,9 @@ pub unsafe extern "C" fn liq_insurance_fund_is_poisoned(
     ffi_guard(|| {
         // SAFETY: Caller guarantees valid pointer.
         let f = unsafe { read_ref(fund)? };
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out = unsafe { write_ref(out_poisoned)? };
-        *out = u8::from(f.poisoned);
+        // SAFETY: Caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_poisoned)? };
+        out_slot.write(u8::from(f.poisoned));
         Ok(())
     })
 }
@@ -380,14 +382,14 @@ pub unsafe extern "C" fn liq_insurance_fund_balance(
     fund: *const liq_insurance_fund_t,
     out_balance: *mut liq_i128_t,
 ) -> liq_status_t {
+    let body = |f: &liq_insurance_fund_t| -> Result<(), FfiError> {
+        // SAFETY: Caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_balance)? };
+        out_slot.write(f.inner.balance().into());
+        Ok(())
+    };
     // SAFETY: Caller guarantees `fund` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_read(fund, |f| {
-            let out_ref = write_ref(out_balance)?;
-            *out_ref = f.inner.balance().into();
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_read(fund, body) }
 }
 
 /// Reads the deterministic earmark table `hash_seed` from `fund`.
@@ -399,14 +401,14 @@ pub unsafe extern "C" fn liq_insurance_fund_hash_seed(
     fund: *const liq_insurance_fund_t,
     out_seed: *mut u64,
 ) -> liq_status_t {
+    let body = |f: &liq_insurance_fund_t| -> Result<(), FfiError> {
+        // SAFETY: Caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_seed)? };
+        out_slot.write(f.inner.hash_seed());
+        Ok(())
+    };
     // SAFETY: Caller guarantees `fund` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_read(fund, |f| {
-            let out_ref = write_ref(out_seed)?;
-            *out_ref = f.inner.hash_seed();
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_read(fund, body) }
 }
 
 /// Reads the active earmark held for `account` (`0` if none).
@@ -419,14 +421,14 @@ pub unsafe extern "C" fn liq_insurance_fund_earmark_of(
     account: u64,
     out_earmark: *mut liq_i128_t,
 ) -> liq_status_t {
+    let body = |f: &liq_insurance_fund_t| -> Result<(), FfiError> {
+        // SAFETY: Caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_earmark)? };
+        out_slot.write(f.inner.earmark_of(account).into());
+        Ok(())
+    };
     // SAFETY: Caller guarantees `fund` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_read(fund, |f| {
-            let out_ref = write_ref(out_earmark)?;
-            *out_ref = f.inner.earmark_of(account).into();
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_read(fund, body) }
 }
 
 /// Reads the free balance available to `account`.
@@ -439,14 +441,14 @@ pub unsafe extern "C" fn liq_insurance_fund_free_balance_for(
     account: u64,
     out_free: *mut liq_i128_t,
 ) -> liq_status_t {
+    let body = |f: &liq_insurance_fund_t| -> Result<(), FfiError> {
+        // SAFETY: Caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_free)? };
+        out_slot.write(f.inner.free_balance_for(account).into());
+        Ok(())
+    };
     // SAFETY: Caller guarantees `fund` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_read(fund, |f| {
-            let out_ref = write_ref(out_free)?;
-            *out_ref = f.inner.free_balance_for(account).into();
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_read(fund, body) }
 }
 
 /// Sets or updates `account`'s earmark (capped by `free_balance_for(account)`), emitting 1 intent.
@@ -465,19 +467,20 @@ pub unsafe extern "C" fn liq_insurance_fund_set_earmark(
     out_intent: *mut liq_intent_t,
     out_has_intent: *mut u8,
 ) -> liq_status_t {
-    // SAFETY: Caller guarantees `fund` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(fund, |f| {
-            check_non_overlap(out_intent, 1, out_has_intent, 1)?;
-            let intent_ref = write_ref(out_intent)?;
-            let has_ref = write_ref(out_has_intent)?;
+    let body = |f: &mut liq_insurance_fund_t| -> Result<(), FfiError> {
+        check_non_overlap(out_intent, 1, out_has_intent, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slots.
+        let intent_slot = unsafe { write_uninit(out_intent)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slots.
+        let has_slot = unsafe { write_uninit(out_has_intent)? };
 
-            let intent = f.inner.set_earmark(account, amount.into(), intent_id)?;
-            *intent_ref = liq_intent_t::from_core(&intent);
-            *has_ref = 1;
-            Ok(())
-        })
-    }
+        let intent = f.inner.set_earmark(account, amount.into(), intent_id)?;
+        intent_slot.write(liq_intent_t::from_core(&intent));
+        has_slot.write(1);
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `fund` is valid when non-null.
+    unsafe { ffi_guard_ptr_mut(fund, body) }
 }
 
 /// Releases any active earmark belonging to `account`, emitting at most 1 intent.
@@ -493,26 +496,27 @@ pub unsafe extern "C" fn liq_insurance_fund_release_earmark(
     out_intent: *mut liq_intent_t,
     out_has_intent: *mut u8,
 ) -> liq_status_t {
-    // SAFETY: Caller guarantees `fund` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(fund, |f| {
-            check_non_overlap(out_intent, 1, out_has_intent, 1)?;
-            let intent_ref = write_ref(out_intent)?;
-            let has_ref = write_ref(out_has_intent)?;
+    let body = |f: &mut liq_insurance_fund_t| -> Result<(), FfiError> {
+        check_non_overlap(out_intent, 1, out_has_intent, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slots.
+        let intent_slot = unsafe { write_uninit(out_intent)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slots.
+        let has_slot = unsafe { write_uninit(out_has_intent)? };
 
-            match f.inner.release_earmark(account, intent_id) {
-                Some(intent) => {
-                    *intent_ref = liq_intent_t::from_core(&intent);
-                    *has_ref = 1;
-                }
-                None => {
-                    *intent_ref = liq_intent_t::zeroed();
-                    *has_ref = 0;
-                }
+        match f.inner.release_earmark(account, intent_id) {
+            Some(intent) => {
+                intent_slot.write(liq_intent_t::from_core(&intent));
+                has_slot.write(1);
             }
-            Ok(())
-        })
-    }
+            None => {
+                intent_slot.write(liq_intent_t::zeroed());
+                has_slot.write(0);
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `fund` is valid when non-null.
+    unsafe { ffi_guard_ptr_mut(fund, body) }
 }
 
 /// Executes an insurance draw for `account` against `free_balance_for(account)`, emitting at most 1 intent.
@@ -530,33 +534,34 @@ pub unsafe extern "C" fn liq_insurance_fund_apply_draw(
     out_intent: *mut liq_intent_t,
     out_has_intent: *mut u8,
 ) -> liq_status_t {
-    // SAFETY: Caller guarantees `fund` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(fund, |f| {
-            check_non_overlap(out_draw, 1, out_intent, 1)?;
-            check_non_overlap(out_draw, 1, out_has_intent, 1)?;
-            check_non_overlap(out_intent, 1, out_has_intent, 1)?;
+    let body = |f: &mut liq_insurance_fund_t| -> Result<(), FfiError> {
+        check_non_overlap(out_draw, 1, out_intent, 1)?;
+        check_non_overlap(out_draw, 1, out_has_intent, 1)?;
+        check_non_overlap(out_intent, 1, out_has_intent, 1)?;
 
-            let draw_ref = write_ref(out_draw)?;
-            check_struct_size::<liq_insurance_draw_t>(draw_ref.struct_size)?;
-            let intent_ref = write_ref(out_intent)?;
-            let has_ref = write_ref(out_has_intent)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees writable slot with `struct_size` set.
+        let draw_slot = unsafe { write_sized_uninit(out_draw)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slots.
+        let intent_slot = unsafe { write_uninit(out_intent)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slots.
+        let has_slot = unsafe { write_uninit(out_has_intent)? };
 
-            let (draw, maybe_intent) = f.inner.apply_draw(account, shortfall.into(), intent_id);
-            *draw_ref = liq_insurance_draw_t::from_core(draw);
-            match maybe_intent {
-                Some(intent) => {
-                    *intent_ref = liq_intent_t::from_core(&intent);
-                    *has_ref = 1;
-                }
-                None => {
-                    *intent_ref = liq_intent_t::zeroed();
-                    *has_ref = 0;
-                }
+        let (draw, maybe_intent) = f.inner.apply_draw(account, shortfall.into(), intent_id);
+        draw_slot.write(liq_insurance_draw_t::from_core(draw));
+        match maybe_intent {
+            Some(intent) => {
+                intent_slot.write(liq_intent_t::from_core(&intent));
+                has_slot.write(1);
             }
-            Ok(())
-        })
-    }
+            None => {
+                intent_slot.write(liq_intent_t::zeroed());
+                has_slot.write(0);
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `fund` is valid when non-null.
+    unsafe { ffi_guard_ptr_mut(fund, body) }
 }
 
 /// Applies an optional inflow into `fund` if `allow_penalty_inflows` is enabled, emitting at most 1 intent.
@@ -573,30 +578,31 @@ pub unsafe extern "C" fn liq_insurance_fund_credit_inflow(
     out_intent: *mut liq_intent_t,
     out_has_intent: *mut u8,
 ) -> liq_status_t {
-    // SAFETY: Caller guarantees `fund` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(fund, |f| {
-            check_non_overlap(out_intent, 1, out_has_intent, 1)?;
-            let intent_ref = write_ref(out_intent)?;
-            let has_ref = write_ref(out_has_intent)?;
-            let src = insurance_inflow_source_from_c(source)?;
+    let body = |f: &mut liq_insurance_fund_t| -> Result<(), FfiError> {
+        check_non_overlap(out_intent, 1, out_has_intent, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slots.
+        let intent_slot = unsafe { write_uninit(out_intent)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slots.
+        let has_slot = unsafe { write_uninit(out_has_intent)? };
+        let src = insurance_inflow_source_from_c(source)?;
 
-            match f
-                .inner
-                .credit_inflow(account, amount.into(), src, intent_id)?
-            {
-                Some(intent) => {
-                    *intent_ref = liq_intent_t::from_core(&intent);
-                    *has_ref = 1;
-                }
-                None => {
-                    *intent_ref = liq_intent_t::zeroed();
-                    *has_ref = 0;
-                }
+        match f
+            .inner
+            .credit_inflow(account, amount.into(), src, intent_id)?
+        {
+            Some(intent) => {
+                intent_slot.write(liq_intent_t::from_core(&intent));
+                has_slot.write(1);
             }
-            Ok(())
-        })
-    }
+            None => {
+                intent_slot.write(liq_intent_t::zeroed());
+                has_slot.write(0);
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: Caller guarantees `fund` is valid when non-null.
+    unsafe { ffi_guard_ptr_mut(fund, body) }
 }
 
 /// Pure residual decision evaluated strictly from confirmed post-closeout state.
@@ -614,9 +620,8 @@ pub unsafe extern "C" fn liq_decide_residual(
     out_decision: *mut liq_residual_decision_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_decision)? };
-        check_struct_size::<liq_residual_decision_t>(out_ref.struct_size)?;
+        // SAFETY: Caller guarantees valid writable slot with `struct_size` set.
+        let out_slot = unsafe { write_sized_uninit(out_decision)? };
 
         let h = account_health_from_c(health)?;
         let pos = check_bool(has_positions)?;
@@ -644,7 +649,7 @@ pub unsafe extern "C" fn liq_decide_residual(
             sellable,
             pol,
         );
-        *out_ref = liq_residual_decision_t::from_core(dec);
+        out_slot.write(liq_residual_decision_t::from_core(dec));
         Ok(())
     })
 }
@@ -660,11 +665,12 @@ pub unsafe extern "C" fn liq_dutch_auction_discount_bps(
     out_bps: *mut u32,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid pointers.
+        check_non_overlap(config, 1, out_bps, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid pointers.
         let cfg = unsafe { read_ref(config)? }.decode()?;
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_bps)? };
-        *out_ref = dutch_auction_discount_bps(&cfg, TimestampNs(now_ts_ns))?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_bps)? };
+        out_slot.write(dutch_auction_discount_bps(&cfg, TimestampNs(now_ts_ns))?);
         Ok(())
     })
 }
@@ -681,13 +687,15 @@ pub unsafe extern "C" fn liq_dutch_auction_clearing_price(
     out_price_ticks: *mut liq_u128_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid pointers.
+        check_non_overlap(config, 1, out_price_ticks, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid pointers.
         let cfg = unsafe { read_ref(config)? }.decode()?;
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_price_ticks)? };
-        *out_ref =
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_price_ticks)? };
+        out_slot.write(
             dutch_auction_clearing_price(&cfg, mark_price_ticks.into(), TimestampNs(now_ts_ns))?
-                .into();
+                .into(),
+        );
         Ok(())
     })
 }
@@ -706,10 +714,11 @@ pub unsafe extern "C" fn liq_settle_auction_bid(
     out_intent: *mut liq_intent_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid pointers.
+        check_non_overlap(config, 1, out_intent, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid pointers.
         let cfg = unsafe { read_ref(config)? }.decode()?;
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_intent)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_intent)? };
         let intent = settle_auction_bid(
             &cfg,
             intent_id,
@@ -717,7 +726,7 @@ pub unsafe extern "C" fn liq_settle_auction_bid(
             mark_price_ticks.into(),
             TimestampNs(now_ts_ns),
         )?;
-        *out_ref = liq_intent_t::from_core(&intent);
+        out_slot.write(liq_intent_t::from_core(&intent));
         Ok(())
     })
 }
@@ -734,13 +743,14 @@ pub unsafe extern "C" fn liq_cancel_auction_intent(
     out_intent: *mut liq_intent_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid pointers.
+        check_non_overlap(config, 1, out_intent, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid pointers.
         let cfg = unsafe { read_ref(config)? }.decode()?;
         let cancel_reason = auction_cancel_reason_from_c(reason)?;
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_intent)? };
+        // SAFETY: Non-overlapping verified above; caller guarantees valid writable slot.
+        let out_slot = unsafe { write_uninit(out_intent)? };
         let intent = cancel_auction_intent(&cfg, intent_id, cancel_reason)?;
-        *out_ref = liq_intent_t::from_core(&intent);
+        out_slot.write(liq_intent_t::from_core(&intent));
         Ok(())
     })
 }
@@ -756,13 +766,13 @@ pub unsafe extern "C" fn liq_split_liquidation_penalty(
     out_split: *mut liq_penalty_split_t,
 ) -> liq_status_t {
     ffi_guard(|| {
-        // SAFETY: Caller guarantees valid pointers.
+        check_non_overlap(config, 1, out_split, 1)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees valid pointers.
         let cfg = unsafe { read_ref(config)? }.decode()?;
-        // SAFETY: Caller guarantees valid writable pointer.
-        let out_ref = unsafe { write_ref(out_split)? };
-        check_struct_size::<liq_penalty_split_t>(out_ref.struct_size)?;
+        // SAFETY: Non-overlapping verified above; caller guarantees writable slot with `struct_size` set.
+        let out_slot = unsafe { write_sized_uninit(out_split)? };
         let split = split_liquidation_penalty(total_penalty_quanta.into(), &cfg)?;
-        *out_ref = liq_penalty_split_t::from_core(split);
+        out_slot.write(liq_penalty_split_t::from_core(split));
         Ok(())
     })
 }
@@ -786,81 +796,85 @@ pub unsafe extern "C" fn liq_plan_socialized_loss(
     out_intents_len: *mut usize,
     out_summary: *mut liq_socialized_loss_summary_t,
 ) -> liq_status_t {
+    let body = |s: &mut liq_scratch_t| -> Result<(), FfiError> {
+        s.invalidate_pending();
+
+        check_out_ptr(out_intents_len)?;
+        // SAFETY: Caller guarantees `out_summary->struct_size` is initialized at offset 0.
+        unsafe { check_sized_out_ptr(out_summary)? };
+        check_mut_slice_ptr(out_intents, intents_cap)?;
+
+        check_non_overlap(out_intents, intents_cap, out_intents_len, 1)?;
+        check_non_overlap(out_intents, intents_cap, out_summary, 1)?;
+        check_non_overlap(out_intents_len, 1, out_summary, 1)?;
+        check_non_overlap(winners, winners_len, out_intents, intents_cap)?;
+        check_non_overlap(winners, winners_len, out_intents_len, 1)?;
+        check_non_overlap(winners, winners_len, out_summary, 1)?;
+
+        // SAFETY: Non-overlapping verified above; `decode_slice` checks bounds and alignment.
+        let winners_slice = unsafe { decode_slice(winners, winners_len)? };
+        let policy_rust = match residual_policy {
+            x if x == liq_socialized_residual_policy_t::LIQ_SOCIALIZED_REMAIN_UNCOVERED as u32 => {
+                SocializedResidualPolicy::RemainUncovered
+            }
+            x if x == liq_socialized_residual_policy_t::LIQ_SOCIALIZED_CCP_ABSORBS as u32 => {
+                SocializedResidualPolicy::CcpAbsorbs
+            }
+            _ => {
+                return Err(FfiError::simple(
+                    LIQ_STATUS_INVALID_ENUM,
+                    "invalid liq_socialized_residual_policy_t discriminant",
+                ));
+            }
+        };
+
+        let result_gen = s.next_generation()?;
+        s.winners_conv.clear();
+        for w in winners_slice {
+            s.winners_conv.push(ProfitableAccount::from(w));
+        }
+        s.inner.intents_buf.clear();
+
+        let mut next_intent_id = start_intent_id;
+        let summary = plan_socialized_loss(
+            y_deficit.into(),
+            &s.winners_conv,
+            policy_rust,
+            &mut next_intent_id,
+            &mut s.winners_scratch,
+            &mut s.inner.intents_buf,
+        )?;
+
+        let summary_c = liq_scratch_t::socialized_summary_c(result_gen, summary, next_intent_id);
+        s.pending = PendingPlan::SocializedLoss {
+            result_gen,
+            summary: summary_c,
+        };
+
+        let needed = s.inner.intents_buf.len();
+        // SAFETY: Validated non-null, aligned, and non-overlapping above.
+        unsafe { write_uninit(out_intents_len)? }.write(needed);
+        // SAFETY: Validated non-null, aligned, `struct_size`-checked, and non-overlapping above.
+        unsafe { write_uninit(out_summary)? }.write(summary_c);
+
+        if needed == 0 {
+            return Ok(());
+        }
+        if intents_cap < needed {
+            return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
+        }
+        // SAFETY: Validated non-null, aligned, byte-bounded, and non-overlapping above.
+        let out_intents_slice = unsafe { decode_mut_slice(out_intents, intents_cap)? };
+        for (dst, src) in out_intents_slice[..needed]
+            .iter_mut()
+            .zip(s.inner.intents_buf.iter())
+        {
+            dst.write(liq_intent_t::from_core(src));
+        }
+        Ok(())
+    };
     // SAFETY: Caller guarantees `scratch` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(scratch, |s| {
-            s.invalidate_pending();
-
-            let out_intents_len_ref = write_ref(out_intents_len)?;
-            let out_summary_ref = write_ref(out_summary)?;
-            check_struct_size::<liq_socialized_loss_summary_t>(out_summary_ref.struct_size)?;
-
-            let out_intents_slice = decode_mut_slice(out_intents, intents_cap)?;
-            check_non_overlap(out_intents, intents_cap, out_intents_len, 1)?;
-            check_non_overlap(out_intents, intents_cap, out_summary, 1)?;
-            check_non_overlap(out_intents_len, 1, out_summary, 1)?;
-
-            let winners_slice = decode_slice(winners, winners_len)?;
-            let policy_rust = match residual_policy {
-                x if x
-                    == liq_socialized_residual_policy_t::LIQ_SOCIALIZED_REMAIN_UNCOVERED as u32 =>
-                {
-                    SocializedResidualPolicy::RemainUncovered
-                }
-                x if x == liq_socialized_residual_policy_t::LIQ_SOCIALIZED_CCP_ABSORBS as u32 => {
-                    SocializedResidualPolicy::CcpAbsorbs
-                }
-                _ => {
-                    return Err(FfiError::simple(
-                        LIQ_STATUS_INVALID_ENUM,
-                        "invalid liq_socialized_residual_policy_t discriminant",
-                    ));
-                }
-            };
-
-            let result_gen = s.next_generation()?;
-            s.winners_conv.clear();
-            for w in winners_slice {
-                s.winners_conv.push(ProfitableAccount::from(w));
-            }
-            s.inner.intents_buf.clear();
-
-            let mut next_intent_id = start_intent_id;
-            let summary = plan_socialized_loss(
-                y_deficit.into(),
-                &s.winners_conv,
-                policy_rust,
-                &mut next_intent_id,
-                &mut s.winners_scratch,
-                &mut s.inner.intents_buf,
-            )?;
-
-            let summary_c =
-                liq_scratch_t::socialized_summary_c(result_gen, summary, next_intent_id);
-            s.pending = PendingPlan::SocializedLoss {
-                result_gen,
-                summary: summary_c,
-            };
-
-            let needed = s.inner.intents_buf.len();
-            *out_intents_len_ref = needed;
-            *out_summary_ref = summary_c;
-
-            if needed == 0 {
-                return Ok(());
-            }
-            if intents_cap < needed {
-                return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
-            }
-            for (dst, src) in out_intents_slice[..needed]
-                .iter_mut()
-                .zip(s.inner.intents_buf.iter())
-            {
-                *dst = liq_intent_t::from_core(src);
-            }
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_mut(scratch, body) }
 }
 
 /// Evaluates `[DefaulterIm, DefaulterDf, CcpSitg, SurvivorsDfProRata]` with floored survivor
@@ -883,61 +897,68 @@ pub unsafe extern "C" fn liq_evaluate_ccp_waterfall(
     out_debits_len: *mut usize,
     out_result: *mut liq_ccp_waterfall_result_t,
 ) -> liq_status_t {
+    let body = |s: &mut liq_scratch_t| -> Result<(), FfiError> {
+        s.invalidate_pending();
+
+        check_out_ptr(out_debits_len)?;
+        // SAFETY: Caller guarantees `out_result->struct_size` is initialized at offset 0.
+        unsafe { check_sized_out_ptr(out_result)? };
+        check_mut_slice_ptr(out_debits, debits_cap)?;
+
+        check_non_overlap(out_debits, debits_cap, out_debits_len, 1)?;
+        check_non_overlap(out_debits, debits_cap, out_result, 1)?;
+        check_non_overlap(out_debits_len, 1, out_result, 1)?;
+        check_non_overlap(survivors, survivors_len, out_debits, debits_cap)?;
+        check_non_overlap(survivors, survivors_len, out_debits_len, 1)?;
+        check_non_overlap(survivors, survivors_len, out_result, 1)?;
+
+        // SAFETY: Non-overlapping verified above; `decode_slice` checks bounds and alignment.
+        let surv_slice = unsafe { decode_slice(survivors, survivors_len)? };
+
+        let result_gen = s.next_generation()?;
+        s.survivors_conv.clear();
+        for m in surv_slice {
+            s.survivors_conv.push(SurvivorDfMember::from(m));
+        }
+
+        let res = evaluate_ccp_waterfall(
+            deficit.into(),
+            defaulter_im.into(),
+            defaulter_df.into(),
+            ccp_sitg.into(),
+            &s.survivors_conv,
+            &mut s.survivors_scratch,
+            &mut s.ccp_debits_buf,
+        )?;
+
+        s.ccp_debits_gen = Some(result_gen);
+        let needed = s.ccp_debits_buf.len();
+        let res_c = liq_scratch_t::ccp_result_c(result_gen, res, needed);
+
+        // SAFETY: Validated non-null, aligned, and non-overlapping above.
+        unsafe { write_uninit(out_debits_len)? }.write(needed);
+        // SAFETY: Validated non-null, aligned, `struct_size`-checked, and non-overlapping above.
+        unsafe { write_uninit(out_result)? }.write(res_c);
+
+        if needed == 0 {
+            return Ok(());
+        }
+        if debits_cap < needed {
+            return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
+        }
+        // SAFETY: Validated non-null, aligned, byte-bounded, and non-overlapping above.
+        let out_debits_slice = unsafe { decode_mut_slice(out_debits, debits_cap)? };
+        for (dst, &(account_id, debit_quanta)) in out_debits_slice[..needed]
+            .iter_mut()
+            .zip(s.ccp_debits_buf.iter())
+        {
+            dst.write(liq_survivor_debit_t {
+                account_id,
+                debit_quanta: debit_quanta.into(),
+            });
+        }
+        Ok(())
+    };
     // SAFETY: Caller guarantees `scratch` is valid when non-null.
-    unsafe {
-        ffi_guard_ptr_mut(scratch, |s| {
-            s.invalidate_pending();
-
-            let out_debits_len_ref = write_ref(out_debits_len)?;
-            let out_result_ref = write_ref(out_result)?;
-            check_struct_size::<liq_ccp_waterfall_result_t>(out_result_ref.struct_size)?;
-
-            let out_debits_slice = decode_mut_slice(out_debits, debits_cap)?;
-            check_non_overlap(out_debits, debits_cap, out_debits_len, 1)?;
-            check_non_overlap(out_debits, debits_cap, out_result, 1)?;
-            check_non_overlap(out_debits_len, 1, out_result, 1)?;
-
-            let surv_slice = decode_slice(survivors, survivors_len)?;
-
-            let result_gen = s.next_generation()?;
-            s.survivors_conv.clear();
-            for m in surv_slice {
-                s.survivors_conv.push(SurvivorDfMember::from(m));
-            }
-
-            let res = evaluate_ccp_waterfall(
-                deficit.into(),
-                defaulter_im.into(),
-                defaulter_df.into(),
-                ccp_sitg.into(),
-                &s.survivors_conv,
-                &mut s.survivors_scratch,
-                &mut s.ccp_debits_buf,
-            )?;
-
-            s.ccp_debits_gen = Some(result_gen);
-            let needed = s.ccp_debits_buf.len();
-            let res_c = liq_scratch_t::ccp_result_c(result_gen, res, needed);
-
-            *out_debits_len_ref = needed;
-            *out_result_ref = res_c;
-
-            if needed == 0 {
-                return Ok(());
-            }
-            if debits_cap < needed {
-                return Err(FfiError::from(LIQ_STATUS_BUFFER_TOO_SMALL));
-            }
-            for (dst, &(account_id, debit_quanta)) in out_debits_slice[..needed]
-                .iter_mut()
-                .zip(s.ccp_debits_buf.iter())
-            {
-                *dst = liq_survivor_debit_t {
-                    account_id,
-                    debit_quanta: debit_quanta.into(),
-                };
-            }
-            Ok(())
-        })
-    }
+    unsafe { ffi_guard_ptr_mut(scratch, body) }
 }
