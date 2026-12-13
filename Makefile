@@ -9,6 +9,7 @@ PY_VENV ?= liquidation-py/.venv
 FFI_CRATE := liquidation-ffi
 FFI_HEADER := $(FFI_CRATE)/include/liquidation.h
 FFI_LIB := target/debug/libliquidation_ffi.a
+PKG_CONFIG_DIR := target/pkgconfig
 
 ifeq ($(UNAME_S),Linux)
 	FFI_LINK_FLAGS := -lpthread -ldl -lm
@@ -16,7 +17,7 @@ else
 	FFI_LINK_FLAGS :=
 endif
 
-.PHONY: all fmt clippy msrv feature-matrix test release doc alloc-test hygiene package-check bench throughput ffi-header ffi-header-check c-test cpp-test pkg-config-check py-test pre-push
+.PHONY: all fmt clippy msrv feature-matrix test release doc alloc-test hygiene package-check bench throughput ffi-header ffi-header-check c-test cpp-test pkg-config-check py-test go-test go-bench pre-push
 
 all: fmt clippy test
 
@@ -151,5 +152,46 @@ py-test:
 	"$(PY_VENV)/bin/pytest" -v liquidation-py/tests/
 	"$(PY_VENV)/bin/mypy" --python-version 3.12 liquidation-py/python/liquidation_rs liquidation-py/tests/
 
-pre-push: fmt clippy msrv feature-matrix test doc alloc-test ffi-header-check c-test cpp-test pkg-config-check hygiene package-check bench
+go-test:
+	cargo build --locked -p $(FFI_CRATE)
+ifeq ($(UNAME_S),Darwin)
+	ln -sf libliquidation_ffi.dylib target/debug/libliquidation_ffi.0.1.dylib
+else ifeq ($(UNAME_S),Linux)
+	ln -sf libliquidation_ffi.so target/debug/libliquidation_ffi.so.0.1
+endif
+	@ver=$$(cargo pkgid -p $(FFI_CRATE) | sed -E 's/.*[#@]//'); \
+	mkdir -p $(PKG_CONFIG_DIR); \
+	sed -e "s|@PREFIX@|$(CURDIR)|g" \
+		-e "s|@LIBDIR@|$(CURDIR)/target/debug|g" \
+		-e "s|@INCLUDEDIR@|$(CURDIR)/$(FFI_CRATE)/include|g" \
+		-e "s|@VERSION@|$$ver|g" \
+		-e "s|@LIBS_PRIVATE@|$(FFI_LINK_FLAGS)|g" \
+		$(FFI_CRATE)/liquidation_ffi.pc.in > $(PKG_CONFIG_DIR)/liquidation_ffi.pc
+	cd liquidation-go && \
+		PKG_CONFIG_PATH="$(CURDIR)/$(PKG_CONFIG_DIR)" \
+		CGO_LDFLAGS="-Wl,-rpath,$(CURDIR)/target/debug" \
+		GOEXPERIMENT=cgocheck2 \
+		go test -v -race ./...
+
+go-bench:
+	cargo build --locked --release -p $(FFI_CRATE)
+ifeq ($(UNAME_S),Darwin)
+	ln -sf libliquidation_ffi.dylib target/release/libliquidation_ffi.0.1.dylib
+else ifeq ($(UNAME_S),Linux)
+	ln -sf libliquidation_ffi.so target/release/libliquidation_ffi.so.0.1
+endif
+	@ver=$$(cargo pkgid -p $(FFI_CRATE) | sed -E 's/.*[#@]//'); \
+	mkdir -p $(PKG_CONFIG_DIR); \
+	sed -e "s|@PREFIX@|$(CURDIR)|g" \
+		-e "s|@LIBDIR@|$(CURDIR)/target/release|g" \
+		-e "s|@INCLUDEDIR@|$(CURDIR)/$(FFI_CRATE)/include|g" \
+		-e "s|@VERSION@|$$ver|g" \
+		-e "s|@LIBS_PRIVATE@|$(FFI_LINK_FLAGS)|g" \
+		$(FFI_CRATE)/liquidation_ffi.pc.in > $(PKG_CONFIG_DIR)/liquidation_ffi.pc
+	cd liquidation-go && \
+		PKG_CONFIG_PATH="$(CURDIR)/$(PKG_CONFIG_DIR)" \
+		CGO_LDFLAGS="-Wl,-rpath,$(CURDIR)/target/release" \
+		go test -run='^$$' -bench=. -benchmem ./...
+
+pre-push: fmt clippy msrv feature-matrix test doc alloc-test ffi-header-check c-test cpp-test pkg-config-check go-test hygiene package-check bench
 	@echo "All pre-push checks passed."
