@@ -1,5 +1,7 @@
 """Tests for batch planning, PlanHeader validation, closeout, waterfall, ADL, and 15 intents."""
 
+from typing import Any
+
 import pytest
 
 from liquidation_rs import (
@@ -352,3 +354,203 @@ def test_structural_match_all_15_intent_subclasses() -> None:
 
     assert len(matched_kinds) == 15
     assert len(set(matched_kinds)) == 15
+
+
+def test_book_liquidity_rejects_unsorted_levels_and_duplicate_instrument_ids() -> None:
+    unsorted_bids = [LiquidityLevel(90, 10), LiquidityLevel(100, 10)]
+    unsorted_asks = [LiquidityLevel(110, 10), LiquidityLevel(100, 10)]
+    sorted_bids = [LiquidityLevel(100, 10), LiquidityLevel(100, 5), LiquidityLevel(90, 10)]
+    sorted_asks = [LiquidityLevel(100, 10), LiquidityLevel(100, 5), LiquidityLevel(110, 10)]
+
+    # 1. BookLiquidity constructor
+    with pytest.raises(InvalidParametersError):
+        BookLiquidity({(1, True): unsorted_bids})
+    with pytest.raises(InvalidParametersError):
+        BookLiquidity({(1, False): unsorted_asks})
+
+    # 2. BookLiquidity.from_sides
+    with pytest.raises(InvalidParametersError):
+        BookLiquidity.from_sides(sell_levels={1: unsorted_bids})
+    with pytest.raises(InvalidParametersError):
+        BookLiquidity.from_sides(buy_levels={1: unsorted_asks})
+
+    # 3. Duplicate instrument_id / side keys via distinct __index__ objects
+    class InstrumentKey:
+        def __init__(self, val: int) -> None:
+            self._val = val
+
+        def __index__(self) -> int:
+            return self._val
+
+    dup_sides: dict[Any, list[LiquidityLevel]] = {
+        InstrumentKey(1): [LiquidityLevel(100, 10)],
+        InstrumentKey(1): [LiquidityLevel(90, 10)],
+    }
+    with pytest.raises(InvalidParametersError):
+        BookLiquidity.from_sides(sell_levels=dup_sides)
+    with pytest.raises(InvalidParametersError):
+        BookLiquidity.from_sides(buy_levels=dup_sides)
+
+    dup_pairs: dict[Any, list[LiquidityLevel]] = {
+        (InstrumentKey(1), True): [LiquidityLevel(100, 10)],
+        (InstrumentKey(1), True): [LiquidityLevel(90, 10)],
+    }
+    with pytest.raises(InvalidParametersError):
+        BookLiquidity(dup_pairs)
+
+    # 4. Properly ordered levels (including equal prices) succeed across both sides
+    valid_book = BookLiquidity.from_sides(sell_levels={1: sorted_bids}, buy_levels={1: sorted_asks})
+    assert valid_book.levels(1, True) == sorted_bids
+    assert valid_book.levels(1, False) == sorted_asks
+
+    # 5. Dict input to plan_closeout, plan_closeout_for_phase, and plan_collateral_waterfall
+    model = PerPositionLinearModel(
+        [], LinearInstrumentRates(im_rate_num=10, mm_rate_num=5, rate_den=100)
+    )
+    long_pos = PositionSnapshot(
+        instrument_id=1,
+        quantity_lots=10,
+        mark_price_ticks=100,
+        index_price_ticks=100,
+        tick_size=1,
+        contract_num=1,
+        contract_den=1,
+        lot_size=1,
+        initial_margin=100,
+        maintenance_margin=50,
+    )
+    short_pos = PositionSnapshot(
+        instrument_id=1,
+        quantity_lots=-10,
+        mark_price_ticks=100,
+        index_price_ticks=100,
+        tick_size=1,
+        contract_num=1,
+        contract_den=1,
+        lot_size=1,
+        initial_margin=100,
+        maintenance_margin=50,
+    )
+    snap = AccountSnapshot(60, 60, 60, 100, 50, marks_known=True)
+    cfg = CloseoutConfig(
+        policy=CloseoutPolicy.stepped_book_sweep(
+            CloseoutOrdering.LargestMaintenance, CloseoutTarget.Flat
+        ),
+        max_slippage_num=500,
+        max_slippage_den=10_000,
+    )
+
+    with pytest.raises(InvalidParametersError):
+        plan_closeout_for_phase(
+            2,
+            42,
+            10,
+            0,
+            snap,
+            AccountHealth.ReduceOnly,
+            LiquidationPhase.Active,
+            [long_pos],
+            [],
+            cfg,
+            model,
+            {(1, True): unsorted_bids},
+        )
+    with pytest.raises(InvalidParametersError):
+        plan_closeout(
+            2,
+            42,
+            10,
+            0,
+            snap,
+            None,
+            [short_pos],
+            [],
+            cfg,
+            model,
+            {(1, False): unsorted_asks},
+        )
+
+    plan_long = plan_closeout_for_phase(
+        2,
+        42,
+        10,
+        0,
+        snap,
+        AccountHealth.ReduceOnly,
+        LiquidationPhase.Active,
+        [long_pos],
+        [],
+        cfg,
+        model,
+        BookLiquidity.from_sides(sell_levels={1: [LiquidityLevel(100, 10), LiquidityLevel(90, 10)]}),
+    )
+    assert plan_long.outcome == CloseoutOutcome.TargetMet
+    assert plan_long.intents_count == 1
+
+    plan_short = plan_closeout_for_phase(
+        3,
+        42,
+        10,
+        0,
+        snap,
+        AccountHealth.ReduceOnly,
+        LiquidationPhase.Active,
+        [short_pos],
+        [],
+        cfg,
+        model,
+        BookLiquidity.from_sides(buy_levels={1: [LiquidityLevel(100, 10), LiquidityLevel(110, 10)]}),
+    )
+    assert plan_short.outcome == CloseoutOutcome.TargetMet
+    assert plan_short.intents_count == 1
+
+    priorities = [
+        CollateralPriority(
+            asset_id=99,
+            available_lots=10,
+            min_lot=1,
+            lot_size=1,
+            contract_num=1,
+            contract_den=1,
+            index_price_ticks=100,
+            mark_price_ticks=100,
+            tick_size=1,
+            credited_collateral_per_lot=0,
+            max_slippage_num=5,
+            max_slippage_den=100,
+            reference_mode=ReferencePriceMode.Index,
+        )
+    ]
+    with pytest.raises(InvalidParametersError):
+        plan_collateral_waterfall(
+            account_id=7,
+            priorities=priorities,
+            book={(99, True): unsorted_bids},
+            initial_mm_shortfall=300,
+            initial_cash_shortfall=0,
+            max_levels=8,
+            taker_fee_num=0,
+            taker_fee_den=10_000,
+        )
+
+
+def test_liquidation_scratch_with_capacity_rejects_extreme_bounds() -> None:
+    s = LiquidationScratch.with_capacity(4, 16, 4)
+    assert s.intents_count == 0
+    assert s.pro_rata_levels_capacity() >= 16
+
+    extreme_values = [1 << 23, 1 << 30, (1 << 63) - 1, (1 << 64) - 1]
+    for cap in extreme_values:
+        for args in [(cap, 1, 1), (1, cap, 1), (1, 1, cap)]:
+            with pytest.raises(InvalidParametersError) as exc_info:
+                LiquidationScratch.with_capacity(*args)
+            assert isinstance(exc_info.value, Exception)
+
+    # Combined capacities exceeding total byte budget
+    with pytest.raises(InvalidParametersError):
+        LiquidationScratch.with_capacity(1 << 21, 1 << 21, 1 << 21)
+
+    # Out-of-range for usize raises OverflowError (an Exception, not PanicException)
+    for bad in [-1, 1 << 64]:
+        with pytest.raises(OverflowError):
+            LiquidationScratch.with_capacity(bad, 1, 1)

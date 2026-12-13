@@ -18,7 +18,7 @@ use pyo3::prelude::*;
 use crate::core::{
     PyAccountHealth, PyAuctionCancelReason, PyInsuranceDraw, PyInsuranceInflowSource,
 };
-use crate::errors::liquidation_err_to_py;
+use crate::errors::{InvalidParametersError, liquidation_err_to_py};
 use crate::intents::{intent_to_py, intents_to_py_list};
 
 /// Venue policy controlling insurance draw timing vs ADL.
@@ -198,6 +198,28 @@ impl PyInsuranceFundConfig {
     }
 }
 
+const MAX_INSURANCE_CAPACITY: usize = 1 << 22;
+
+fn validate_insurance_capacity(capacity: usize) -> PyResult<()> {
+    if capacity > MAX_INSURANCE_CAPACITY {
+        return Err(PyErr::new::<InvalidParametersError, _>(format!(
+            "insurance fund capacity ({capacity}) exceeds maximum allowed ({MAX_INSURANCE_CAPACITY})"
+        )));
+    }
+    if capacity > 0 {
+        let est_bytes = capacity.checked_mul(256).ok_or_else(|| {
+            PyErr::new::<InvalidParametersError, _>("insurance fund capacity byte overflow")
+        })?;
+        let mut probe: Vec<u8> = Vec::new();
+        probe.try_reserve_exact(est_bytes).map_err(|_| {
+            PyErr::new::<InvalidParametersError, _>(
+                "insurance fund capacity exceeds available allocator memory",
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Deterministic insurance fund ledger supporting concurrent per-account earmarks.
 #[pyclass(name = "InsuranceFund", module = "liquidation_rs._liquidation_rs")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,6 +238,7 @@ impl PyInsuranceFund {
         capacity: usize,
         hash_seed: u64,
     ) -> PyResult<Self> {
+        validate_insurance_capacity(capacity)?;
         let cfg = config.map_or_else(InsuranceFundConfig::default, |c| c.inner);
         let inner =
             InsuranceFund::with_config_capacity_and_seed(initial_balance, cfg, capacity, hash_seed)
@@ -225,6 +248,7 @@ impl PyInsuranceFund {
 
     #[staticmethod]
     fn with_capacity(py: Python<'_>, initial_balance: i128, capacity: usize) -> PyResult<Self> {
+        validate_insurance_capacity(capacity)?;
         let inner = InsuranceFund::with_capacity(initial_balance, capacity)
             .map_err(|e| liquidation_err_to_py(py, e))?;
         Ok(Self { inner })
@@ -237,6 +261,7 @@ impl PyInsuranceFund {
         config: PyInsuranceFundConfig,
         capacity: usize,
     ) -> PyResult<Self> {
+        validate_insurance_capacity(capacity)?;
         let inner =
             InsuranceFund::with_config_and_capacity(initial_balance, config.inner, capacity)
                 .map_err(|e| liquidation_err_to_py(py, e))?;
@@ -250,6 +275,7 @@ impl PyInsuranceFund {
         capacity: usize,
         hash_seed: u64,
     ) -> PyResult<Self> {
+        validate_insurance_capacity(capacity)?;
         let inner = InsuranceFund::with_hash_seed(initial_balance, capacity, hash_seed)
             .map_err(|e| liquidation_err_to_py(py, e))?;
         Ok(Self { inner })
@@ -263,6 +289,7 @@ impl PyInsuranceFund {
         capacity: usize,
         hash_seed: u64,
     ) -> PyResult<Self> {
+        validate_insurance_capacity(capacity)?;
         let inner = InsuranceFund::with_config_capacity_and_seed(
             initial_balance,
             config.inner,

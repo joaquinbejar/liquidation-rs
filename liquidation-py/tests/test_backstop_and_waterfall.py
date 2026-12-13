@@ -173,3 +173,18 @@ def test_socialized_loss_and_ccp_waterfall() -> None:
     assert ccp_res.survivors_df_drawn == 500
     assert ccp_res.remaining_uncovered == 0
     assert debits == [(10, 350), (30, 150)]
+
+
+def test_insurance_fund_capacity_rejects_extreme_bounds() -> None:
+    cfg = InsuranceFundConfig(allow_penalty_inflows=True)
+    for cap in [1 << 23, 1 << 30, (1 << 63) - 1, (1 << 64) - 1]:
+        with pytest.raises(InvalidParametersError):
+            InsuranceFund(100, capacity=cap)
+        with pytest.raises(InvalidParametersError):
+            InsuranceFund.with_capacity(100, cap)
+        with pytest.raises(InvalidParametersError):
+            InsuranceFund.with_config_and_capacity(100, cfg, cap)
+        with pytest.raises(InvalidParametersError):
+            InsuranceFund.with_hash_seed(100, cap, 42)
+        with pytest.raises(InvalidParametersError):
+            InsuranceFund.with_config_capacity_and_seed(100, cfg, cap, 42)

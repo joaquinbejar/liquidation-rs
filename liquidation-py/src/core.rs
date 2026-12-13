@@ -20,15 +20,15 @@ use liquidation_core::prices::{
     linear_liquidation_price, linear_liquidation_price_cross,
     linear_liquidation_price_cross_ceteris_paribus, option_liquidation_price,
 };
-use liquidation_core::scratch::LiquidationScratch;
+use liquidation_core::scratch::{AdlRankingKey, LiquidationScratch, RankedCloseCandidate};
 use liquidation_core::traits::{
     BookLiquidityView, LinearInstrumentRates, LiquidityLevel, MarginModel, PerPositionLinearModel,
 };
 use liquidation_core::types::{
     AccountHealth, AccountSnapshot, AuctionCancelReason, CloseOutcome, CloseTimeInForce,
     CloseoutOrdering, CloseoutOutcome, CloseoutTarget, DeficitResolution, InsuranceDraw,
-    InsuranceInflowSource, LiquidationError, LiquidationPhase, MarginMode, PlanHeader,
-    PositionSnapshot, ReferencePriceMode, TimestampNs, XynthexOutcome, position_digest,
+    InsuranceInflowSource, LiquidationError, LiquidationIntent, LiquidationPhase, MarginMode,
+    PlanHeader, PositionSnapshot, ReferencePriceMode, TimestampNs, XynthexOutcome, position_digest,
 };
 use liquidation_core::waterfall::{
     CollateralPriority, WaterfallSummary, plan_collateral_waterfall,
@@ -36,7 +36,7 @@ use liquidation_core::waterfall::{
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PySequence};
 
-use crate::errors::{LiquidationRsError, liquidation_err_to_py};
+use crate::errors::{InvalidParametersError, LiquidationRsError, liquidation_err_to_py};
 use crate::intents::intents_to_py_list;
 
 macro_rules! define_py_enum {
@@ -1290,14 +1290,34 @@ impl BookLiquidityView for PyBookLiquidity {
     }
 }
 
-fn extract_levels_seq(seq: &Bound<'_, PyAny>) -> PyResult<Vec<LiquidityLevel>> {
+fn extract_levels_seq(
+    seq: &Bound<'_, PyAny>,
+    is_sell_close: bool,
+) -> PyResult<Vec<LiquidityLevel>> {
     let list = seq.cast::<PySequence>()?;
     let len = list.len()?;
-    let mut out = Vec::with_capacity(len);
+    let mut out = Vec::new();
+    out.try_reserve(len).map_err(|_| {
+        PyErr::new::<InvalidParametersError, _>("book level sequence length exceeds capacity")
+    })?;
+    let mut prev_price: Option<u128> = None;
     for i in 0..len {
         let item = list.get_item(i)?;
-        let lvl = item.extract::<PyLiquidityLevel>()?;
-        out.push(lvl.inner);
+        let lvl = item.extract::<PyLiquidityLevel>()?.inner;
+        if let Some(prev) = prev_price {
+            if is_sell_close && lvl.price_ticks > prev {
+                return Err(PyErr::new::<InvalidParametersError, _>(
+                    "book bid levels (is_sell_close=True) must be in best-first (descending price_ticks) order",
+                ));
+            }
+            if !is_sell_close && lvl.price_ticks < prev {
+                return Err(PyErr::new::<InvalidParametersError, _>(
+                    "book ask levels (is_sell_close=False) must be in best-first (ascending price_ticks) order",
+                ));
+            }
+        }
+        prev_price = Some(lvl.price_ticks);
+        out.push(lvl);
     }
     Ok(out)
 }
@@ -1311,8 +1331,12 @@ impl PyBookLiquidity {
         if let Some(dict) = levels {
             for (k, v) in dict.iter() {
                 let key = k.extract::<(u64, bool)>()?;
-                let lvls = extract_levels_seq(&v)?;
-                sides.insert(key, lvls);
+                let lvls = extract_levels_seq(&v, key.1)?;
+                if sides.insert(key, lvls).is_some() {
+                    return Err(PyErr::new::<InvalidParametersError, _>(
+                        "duplicate (instrument_id, is_sell_close) entry in book snapshot",
+                    ));
+                }
             }
         }
         Ok(Self { sides })
@@ -1328,13 +1352,23 @@ impl PyBookLiquidity {
         if let Some(dict) = sell_levels {
             for (k, v) in dict.iter() {
                 let id = k.extract::<u64>()?;
-                sides.insert((id, true), extract_levels_seq(&v)?);
+                let lvls = extract_levels_seq(&v, true)?;
+                if sides.insert((id, true), lvls).is_some() {
+                    return Err(PyErr::new::<InvalidParametersError, _>(
+                        "duplicate instrument_id in sell_levels",
+                    ));
+                }
             }
         }
         if let Some(dict) = buy_levels {
             for (k, v) in dict.iter() {
                 let id = k.extract::<u64>()?;
-                sides.insert((id, false), extract_levels_seq(&v)?);
+                let lvls = extract_levels_seq(&v, false)?;
+                if sides.insert((id, false), lvls).is_some() {
+                    return Err(PyErr::new::<InvalidParametersError, _>(
+                        "duplicate instrument_id in buy_levels",
+                    ));
+                }
             }
         }
         Ok(Self { sides })
@@ -1448,7 +1482,11 @@ impl PyPerPositionLinearModel {
         } else {
             let seq = entries.cast::<PySequence>()?;
             let len = seq.len()?;
-            parsed.reserve(len);
+            parsed.try_reserve(len).map_err(|_| {
+                PyErr::new::<InvalidParametersError, _>(
+                    "linear model entries length exceeds capacity",
+                )
+            })?;
             for i in 0..len {
                 let item = seq.get_item(i)?;
                 let (id, rates) = item.extract::<(u64, PyLinearInstrumentRates)>()?;
@@ -2064,6 +2102,119 @@ impl PyCloseoutPlan {
     }
 }
 
+const MAX_SCRATCH_CAPACITY: usize = 1 << 22;
+const MAX_SCRATCH_BYTES: usize = 1 << 30;
+
+fn checked_vec_bytes(cap: usize, elem_bytes: usize, label: &str) -> PyResult<usize> {
+    let bytes = cap.checked_mul(elem_bytes).ok_or_else(|| {
+        PyErr::new::<InvalidParametersError, _>(format!("{label} byte capacity overflow"))
+    })?;
+    if bytes > isize::MAX as usize {
+        return Err(PyErr::new::<InvalidParametersError, _>(format!(
+            "{label} exceeds addressable memory"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn validate_scratch_capacities(
+    positions_cap: usize,
+    intents_cap: usize,
+    accounts_cap: usize,
+) -> PyResult<()> {
+    if positions_cap > MAX_SCRATCH_CAPACITY {
+        return Err(PyErr::new::<InvalidParametersError, _>(format!(
+            "positions_cap ({positions_cap}) exceeds maximum allowed capacity ({MAX_SCRATCH_CAPACITY})"
+        )));
+    }
+    if intents_cap > MAX_SCRATCH_CAPACITY {
+        return Err(PyErr::new::<InvalidParametersError, _>(format!(
+            "intents_cap ({intents_cap}) exceeds maximum allowed capacity ({MAX_SCRATCH_CAPACITY})"
+        )));
+    }
+    if accounts_cap > MAX_SCRATCH_CAPACITY {
+        return Err(PyErr::new::<InvalidParametersError, _>(format!(
+            "accounts_cap ({accounts_cap}) exceeds maximum allowed capacity ({MAX_SCRATCH_CAPACITY})"
+        )));
+    }
+
+    let pro_rata_levels_cap = positions_cap.checked_mul(4).ok_or_else(|| {
+        PyErr::new::<InvalidParametersError, _>(
+            "positions_cap derived pro_rata_levels_buf capacity overflow",
+        )
+    })?;
+
+    // Validate derived buffer byte sizes for all `LiquidationScratch::with_capacity` allocations.
+    let mut total_bytes: usize = 0;
+    let terms = [
+        checked_vec_bytes(
+            positions_cap,
+            core::mem::size_of::<PositionSnapshot>(),
+            "positions_cap (positions_buf)",
+        )?,
+        checked_vec_bytes(
+            positions_cap,
+            core::mem::size_of::<RankedCloseCandidate>(),
+            "positions_cap (ranked_buf)",
+        )?,
+        checked_vec_bytes(
+            positions_cap,
+            core::mem::size_of::<i64>(),
+            "positions_cap (saved_qty_buf)",
+        )?,
+        checked_vec_bytes(
+            pro_rata_levels_cap,
+            core::mem::size_of::<LiquidityLevel>(),
+            "positions_cap (pro_rata_levels_buf)",
+        )?,
+        // Conservative upper bound for internal `pro_rata_legs_buf`, `pro_rata_contexts_buf`,
+        // and `depth_cursors_buf` (`<= 256` bytes per position slot).
+        checked_vec_bytes(positions_cap, 256, "positions_cap (internal buffers)")?,
+        checked_vec_bytes(
+            intents_cap,
+            core::mem::size_of::<LiquidationIntent>(),
+            "intents_cap (intents_buf)",
+        )?,
+        checked_vec_bytes(
+            accounts_cap,
+            core::mem::size_of::<u64>(),
+            "accounts_cap (due_accounts_buf)",
+        )?,
+        checked_vec_bytes(
+            accounts_cap,
+            core::mem::size_of::<usize>(),
+            "accounts_cap (adl_order_buf)",
+        )?,
+        checked_vec_bytes(
+            accounts_cap,
+            core::mem::size_of::<AdlRankingKey>(),
+            "accounts_cap (adl_keys_buf)",
+        )?,
+        // Conservative upper bound for internal `adl_candidates` and `adl_matches_buf`.
+        checked_vec_bytes(accounts_cap, 384, "accounts_cap (internal ADL buffers)")?,
+    ];
+
+    for term in terms {
+        total_bytes = total_bytes.checked_add(term).ok_or_else(|| {
+            PyErr::new::<InvalidParametersError, _>("total scratch capacity byte overflow")
+        })?;
+    }
+    if total_bytes > MAX_SCRATCH_BYTES {
+        return Err(PyErr::new::<InvalidParametersError, _>(format!(
+            "total scratch allocation ({total_bytes} bytes) exceeds maximum ({MAX_SCRATCH_BYTES} bytes)"
+        )));
+    }
+    if total_bytes > 0 {
+        let mut probe: Vec<u8> = Vec::new();
+        probe.try_reserve_exact(total_bytes).map_err(|_| {
+            PyErr::new::<InvalidParametersError, _>(
+                "scratch capacity exceeds available allocator memory",
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Reusable scratch workspace across batch, closeout, and ADL planning calls.
 #[pyclass(name = "LiquidationScratch", module = "liquidation_rs._liquidation_rs")]
 #[derive(Debug, Clone)]
@@ -2081,10 +2232,15 @@ impl PyLiquidationScratch {
     }
 
     #[staticmethod]
-    fn with_capacity(positions_cap: usize, intents_cap: usize, accounts_cap: usize) -> Self {
-        Self {
+    fn with_capacity(
+        positions_cap: usize,
+        intents_cap: usize,
+        accounts_cap: usize,
+    ) -> PyResult<Self> {
+        validate_scratch_capacities(positions_cap, intents_cap, accounts_cap)?;
+        Ok(Self {
             inner: LiquidationScratch::with_capacity(positions_cap, intents_cap, accounts_cap),
-        }
+        })
     }
 
     fn clear(&mut self) {
