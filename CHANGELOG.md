@@ -7,8 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`PlanHeader::validate` and `PlanPreconditionField`**: Added `PlanHeader::validate` to check `account_id`, `expected_confirmed_seq`, `expected_open_orders`, and `expected_position_digest` in deterministic priority order, alongside closed enum `PlanPreconditionField` (re-exported in `liquidation-core`, `liquidation-core::prelude`, `liquidation-rs`, and `liquidation-rs::prelude`) and `LiquidationError::PlanPreconditionMismatch`.
+
 ### Changed (Breaking for `0.6.0`)
-- **`plan_batch_with_scratch` checked intent IDs**: Changed `plan_batch_with_scratch` return type from `&'a [u64]` to `Result<&'a [u64], LiquidationError>` and replaced `saturating_add` on `start_intent_id` with `checked_add` after deduplicating due accounts, returning `Err(LiquidationError::ArithmeticOverflow)` with an empty `scratch.intents_buf` when sequential intent ID assignment would overflow `u64`.
+- **`plan_batch_with_scratch` checked intent IDs**: Changed `plan_batch_with_scratch` return type from `&'a [u64]` to `Result<&'a [u64], LiquidationError>` and replaced `saturating_add` on `start_intent_id` with `checked_add` after deduplicating due accounts, returning `Err(LiquidationError::ArithmeticOverflow)` with empty `scratch.due_accounts_buf` and `scratch.intents_buf` when sequential intent ID assignment would overflow `u64`.
+- **`LiquidationError` marked `#[non_exhaustive]`**: Marked `LiquidationError` as `#[non_exhaustive]` so downstream match arms require a wildcard branch before adding `PlanPreconditionMismatch`.
 
 ## [0.5.0] - 2026-12-12
 

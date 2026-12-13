@@ -67,7 +67,7 @@ pub use types::{
     AccountHealth, AccountSnapshot, AuctionCancelReason, CloseOutcome, CloseTimeInForce,
     CloseoutOrdering, CloseoutOutcome, CloseoutTarget, DeficitResolution, InsuranceDraw,
     InsuranceInflowSource, LiquidationError, LiquidationIntent, LiquidationPhase, MarginMode,
-    PlanHeader, PositionSnapshot, ReferencePriceMode, SearchResult, TimestampNs, XynthexOutcome,
-    position_digest,
+    PlanHeader, PlanPreconditionField, PositionSnapshot, ReferencePriceMode, SearchResult,
+    TimestampNs, XynthexOutcome, position_digest,
 };
 pub use waterfall::{CollateralPriority, WaterfallSummary, plan_collateral_waterfall};

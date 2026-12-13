@@ -6,7 +6,7 @@ mod outcome;
 mod phase;
 mod snapshot;
 
-pub use error::LiquidationError;
+pub use error::{LiquidationError, PlanPreconditionField};
 pub use intent::{
     AuctionCancelReason, CloseTimeInForce, CloseoutOrdering, CloseoutTarget, DeficitResolution,
     InsuranceInflowSource, LiquidationIntent, ReferencePriceMode,
