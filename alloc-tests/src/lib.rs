@@ -1465,6 +1465,305 @@ mod tests {
         );
     }
 
+    fn check_ffi_hot_paths() {
+        use core::mem::size_of;
+        use liquidation_ffi::*;
+
+        let defaults = liq_linear_instrument_rates_t {
+            im_rate_num: liq_i128_t { lo: 10, hi: 0 },
+            mm_rate_num: liq_i128_t { lo: 5, hi: 0 },
+            rate_den: liq_i128_t { lo: 100, hi: 0 },
+        };
+        let mut model: *mut liq_linear_model_t = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { liq_linear_model_create(core::ptr::null(), 0, &defaults, &mut model) },
+            LIQ_STATUS_OK
+        );
+
+        let mut scratch: *mut liq_scratch_t = core::ptr::null_mut();
+        assert_eq!(
+            unsafe { liq_scratch_create(8, 64, 64, &mut scratch) },
+            LIQ_STATUS_OK
+        );
+
+        let snap = liq_account_snapshot_t {
+            struct_size: size_of::<liq_account_snapshot_t>() as u32,
+            marks_known: 1,
+            _pad0: [0; 3],
+            cash: liq_i128_t { lo: 100, hi: 0 },
+            equity: liq_i128_t { lo: 70, hi: 0 },
+            collateral: liq_i128_t { lo: 70, hi: 0 },
+            initial_margin: liq_i128_t { lo: 200, hi: 0 },
+            maintenance_margin: liq_i128_t { lo: 100, hi: 0 },
+        };
+        let pos = liq_position_snapshot_t {
+            instrument_id: 1,
+            quantity_lots: 20,
+            lot_size: 1,
+            estimated_slippage_bps: 10,
+            _pad0: 0,
+            mark_price_ticks: liq_u128_t { lo: 100, hi: 0 },
+            index_price_ticks: liq_u128_t { lo: 100, hi: 0 },
+            tick_size: liq_u128_t { lo: 1, hi: 0 },
+            contract_num: liq_i128_t { lo: 1, hi: 0 },
+            contract_den: liq_i128_t { lo: 1, hi: 0 },
+            initial_margin: liq_i128_t { lo: 200, hi: 0 },
+            maintenance_margin: liq_i128_t { lo: 100, hi: 0 },
+            estimated_cash_release_per_lot: liq_i128_t { lo: 0, hi: 0 },
+            delta_notional: liq_i128_t { lo: 2000, hi: 0 },
+        };
+        let cfg = liq_closeout_config_t {
+            struct_size: size_of::<liq_closeout_config_t>() as u32,
+            policy_kind: liq_closeout_policy_kind_t::LIQ_CLOSEOUT_POLICY_STEPPED_BOOK_SWEEP as u32,
+            ordering: liq_closeout_ordering_t::LIQ_CLOSEOUT_ORDER_LARGEST_MAINTENANCE as u32,
+            target: liq_closeout_target_t::LIQ_CLOSEOUT_TARGET_MAINTENANCE as u32,
+            non_monotone_grid_steps: 0,
+            reference_mode: liq_reference_price_mode_t::LIQ_REF_PRICE_INDEX as u32,
+            max_search_evals: 32,
+            tif: liq_close_tif_t::LIQ_CLOSE_TIF_IOC as u32,
+            allow_non_monotone_fallback: 0,
+            _pad0: [0; 7],
+            max_levels: 4,
+            auction_id: 0,
+            duration_ns: 0,
+            backstop_pool_id: 0,
+            reserve_price_ticks: liq_u128_t { lo: 0, hi: 0 },
+            max_slippage_num: liq_u128_t { lo: 5, hi: 0 },
+            max_slippage_den: liq_u128_t { lo: 100, hi: 0 },
+            taker_fee_num: liq_i128_t { lo: 1, hi: 0 },
+            taker_fee_den: liq_i128_t { lo: 1000, hi: 0 },
+        };
+        let bids = [
+            liq_liquidity_level_t {
+                price_ticks: liq_u128_t { lo: 100, hi: 0 },
+                qty_lots: 10,
+            },
+            liq_liquidity_level_t {
+                price_ticks: liq_u128_t { lo: 98, hi: 0 },
+                qty_lots: 20,
+            },
+        ];
+        let book_instrs = [liq_book_instrument_t {
+            instrument_id: 1,
+            bids: bids.as_ptr(),
+            bids_len: bids.len(),
+            asks: core::ptr::null(),
+            asks_len: 0,
+        }];
+        let book = liq_book_snapshot_t {
+            struct_size: size_of::<liq_book_snapshot_t>() as u32,
+            _pad0: 0,
+            instruments: book_instrs.as_ptr(),
+            instruments_len: book_instrs.len(),
+        };
+
+        let mut intents = [liq_intent_t::default(); 32];
+        let mut intents_len: usize = 0;
+        let mut cplan = liq_closeout_plan_t {
+            struct_size: size_of::<liq_closeout_plan_t>() as u32,
+            ..liq_closeout_plan_t::default()
+        };
+        let due = [3_u64, 1, 2];
+        let mut due_out = [0_u64; 8];
+        let mut due_len: usize = 0;
+        let mut bplan = liq_batch_plan_t {
+            struct_size: size_of::<liq_batch_plan_t>() as u32,
+            ..liq_batch_plan_t::default()
+        };
+
+        let adl_cands: Vec<liq_adl_candidate_t> = (1..=32_u64)
+            .map(|id| liq_adl_candidate_t {
+                account_id: id + 10,
+                position_lots: -5,
+                in_liquidation: 0,
+                _pad0: [0; 7],
+                mark_value_quanta: liq_i128_t { lo: 500, hi: 0 },
+                basis_quanta: liq_i128_t { lo: 450, hi: 0 },
+                upnl_quanta: liq_i128_t { lo: 200, hi: 0 },
+                collateral_quanta: liq_i128_t { lo: 1000, hi: 0 },
+                equity_quanta: liq_i128_t { lo: 1000, hi: 0 },
+                margin_quanta: liq_i128_t { lo: 100, hi: 0 },
+                shortfall_x_quanta: liq_i128_t { lo: 0, hi: 0 },
+            })
+            .collect();
+        let adl_instrs = [liq_adl_instrument_input_t {
+            instrument_id: 1,
+            bankrupt_qty_lots: 20,
+            lot_size: 1,
+            is_option: 0,
+            _pad0: [0; 7],
+            mark_price_ticks: liq_u128_t { lo: 100, hi: 0 },
+            contract_num: liq_i128_t { lo: 1, hi: 0 },
+            contract_den: liq_i128_t { lo: 1, hi: 0 },
+            candidates: adl_cands.as_ptr(),
+            candidates_len: adl_cands.len(),
+        }];
+        let adl_pol = liq_adl_policy_t {
+            struct_size: size_of::<liq_adl_policy_t>() as u32,
+            kind: liq_adl_policy_kind_t::LIQ_ADL_POLICY_ADR0014 as u32,
+            leftover_policy: 0,
+            _pad0: 0,
+            max_shift_num: liq_i128_t { lo: 1, hi: 0 },
+            max_shift_den: liq_i128_t { lo: 2, hi: 0 },
+        };
+        let mut adl_plan = liq_adl_plan_t {
+            struct_size: size_of::<liq_adl_plan_t>() as u32,
+            ..liq_adl_plan_t::default()
+        };
+
+        // Warm-up passes outside allocation counting.
+        assert_eq!(
+            unsafe {
+                liq_plan_batch(
+                    scratch,
+                    due.as_ptr(),
+                    due.len(),
+                    1,
+                    intents.as_mut_ptr(),
+                    intents.len(),
+                    &mut intents_len,
+                    due_out.as_mut_ptr(),
+                    due_out.len(),
+                    &mut due_len,
+                    &mut bplan,
+                )
+            },
+            LIQ_STATUS_OK
+        );
+        assert_eq!(
+            unsafe {
+                liq_plan_closeout(
+                    scratch,
+                    1,
+                    1,
+                    1,
+                    0,
+                    &snap,
+                    0,
+                    0,
+                    &pos,
+                    1,
+                    core::ptr::null(),
+                    0,
+                    &cfg,
+                    model,
+                    &book,
+                    intents.as_mut_ptr(),
+                    intents.len(),
+                    &mut intents_len,
+                    &mut cplan,
+                )
+            },
+            LIQ_STATUS_OK
+        );
+        assert_eq!(
+            unsafe {
+                liq_plan_adl(
+                    scratch,
+                    2,
+                    1,
+                    2,
+                    0,
+                    core::ptr::null(),
+                    0,
+                    liq_i128_t { lo: 100, hi: 0 },
+                    adl_instrs.as_ptr(),
+                    adl_instrs.len(),
+                    &adl_pol,
+                    intents.as_mut_ptr(),
+                    intents.len(),
+                    &mut intents_len,
+                    &mut adl_plan,
+                )
+            },
+            LIQ_STATUS_OK
+        );
+
+        let mut meta = liq_plan_meta_t {
+            struct_size: size_of::<liq_plan_meta_t>() as u32,
+            ..liq_plan_meta_t::default()
+        };
+
+        assert_zero_allocs("ffi_hot_paths", || unsafe {
+            assert_eq!(
+                liq_plan_batch(
+                    scratch,
+                    due.as_ptr(),
+                    due.len(),
+                    10,
+                    intents.as_mut_ptr(),
+                    intents.len(),
+                    &mut intents_len,
+                    due_out.as_mut_ptr(),
+                    due_out.len(),
+                    &mut due_len,
+                    &mut bplan,
+                ),
+                LIQ_STATUS_OK
+            );
+            assert_eq!(
+                liq_plan_closeout(
+                    scratch,
+                    3,
+                    1,
+                    3,
+                    0,
+                    &snap,
+                    0,
+                    0,
+                    &pos,
+                    1,
+                    core::ptr::null(),
+                    0,
+                    &cfg,
+                    model,
+                    &book,
+                    intents.as_mut_ptr(),
+                    intents.len(),
+                    &mut intents_len,
+                    &mut cplan,
+                ),
+                LIQ_STATUS_OK
+            );
+            assert_eq!(
+                liq_scratch_copy_intents(
+                    scratch,
+                    cplan.result_gen,
+                    intents.as_mut_ptr(),
+                    intents.len(),
+                    &mut intents_len,
+                    &mut meta,
+                ),
+                LIQ_STATUS_OK
+            );
+            assert_eq!(
+                liq_plan_adl(
+                    scratch,
+                    4,
+                    1,
+                    4,
+                    0,
+                    core::ptr::null(),
+                    0,
+                    liq_i128_t { lo: 100, hi: 0 },
+                    adl_instrs.as_ptr(),
+                    adl_instrs.len(),
+                    &adl_pol,
+                    intents.as_mut_ptr(),
+                    intents.len(),
+                    &mut intents_len,
+                    &mut adl_plan,
+                ),
+                LIQ_STATUS_OK
+            );
+        });
+
+        unsafe {
+            liq_scratch_destroy(scratch);
+            liq_linear_model_destroy(model);
+        }
+    }
+
     #[test]
     fn native_hot_paths_perform_zero_heap_allocations() {
         check_native_hot_paths();
@@ -1474,5 +1773,6 @@ mod tests {
         check_insurance_fund_warm_operations();
         check_pure_helpers_and_option_bisection();
         check_cold_default_scratch_euclid_zero_allocs();
+        check_ffi_hot_paths();
     }
 }

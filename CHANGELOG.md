@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`liquidation-ffi` (C11 ABI `0.1`) and `liquidation-cpp` (C++20 RAII wrapper)**: Added workspace crate `liquidation-ffi` exposing the deterministic `liquidation-core` and `liquidation-backstop` engine via `cbindgen`-generated `liquidation-ffi/include/liquidation.h`, portable 128-bit `liq_u128_t`/`liq_i128_t`, 152-byte flat `liq_intent_t`, panic-poisoning handles, thread-local `liq_last_error_detail`, zero-allocation `liq_scratch_t` (`liq_scratch_copy_intents`/`liq_scratch_copy_batch_queue`), versioned `0.1` SONAME/`install_name`, and `liquidation_ffi.pc.in`; plus header-only `-fno-exceptions -fno-rtti` C++20 wrapper `liquidation-cpp/include/liquidation.hpp` and `make ffi-header`, `c-test`, `cpp-test`, `pkg-config-check` targets.
 - **`PlanHeader::validate` and `PlanPreconditionField`**: Added `PlanHeader::validate` to check `account_id`, `expected_confirmed_seq`, `expected_open_orders`, and `expected_position_digest` in deterministic priority order, alongside closed enum `PlanPreconditionField` (re-exported in `liquidation-core`, `liquidation-core::prelude`, `liquidation-rs`, and `liquidation-rs::prelude`) and `LiquidationError::PlanPreconditionMismatch`.
 
 ### Changed (Breaking for `0.6.0`)

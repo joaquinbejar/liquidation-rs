@@ -1,7 +1,21 @@
 MSRV ?= 1.90.0
-PUBLISH_CRATES := liquidation-core liquidation-backstop liquidation-analytics liquidation-rs
+UNAME_S := $(shell uname -s)
+CC ?= clang
+CXX ?= clang++
+CBINDGEN ?= cbindgen
+PUBLISH_CRATES := liquidation-core liquidation-backstop liquidation-analytics liquidation-rs liquidation-ffi
 
-.PHONY: all fmt clippy msrv feature-matrix test release doc alloc-test hygiene package-check bench throughput pre-push
+FFI_CRATE := liquidation-ffi
+FFI_HEADER := $(FFI_CRATE)/include/liquidation.h
+FFI_LIB := target/debug/libliquidation_ffi.a
+
+ifeq ($(UNAME_S),Linux)
+	FFI_LINK_FLAGS := -lpthread -ldl -lm
+else
+	FFI_LINK_FLAGS := -lpthread -ldl -lm
+endif
+
+.PHONY: all fmt clippy msrv feature-matrix test release doc alloc-test hygiene package-check bench throughput ffi-header ffi-header-check c-test cpp-test pkg-config-check pre-push
 
 all: fmt clippy test
 
@@ -71,5 +85,60 @@ bench:
 throughput:
 	cargo bench --locked -p liquidation-rs --bench throughput_bench --all-features
 
-pre-push: fmt clippy msrv feature-matrix test doc alloc-test hygiene package-check bench
+ffi-header:
+	$(CBINDGEN) --config $(FFI_CRATE)/cbindgen.toml --crate $(FFI_CRATE) --output $(FFI_HEADER)
+
+ffi-header-check:
+	@tmp=$$(mktemp); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	$(CBINDGEN) --config $(FFI_CRATE)/cbindgen.toml --crate $(FFI_CRATE) --output "$$tmp"; \
+	diff -u $(FFI_HEADER) "$$tmp"
+
+c-test:
+	cargo build --locked -p $(FFI_CRATE)
+	$(CC) -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+		-I$(FFI_CRATE)/include \
+		$(FFI_CRATE)/tests/c/test_abi.c \
+		$(FFI_LIB) $(FFI_LINK_FLAGS) -o target/c_test_abi
+	./target/c_test_abi
+ifeq ($(UNAME_S),Darwin)
+	ln -sf libliquidation_ffi.dylib target/debug/libliquidation_ffi.0.1.dylib
+else ifeq ($(UNAME_S),Linux)
+	ln -sf libliquidation_ffi.so target/debug/libliquidation_ffi.so.0.1
+endif
+	$(CC) -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+		-I$(FFI_CRATE)/include \
+		$(FFI_CRATE)/tests/c/test_abi.c \
+		-Ltarget/debug -Wl,-rpath,target/debug -lliquidation_ffi $(FFI_LINK_FLAGS) -o target/c_test_abi_shared
+	./target/c_test_abi_shared
+
+cpp-test:
+	cargo build --locked -p $(FFI_CRATE)
+	$(CXX) -std=c++20 -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined \
+		-I$(FFI_CRATE)/include -Iliquidation-cpp/include \
+		liquidation-cpp/tests/test_cpp.cpp \
+		$(FFI_LIB) $(FFI_LINK_FLAGS) -o target/cpp_test
+	./target/cpp_test
+
+pkg-config-check:
+	cargo build --locked -p $(FFI_CRATE)
+	@tmp_dir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp_dir"' EXIT; \
+	mkdir -p "$$tmp_dir/lib"; \
+	cp $(FFI_LIB) "$$tmp_dir/lib/"; \
+	sed -e "s|@PREFIX@|$$(pwd)|g" \
+		-e "s|@LIBDIR@|$$tmp_dir/lib|g" \
+		-e "s|@INCLUDEDIR@|$$(pwd)/$(FFI_CRATE)/include|g" \
+		-e "s|@VERSION@|0.5.0|g" \
+		-e "s|@LIBS_PRIVATE@|$(FFI_LINK_FLAGS)|g" \
+		$(FFI_CRATE)/liquidation_ffi.pc.in > "$$tmp_dir/liquidation_ffi.pc"; \
+	PKG_CONFIG_PATH="$$tmp_dir" pkg-config --cflags --libs --static liquidation_ffi >/dev/null; \
+	$(CC) -std=c11 -Wall -Wextra -Werror \
+		$$(PKG_CONFIG_PATH="$$tmp_dir" pkg-config --cflags liquidation_ffi) \
+		$(FFI_CRATE)/tests/c/test_abi.c \
+		$$(PKG_CONFIG_PATH="$$tmp_dir" pkg-config --libs --static liquidation_ffi) \
+		-o target/c_test_pkg_static; \
+	./target/c_test_pkg_static
+
+pre-push: fmt clippy msrv feature-matrix test doc alloc-test ffi-header-check c-test cpp-test pkg-config-check hygiene package-check bench
 	@echo "All pre-push checks passed."

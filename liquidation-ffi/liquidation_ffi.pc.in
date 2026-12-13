@@ -1,0 +1,11 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: liquidation_ffi
+Description: Stable C11 ABI (0.1) for liquidation-rs integer core and backstop
+Version: @VERSION@
+Libs: -L${libdir} -lliquidation_ffi
+Libs.private: @LIBS_PRIVATE@
+Cflags: -I${includedir}

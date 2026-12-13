@@ -385,6 +385,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "liquidation-ffi"
+version = "0.5.0"
+dependencies = [
+ "liquidation-backstop",
+ "liquidation-core",
+]
+
+[[package]]
 name = "liquidation-rs"
 version = "0.5.0"
 dependencies = [
