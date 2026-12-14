@@ -2204,14 +2204,6 @@ fn validate_scratch_capacities(
             "total scratch allocation ({total_bytes} bytes) exceeds maximum ({MAX_SCRATCH_BYTES} bytes)"
         )));
     }
-    if total_bytes > 0 {
-        let mut probe: Vec<u8> = Vec::new();
-        probe.try_reserve_exact(total_bytes).map_err(|_| {
-            PyErr::new::<InvalidParametersError, _>(
-                "scratch capacity exceeds available allocator memory",
-            )
-        })?;
-    }
     Ok(())
 }
 

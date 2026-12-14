@@ -206,17 +206,6 @@ fn validate_insurance_capacity(capacity: usize) -> PyResult<()> {
             "insurance fund capacity ({capacity}) exceeds maximum allowed ({MAX_INSURANCE_CAPACITY})"
         )));
     }
-    if capacity > 0 {
-        let est_bytes = capacity.checked_mul(256).ok_or_else(|| {
-            PyErr::new::<InvalidParametersError, _>("insurance fund capacity byte overflow")
-        })?;
-        let mut probe: Vec<u8> = Vec::new();
-        probe.try_reserve_exact(est_bytes).map_err(|_| {
-            PyErr::new::<InvalidParametersError, _>(
-                "insurance fund capacity exceeds available allocator memory",
-            )
-        })?;
-    }
     Ok(())
 }
 
