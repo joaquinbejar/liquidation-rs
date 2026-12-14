@@ -140,9 +140,24 @@ liquidation-rs/                  # Multi-crate Cargo workspace (resolver = "3", 
 │   ├── src/{lib.rs,prelude.rs}  # Facade exports & optional `analytics` module
 │   ├── benches/                 # Criterion microbenchmark & batched throughput suites
 │   └── tests/                   # Cross-crate acceptance, property, analytics, and regression suites
+├── liquidation-ffi/             # Stable C11 ABI (`0.1`) cdylib/staticlib + `cbindgen` header & `pkg-config`
+├── liquidation-cpp/             # Header-only `-fno-exceptions -fno-rtti` C++20 RAII wrapper
+├── liquidation-go/              # Zero-dependency Go CGo module (`github.com/joaquinbejar/liquidation-rs/liquidation-go`)
+├── liquidation-py/              # Excluded PyO3 (`abi3-py310`) + maturin Python bindings (`liquidation-rs` / `liquidation_rs`)
 ├── examples/                    # `liquidation-examples` (`publish = false`): 5 end-to-end binaries + runner test
 └── alloc-tests/                 # Excluded global-allocator zero-allocation verification crate
 ```
+
+### Workspace Crates
+
+| Crate | Role | `unsafe` Policy | Publishable |
+|---|---|---|---|
+| `liquidation-core` | Integer-only health, pricing, closeout, waterfall & ADL engine | `#![forbid(unsafe_code)]` | Yes |
+| `liquidation-backstop` | Insurance fund, residual waterfall, CCP default waterfall & Dutch auctions | `#![forbid(unsafe_code)]` | Yes |
+| `liquidation-analytics` | Deterministic IEEE-754 `f64` + `libm` Almgren-Chriss & cascade simulator | `#![forbid(unsafe_code)]` | Yes |
+| `liquidation-rs` | Facade crate re-exporting core, backstop, optional `analytics` & `prelude` | `#![forbid(unsafe_code)]` | Yes |
+| `liquidation-ffi` | Stable C11 ABI (`0.1`) `cdylib`/`staticlib`/`rlib` bindings for core & backstop | `unsafe_op_in_unsafe_fn = "deny"` | Yes |
+| `liquidation-examples` | Runnable end-to-end integration binaries & test runner | `#![forbid(unsafe_code)]` | No |
 
 ### Feature Flags
 
@@ -156,7 +171,7 @@ Enable optional features in `Cargo.toml` as needed (all core types and functions
 
 ```toml
 [dependencies]
-liquidation-rs = { version = "0.5", features = ["serde", "analytics"] }
+liquidation-rs = { version = "0.6", features = ["serde", "analytics"] }
 ```
 
 ### Publishing Order
@@ -165,11 +180,22 @@ Publishable workspace crates follow a strict topological dependency order on cra
 
 1. `liquidation-core`
 2. `liquidation-backstop` and `liquidation-analytics`
-3. `liquidation-rs`
+3. `liquidation-rs` and `liquidation-ffi`
+
+## Polyglot Bindings (C11, C++20, Go, Python)
+
+In addition to the pure-Rust crates, `liquidation-rs` ships first-class polyglot bindings sharing the exact deterministic integer engine:
+
+| Binding | Directory | Distribution / Import | Scope & Verification |
+|---|---|---|---|
+| **C11 ABI (`0.1`)** | [`liquidation-ffi`](liquidation-ffi/Cargo.toml) | `liquidation-ffi` crate (`cdylib`, `staticlib`, `rlib`), `liquidation.h`, `liquidation_ffi.pc.in` | Exposes `liquidation-core` & `liquidation-backstop` with `U128`/`I128`, 152-byte `liq_intent_t`, panic-poisoning handles, and `liq_scratch_t` (`make ffi-header-check c-test pkg-config-check`) |
+| **C++20 RAII** | [`liquidation-cpp`](liquidation-cpp/include/liquidation.hpp) | Header-only `liquidation-cpp/include/liquidation.hpp` | Zero-overhead `-fno-exceptions -fno-rtti` RAII handles and `std::span` views over `liquidation.h` (`make cpp-test`) |
+| **Go (CGo)** | [`liquidation-go`](liquidation-go/README.md) | `go get github.com/joaquinbejar/liquidation-rs/liquidation-go@v0.6.0` | Zero-dependency CGo module linking via `#cgo pkg-config: liquidation_ffi`, `U128`/`I128`, copy-safe handles, and 15-variant `Intent` decoding (`make go-test`) |
+| **Python (PyO3)** | [`liquidation-py`](liquidation-py/README.md) | `pip install liquidation-rs` (`import liquidation_rs`) | PyO3 `abi3-py310` + maturin bindings covering `liquidation-core`, `liquidation-backstop`, and GIL-releasing `liquidation-analytics` with `.pyi` stubs (`make py-test`) |
 
 ## Status
 
-`liquidation-rs` is at **`v0.5.0`** using Rust Edition **2024** with MSRV **`1.90`** across a layered multi-crate workspace. Every crate enforces `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`. The integer crates (`liquidation-core`, `liquidation-backstop`, and `liquidation-rs`) enforce `[lints.clippy] float_arithmetic = "deny"`, while `liquidation-analytics` isolates deterministic IEEE-754 `f64` + `libm` computations without `f64::mul_add`. The workspace uses zero `HashMap`/`HashSet` and passes unit, property, acceptance, example-runner, doc-warning, hygiene, and zero-allocation (`alloc-tests`) verification gates. See [rules/global_rules.md](rules/global_rules.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [CHANGELOG.md](CHANGELOG.md).
+`liquidation-rs` is at **`v0.6.0`** using Rust Edition **2024** with MSRV **`1.90`** across a layered multi-crate workspace. Pure-Rust workspace crates (`liquidation-core`, `liquidation-backstop`, `liquidation-analytics`, `liquidation-rs`, and `liquidation-examples`) enforce `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`; `liquidation-ffi` isolates the C11 `extern "C"` boundary (`unsafe_op_in_unsafe_fn = "deny"`, `undocumented_unsafe_blocks = "deny"`), and `liquidation-py` enforces `#![deny(unsafe_code)]`. The integer crates (`liquidation-core`, `liquidation-backstop`, `liquidation-rs`, and `liquidation-ffi`) enforce `[lints.clippy] float_arithmetic = "deny"`, while `liquidation-analytics` isolates deterministic IEEE-754 `f64` + `libm` computations without `f64::mul_add`. The workspace uses zero `HashMap`/`HashSet` and passes unit, property, acceptance, example-runner, doc-warning, hygiene, FFI/C/C++/Go/Python, and zero-allocation (`alloc-tests`) verification gates. See [rules/global_rules.md](rules/global_rules.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -179,7 +205,7 @@ Add `liquidation-rs` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-liquidation-rs = "0.5"
+liquidation-rs = "0.6"
 ```
 
 ### 1. Health Assessment, Phase Tracking & Liquidation Prices
@@ -458,19 +484,25 @@ Representative single-threaded baselines on Apple Silicon (`Apple M5 Max`, `rust
 This project includes a `Makefile` with workspace targets for formatting, linting, MSRV verification, per-crate feature matrix checks, testing, zero-allocation verification, documentation, hygiene checks, benchmarking, and pre-push gating:
 
 ```sh
-make fmt             # Check rustfmt formatting (cargo fmt --all -- --check)
-make clippy          # Run clippy across workspace (plus liquidation-rs --no-default-features) (-D warnings)
-make msrv            # Check workspace compilation on MSRV (1.90.0)
-make feature-matrix  # Check each workspace crate across isolated feature combinations
-make test            # Run workspace tests (--all-features) + --no-default-features tests on core crates
-make release         # Run workspace test suite in --release mode (--no-fail-fast)
-make doc             # Build workspace documentation with RUSTDOCFLAGS="-D warnings"
-make alloc-test      # Run zero-allocation test suite (alloc-tests, --release)
-make hygiene         # Verify public repository hygiene (./scripts/check_public_hygiene.sh)
-make package-check   # Verify cargo package --list for all publishable crates (LICENSE present, no private files)
-make bench           # Compile Criterion benchmarks (--workspace --all-features --no-run)
-make throughput      # Run batched throughput benchmarks (-p liquidation-rs --bench throughput_bench)
-make pre-push        # Full local gate (fmt, clippy, msrv, feature-matrix, test, doc, alloc-test, hygiene, package-check, bench)
+make fmt              # Check rustfmt formatting (cargo fmt --all -- --check)
+make clippy           # Run clippy across workspace (plus liquidation-rs --no-default-features) (-D warnings)
+make msrv             # Check workspace compilation on MSRV (1.90.0)
+make feature-matrix   # Check each workspace crate across isolated feature combinations
+make test             # Run workspace tests (--all-features) + --no-default-features tests on core crates
+make release          # Run workspace test suite in --release mode (--no-fail-fast)
+make doc              # Build workspace documentation with RUSTDOCFLAGS="-D warnings"
+make alloc-test       # Run zero-allocation test suite (alloc-tests, --release)
+make ffi-header-check # Verify cbindgen header matches liquidation-ffi/include/liquidation.h
+make c-test           # Run C11 ABI tests (static & shared) with ASan/UBSan
+make cpp-test         # Run C++20 RAII wrapper tests (-fno-exceptions -fno-rtti) with ASan/UBSan
+make pkg-config-check # Verify pkg-config static linking against liquidation_ffi
+make go-test          # Run Go CGo tests with GOEXPERIMENT=cgocheck2 and -race
+make py-test          # Build maturin Python extension and run pytest + mypy
+make hygiene          # Verify public repository hygiene (./scripts/check_public_hygiene.sh)
+make package-check    # Verify cargo package --list for all publishable crates (LICENSE present, no private files)
+make bench            # Compile Criterion benchmarks (--workspace --all-features --no-run)
+make throughput       # Run batched throughput benchmarks (-p liquidation-rs --bench throughput_bench)
+make pre-push         # Full local gate (fmt, clippy, msrv, feature-matrix, test, doc, alloc-test, ffi-header-check, c-test, cpp-test, pkg-config-check, go-test, hygiene, package-check, bench)
 ```
 
 ## Contribution and Contact

@@ -22,7 +22,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "liquidation-analytics"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "libm",
  "liquidation-core",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "liquidation-backstop"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "liquidation-core",
  "thiserror",
@@ -39,14 +39,14 @@ dependencies = [
 
 [[package]]
 name = "liquidation-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "liquidation-py"
-version = "0.6.0-alpha.1"
+version = "0.6.0"
 dependencies = [
  "liquidation-analytics",
  "liquidation-backstop",

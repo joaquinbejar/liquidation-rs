@@ -7,12 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-14
+
 ### Added
 - **`liquidation-ffi` (C11 ABI `0.1`) and `liquidation-cpp` (C++20 RAII wrapper)**: Added workspace crate `liquidation-ffi` exposing the deterministic `liquidation-core` and `liquidation-backstop` engine via `cbindgen`-generated `liquidation-ffi/include/liquidation.h`, portable 128-bit `liq_u128_t`/`liq_i128_t`, 152-byte flat `liq_intent_t`, panic-poisoning handles, thread-local `liq_last_error_detail`, zero-allocation `liq_scratch_t` (`liq_scratch_copy_intents`/`liq_scratch_copy_batch_queue`), versioned `0.1` SONAME/`install_name`, and `liquidation_ffi.pc.in`; plus header-only `-fno-exceptions -fno-rtti` C++20 wrapper `liquidation-cpp/include/liquidation.hpp` and `make ffi-header`, `c-test`, `cpp-test`, `pkg-config-check` targets.
+- **`liquidation-go` Go CGo bindings (`github.com/joaquinbejar/liquidation-rs/liquidation-go`)**: Added zero-dependency Go CGo module linking `liquidation-ffi` via `pkg-config: liquidation_ffi` (`go 1.22+`), with zero-allocation `U128`/`I128` (`math/big` conversions), copy-safe idempotent handles (`LinearModel`, `Scratch`, `StateTracker`, `InsuranceFund`), stateless health/price/auction/residual helpers, flat 15-variant `Intent` decoding (`HasAccount`), and `make go-test` (`GOEXPERIMENT=cgocheck2` + `-race`) and `make go-bench` targets.
 - **`liquidation-py` Python bindings (`liquidation-rs` on PyPI / `liquidation_rs`)**: Added PyO3 `0.30.1` (`abi3-py310`, `#![deny(unsafe_code)]`) + maturin bindings covering `liquidation-core`, `liquidation-backstop`, and `liquidation-analytics`, including the full `LiquidationRsError` exception hierarchy (unwrapping `AnalyticsError::Core` to exact core exception subclasses), 15 frozen structural-matchable `LiquidationIntent` subclasses, parameterized `AdlPolicy` factories, `PerPositionLinearModel`, `PlanHeader.validate`, GIL-releasing analytics (`py.detach`), PEP 484/561 `.pyi` + `py.typed` stubs, `pytest` suite, and `make py-test`.
 - **`PlanHeader::validate` and `PlanPreconditionField`**: Added `PlanHeader::validate` to check `account_id`, `expected_confirmed_seq`, `expected_open_orders`, and `expected_position_digest` in deterministic priority order, alongside closed enum `PlanPreconditionField` (re-exported in `liquidation-core`, `liquidation-core::prelude`, `liquidation-rs`, and `liquidation-rs::prelude`) and `LiquidationError::PlanPreconditionMismatch`.
 
-### Changed (Breaking for `0.6.0`)
+### Changed (Breaking)
 - **`plan_batch_with_scratch` checked intent IDs**: Changed `plan_batch_with_scratch` return type from `&'a [u64]` to `Result<&'a [u64], LiquidationError>` and replaced `saturating_add` on `start_intent_id` with `checked_add` after deduplicating due accounts, returning `Err(LiquidationError::ArithmeticOverflow)` with empty `scratch.due_accounts_buf` and `scratch.intents_buf` when sequential intent ID assignment would overflow `u64`.
 - **`LiquidationError` marked `#[non_exhaustive]`**: Marked `LiquidationError` as `#[non_exhaustive]` so downstream match arms require a wildcard branch before adding `PlanPreconditionMismatch`.
 
@@ -41,3 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Initial deterministic sans-I/O liquidation, collateral waterfall, Dutch auction, insurance fund, ADL planner, and cascade analytics engine.
+
+[Unreleased]: https://github.com/joaquinbejar/liquidation-rs/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/joaquinbejar/liquidation-rs/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/joaquinbejar/liquidation-rs/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/joaquinbejar/liquidation-rs/compare/v0.1.0...v0.4.0
+[0.1.0]: https://github.com/joaquinbejar/liquidation-rs/releases/tag/v0.1.0

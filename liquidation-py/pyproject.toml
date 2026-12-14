@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "liquidation-rs"
-version = "0.6.0a1"
+version = "0.6.0"
 description = "Deterministic sans-I/O liquidation, backstop, and analytics engine for Python (backed by liquidation-rs)"
 readme = "README.md"
 license = { text = "MIT" }
