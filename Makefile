@@ -4,6 +4,7 @@ CC ?= clang
 CXX ?= clang++
 CBINDGEN ?= cbindgen
 PUBLISH_CRATES := liquidation-core liquidation-backstop liquidation-analytics liquidation-rs liquidation-ffi
+PY_VENV ?= liquidation-py/.venv
 
 FFI_CRATE := liquidation-ffi
 FFI_HEADER := $(FFI_CRATE)/include/liquidation.h
@@ -15,7 +16,7 @@ else
 	FFI_LINK_FLAGS :=
 endif
 
-.PHONY: all fmt clippy msrv feature-matrix test release doc alloc-test hygiene package-check bench throughput ffi-header ffi-header-check c-test cpp-test pkg-config-check pre-push
+.PHONY: all fmt clippy msrv feature-matrix test release doc alloc-test hygiene package-check bench throughput ffi-header ffi-header-check c-test cpp-test pkg-config-check py-test pre-push
 
 all: fmt clippy test
 
@@ -140,6 +141,15 @@ pkg-config-check:
 		$$(PKG_CONFIG_PATH="$$tmp_dir" pkg-config --libs --static liquidation_ffi) \
 		-o target/c_test_pkg_static; \
 	./target/c_test_pkg_static
+
+py-test:
+	@if [ ! -d "$(PY_VENV)" ]; then \
+		uv venv "$(PY_VENV)" --python 3.12; \
+		uv pip install --python "$(PY_VENV)/bin/python" maturin pytest mypy; \
+	fi
+	VIRTUAL_ENV="$(abspath $(PY_VENV))" "$(PY_VENV)/bin/maturin" develop --release --manifest-path liquidation-py/Cargo.toml
+	"$(PY_VENV)/bin/pytest" -v liquidation-py/tests/
+	"$(PY_VENV)/bin/mypy" --python-version 3.12 liquidation-py/python/liquidation_rs liquidation-py/tests/
 
 pre-push: fmt clippy msrv feature-matrix test doc alloc-test ffi-header-check c-test cpp-test pkg-config-check hygiene package-check bench
 	@echo "All pre-push checks passed."
