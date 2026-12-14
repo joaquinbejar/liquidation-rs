@@ -26,11 +26,12 @@ Or manually against a built `liquidation-ffi`:
 ```bash
 cargo build --locked -p liquidation-ffi
 ln -sf libliquidation_ffi.dylib target/debug/libliquidation_ffi.0.1.dylib # or .so.0.1 on Linux
+ver="$(cargo pkgid -p liquidation-ffi | sed -E 's/.*[#@]//')"
 mkdir -p target/pkgconfig
 sed -e "s|@PREFIX@|$(pwd)|g" \
     -e "s|@LIBDIR@|$(pwd)/target/debug|g" \
     -e "s|@INCLUDEDIR@|$(pwd)/liquidation-ffi/include|g" \
-    -e "s|@VERSION@|0.5.0|g" \
+    -e "s|@VERSION@|${ver}|g" \
     -e "s|@LIBS_PRIVATE@||g" \
     liquidation-ffi/liquidation_ffi.pc.in > target/pkgconfig/liquidation_ffi.pc
 

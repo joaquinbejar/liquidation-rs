@@ -205,7 +205,8 @@ func TestCopyDoubleClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewScratch: %v", err)
 	}
-	s2 := *(&s1)
+	// Intentional value copy to verify copy-safe double-close.
+	s2 := s1
 	if err := s1.Close(); err != nil {
 		t.Fatalf("s1.Close: %v", err)
 	}
@@ -228,7 +229,8 @@ func TestCopyDoubleClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewLinearModel: %v", err)
 	}
-	m2 := *(&m1)
+	// Intentional value copy to verify copy-safe double-close.
+	m2 := m1
 	if err := m1.Close(); err != nil {
 		t.Fatalf("m1.Close: %v", err)
 	}
@@ -244,7 +246,8 @@ func TestCopyDoubleClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStateTracker: %v", err)
 	}
-	t2 := *(&t1)
+	// Intentional value copy to verify copy-safe double-close.
+	t2 := t1
 	if err := t1.Close(); err != nil {
 		t.Fatalf("t1.Close: %v", err)
 	}
@@ -260,7 +263,8 @@ func TestCopyDoubleClose(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewInsuranceFund: %v", err)
 	}
-	f2 := *(&f1)
+	// Intentional value copy to verify copy-safe double-close.
+	f2 := f1
 	if err := f1.Close(); err != nil {
 		t.Fatalf("f1.Close: %v", err)
 	}
@@ -531,7 +535,6 @@ func TestTwoPhaseBatchCloseoutAndHeaderValidation(t *testing.T) {
 		t.Fatalf("expected 3 intents and grown cap >= 3, got len=%d cap=%d", len(cIntents), sSmall.IntentsCap())
 	}
 	owned := liq.CloneIntents(cIntents)
-	planAGen := cplan.ResultGen
 
 	// Header validation: ok, StalePlan, AccountId, OpenOrders, PositionDigest
 	digest, err := liq.PositionDigest(pos)
@@ -582,7 +585,7 @@ func TestTwoPhaseBatchCloseoutAndHeaderValidation(t *testing.T) {
 	if pPlan.Outcome != liq.CloseoutOutcomeTargetMet || len(pIntents) != 1 || pIntents[0].QtyLots != 20 {
 		t.Fatalf("unexpected phase closeout: plan=%+v intents=%+v", pPlan, pIntents)
 	}
-	planAGen = pPlan.ResultGen
+	planAGen := pPlan.ResultGen
 
 	// Needed == 0 path (healthy account, non-active phase)
 	recPlan, recIntents, err := sSmall.PlanCloseout(504, 10, 43, 0, healthySnap, nil, pos, nil, cfg, model, book3x1)

@@ -10,6 +10,7 @@ FFI_CRATE := liquidation-ffi
 FFI_HEADER := $(FFI_CRATE)/include/liquidation.h
 FFI_LIB := target/debug/libliquidation_ffi.a
 PKG_CONFIG_DIR := target/pkgconfig
+PKG_CONFIG_RELEASE_DIR := target/pkgconfig-release
 
 ifeq ($(UNAME_S),Linux)
 	FFI_LINK_FLAGS := -lpthread -ldl -lm
@@ -181,15 +182,15 @@ else ifeq ($(UNAME_S),Linux)
 	ln -sf libliquidation_ffi.so target/release/libliquidation_ffi.so.0.1
 endif
 	@ver=$$(cargo pkgid -p $(FFI_CRATE) | sed -E 's/.*[#@]//'); \
-	mkdir -p $(PKG_CONFIG_DIR); \
+	mkdir -p $(PKG_CONFIG_RELEASE_DIR); \
 	sed -e "s|@PREFIX@|$(CURDIR)|g" \
 		-e "s|@LIBDIR@|$(CURDIR)/target/release|g" \
 		-e "s|@INCLUDEDIR@|$(CURDIR)/$(FFI_CRATE)/include|g" \
 		-e "s|@VERSION@|$$ver|g" \
 		-e "s|@LIBS_PRIVATE@|$(FFI_LINK_FLAGS)|g" \
-		$(FFI_CRATE)/liquidation_ffi.pc.in > $(PKG_CONFIG_DIR)/liquidation_ffi.pc
+		$(FFI_CRATE)/liquidation_ffi.pc.in > $(PKG_CONFIG_RELEASE_DIR)/liquidation_ffi.pc
 	cd liquidation-go && \
-		PKG_CONFIG_PATH="$(CURDIR)/$(PKG_CONFIG_DIR)" \
+		PKG_CONFIG_PATH="$(CURDIR)/$(PKG_CONFIG_RELEASE_DIR)" \
 		CGO_LDFLAGS="-Wl,-rpath,$(CURDIR)/target/release" \
 		go test -run='^$$' -bench=. -benchmem ./...
 
