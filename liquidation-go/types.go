@@ -513,6 +513,11 @@ type BookSnapshot struct {
 }
 
 // CloseoutConfig configures Stage-2 collateral waterfall and Stage-3 closeout planning.
+//
+// When the search runs out of MaxSearchEvals, the plan uses the smallest close already verified to
+// meet the target (CloseoutOutcomeTargetMet, possibly more lots than the minimum), keeps the orders
+// of earlier levels (CloseoutOutcomePartialCloseout), or returns CloseoutOutcomeBudgetExhausted if it
+// has neither.
 type CloseoutConfig struct {
 	PolicyKind               CloseoutPolicyKind
 	Ordering                 CloseoutOrdering
@@ -586,6 +591,9 @@ func planHeaderFromC(h C.liq_plan_header_t) PlanHeader {
 }
 
 // CloseoutPlan summarizes a single-account closeout plan.
+//
+// If EvalsUsed equals CloseoutConfig.MaxSearchEvals, a CloseoutOutcomeTargetMet plan may close more
+// lots than the minimum.
 type CloseoutPlan struct {
 	Outcome                     CloseoutOutcome
 	EvalsUsed                   uint32

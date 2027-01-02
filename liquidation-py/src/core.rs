@@ -1940,6 +1940,10 @@ impl PyCloseoutPolicy {
 }
 
 /// Configuration for Stage-2 collateral waterfall and Stage-3 closeout planning.
+///
+/// When the search runs out of `max_search_evals`, the plan uses the smallest close already verified to
+/// meet the target (`TargetMet`, possibly more lots than the minimum), keeps the orders of earlier
+/// levels (`PartialCloseout`), or returns `BudgetExhausted` if it has neither.
 #[pyclass(
     name = "CloseoutConfig",
     module = "liquidation_rs._liquidation_rs",

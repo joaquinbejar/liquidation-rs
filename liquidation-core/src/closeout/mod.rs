@@ -77,7 +77,15 @@ pub struct CloseoutConfig {
     pub taker_fee_num: i128,
     /// Taker fee denominator (`>= 1`).
     pub taker_fee_den: i128,
-    /// Maximum bounded search evaluations (`>= 1`). Exhaustion returns [`CloseoutOutcome::BudgetExhausted`].
+    /// Maximum bounded search evaluations (`>= 1`). When they run out before the search ends, the plan is:
+    /// - [`CloseoutOutcome::TargetMet`] with the smallest close already verified to meet the target, if
+    ///   there is one. It may close more lots than the minimum.
+    /// - [`CloseoutOutcome::PartialCloseout`] if there is none, but orders on earlier levels were
+    ///   already emitted.
+    /// - [`CloseoutOutcome::BudgetExhausted`] otherwise.
+    ///
+    /// A `TargetMet` plan with [`CloseoutPlan::evals_used`] equal to this limit may not be minimal:
+    /// plan again with a higher limit to check.
     pub max_search_evals: u32,
     /// When `false` (strict monotone mode), any `NotGuaranteed` monotonicity check returns
     /// [`CloseoutOutcome::UnsupportedNonMonotone`]; when `true`, runs a bounded non-monotone search
@@ -108,7 +116,8 @@ pub struct CloseoutPlan {
     pub projected_deficit: i128,
     /// Number of positions projected to remain open after emitted intents.
     pub projected_remaining_positions: usize,
-    /// Number of search evaluations consumed.
+    /// Number of search evaluations consumed. If it equals [`CloseoutConfig::max_search_evals`], a
+    /// [`CloseoutOutcome::TargetMet`] plan may close more lots than the minimum.
     pub evals_used: u32,
 }
 
