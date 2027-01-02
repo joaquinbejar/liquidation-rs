@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **Duplicate collateral assets rejected (#183)**: `plan_collateral_waterfall`, and the closeout planners when they run Stage 2, return `LiquidationError::InvalidParameters` if `CollateralPriority::asset_id` is repeated. Before, each entry counted the same book depth again and could project proceeds from liquidity that does not exist.
 - **`liq_scratch_create` no longer aborts on out of memory (#184)**: The core buffers are now reserved with `try_with_capacity`, so a capacity that does not fit in memory returns `LIQ_STATUS_INVALID_PARAMETERS`.
+- **Insurance fund and linear model no longer abort on out of memory (#196)**: `InsuranceFund` constructors return `LiquidationError::InvalidParameters` when `capacity` does not fit in memory, and `PerPositionLinearModel::new` sorts without a temporary buffer. In C, `liq_insurance_fund_create`, `liq_linear_model_create` and `liq_position_digest` return `LIQ_STATUS_INVALID_PARAMETERS` instead of ending the process.
 
 ## [0.6.0] - 2026-12-14
 

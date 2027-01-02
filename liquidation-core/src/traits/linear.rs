@@ -44,7 +44,8 @@ impl PerPositionLinearModel {
         for &(_, r) in &rates {
             validate_rates(r)?;
         }
-        rates.sort_by_key(|&(id, _)| id);
+        // Unstable on purpose: a stable sort allocates a temporary buffer and aborts if it does not fit.
+        rates.sort_unstable_by_key(|&(id, _)| id);
         if rates.windows(2).any(|w| w[0].0 == w[1].0) {
             return Err(LiquidationError::InvalidParameters(
                 "instrument_id must be unique across linear model entries",
