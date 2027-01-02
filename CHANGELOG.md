@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Tiered linear liquidation price (#180)**: Added `linear_liquidation_price_tiered` and `linear_liquidation_price_tiered_cross_ceteris_paribus`, with `TieredLinearPositionParams` and `MaintenanceMarginTier`, which apply the maintenance tier of the notional at the liquidation price. Maintenance is progressive and continuous at tier boundaries; rounding and result cases match `linear_liquidation_price`.
+- **`LiquidationScratch::try_with_capacity` (#184)**: Fallible constructor that returns `TryReserveError` instead of aborting when a buffer cannot be reserved.
+
+### Fixed
+- **`liq_scratch_create` no longer aborts on out of memory (#184)**: The core buffers are now reserved with `try_with_capacity`, so a capacity that does not fit in memory returns `LIQ_STATUS_INVALID_PARAMETERS`.
+
+### Fixed
+- **Duplicate collateral assets rejected (#183)**: `plan_collateral_waterfall`, and the closeout planners when they run Stage 2, return `LiquidationError::InvalidParameters` if `CollateralPriority::asset_id` is repeated. Before, each entry counted the same book depth again and could project proceeds from liquidity that does not exist.
+
+### Changed (Breaking)
+- **Closeout when the target is already met (#188)**: `plan_closeout_with_scratch` and `plan_closeout_for_phase_with_scratch` now return `TargetMet` with no intents whenever known marks, non-negative cash and the model margin already satisfy a `Maintenance` or `Initial` target, with or without collateral priorities. Before, an account with open positions and no priorities got a close order, auction or backstop transfer that the target did not need, while adding an asset with 0 lots removed it. This affects snapshots with negative equity, or with margins above the model margin: refresh the snapshot instead of planning again with the same inputs. `Flat` targets do not change.
+
+### Changed (Breaking)
+- **Inputs validated up front (#189)**: Invalid inputs now return `LiquidationError::InvalidParameters` on every path, in Rust and in the C, C++, Go and Python bindings. Affected calls: `evaluate_ccp_waterfall` with a negative survivor contribution, even when earlier stages cover the deficit; `plan_socialized_loss` with a negative winner profit, even when the deficit is zero; `PerPositionLinearModel::new` with a repeated `instrument_id`, even with identical rates (previously the first entry won silently); and `PerPositionLinearModel` margin calls with `contract_num <= 0` or `lot_size == 0`, even for a flat position.
 
 ### Changed (Breaking)
 - **Short prices below one tick (#187)**: Linear, tiered and inverse liquidation and bankruptcy prices of a short now return `Found(tick_size)` whenever the exact price is below one tick, meaning that the short is already liquidatable at any positive tick. Previously most of these cases returned `Found(0)`, while a linear short whose losses exceeded its entry notional returned `Found(tick_size)`, so the price could rise as collateral fell. The C, C++, Go and Python bindings return the same values.
