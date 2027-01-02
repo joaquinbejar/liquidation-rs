@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **Duplicate collateral assets rejected (#183)**: `plan_collateral_waterfall`, and the closeout planners when they run Stage 2, return `LiquidationError::InvalidParameters` if `CollateralPriority::asset_id` is repeated. Before, each entry counted the same book depth again and could project proceeds from liquidity that does not exist.
 
+### Changed (Breaking)
+- **Closeout when the target is already met (#188)**: `plan_closeout_with_scratch` and `plan_closeout_for_phase_with_scratch` now return `TargetMet` with no intents whenever known marks, non-negative cash and the model margin already satisfy a `Maintenance` or `Initial` target, with or without collateral priorities. Before, an account with open positions and no priorities got a close order, auction or backstop transfer that the target did not need, while adding an asset with 0 lots removed it. This affects snapshots with negative equity, or with margins above the model margin: refresh the snapshot instead of planning again with the same inputs. `Flat` targets do not change.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added

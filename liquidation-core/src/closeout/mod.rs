@@ -176,6 +176,21 @@ pub fn plan_batch_with_scratch<'a>(
 /// already emitted close orders on earlier levels and exhausts `max_search_evals` during fallback on a
 /// later level, those Stage-3 intents are preserved and [`CloseoutOutcome::PartialCloseout`] is returned.
 ///
+/// # Target already met
+///
+/// For margin-based targets, the requirement comes from `model`, not from the margin fields of
+/// `snapshot`. If the account is not [`CloseoutOutcome::Recovered`] by the rule above, but marks are
+/// known, `cash >= 0`, and `collateral` covers the model requirement, the plan is
+/// [`CloseoutOutcome::TargetMet`] with zero intents, whether or not `collateral_priorities` is empty.
+/// [`CloseoutPolicy::StartDutchAuction`] and [`CloseoutPolicy::TransferToBackstop`] use the
+/// [`CloseoutTarget::Maintenance`] requirement. [`CloseoutTarget::Flat`] is met only when no position
+/// is open.
+///
+/// An account can be unhealthy by its snapshot and still get this result: for example, when
+/// `snapshot.maintenance_margin` is above the model margin, or when `equity` is negative while
+/// `collateral` is not. Planning again with the same inputs returns the same plan, so the host must
+/// not replan in a loop: it should refresh the snapshot, with margins from the same model, first.
+///
 /// # Errors
 /// Returns [`LiquidationError::InvalidParameters`] on invalid `CloseoutConfig` (including `duration_ns == 0`,
 /// `SteppedBookSweep` with `CloseoutOrdering::ProRata`, and `ProRataPortfolio` with
@@ -234,6 +249,9 @@ where
 /// - When `!snapshot.marks_known` while `cash >= 0 && equity >= 0 && collateral >= maintenance_margin`
 ///   and phase is not [`LiquidationPhase::Active`], returns [`CloseoutOutcome::MarksUnknown`] with zero
 ///   intents across all policies/targets.
+///
+/// An account whose margin-based target is already met by the model margin gets no intents in any
+/// phase: see "Target already met" in [`plan_closeout_with_scratch`].
 ///
 /// # Errors
 /// Returns [`LiquidationError::InvalidParameters`] on invalid `CloseoutConfig` (including `duration_ns == 0`,
@@ -391,9 +409,12 @@ where
         positions,
         target,
     );
-    if open_count == 0
-        && target_already_met
-        && (collateral_priorities.is_empty() || config.max_levels == 0)
+    // A met margin target leaves no cash or margin gap, so neither stage has work to do. A met
+    // `Flat` target can still have a cash deficit that Stage 2 covers by selling collateral.
+    if target_already_met
+        && (target != CloseoutTarget::Flat
+            || collateral_priorities.is_empty()
+            || config.max_levels == 0)
     {
         return Ok(CloseoutPlan {
             header,
@@ -402,7 +423,7 @@ where
             projected_cash: snapshot.cash,
             projected_collateral: snapshot.collateral,
             projected_deficit: snapshot.equity.saturating_neg().max(0),
-            projected_remaining_positions: 0,
+            projected_remaining_positions: open_count,
             evals_used: 0,
         });
     }
