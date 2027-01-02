@@ -32,7 +32,9 @@ impl PerPositionLinearModel {
     /// Constructs a linear model from `entries` and fallback `default_rates`.
     ///
     /// # Errors
-    /// Returns [`LiquidationError::InvalidParameters`] if any rate has `rate_den <= 0` or negative numerator.
+    /// Returns [`LiquidationError::InvalidParameters`] if any rate has `rate_den <= 0`, a negative numerator
+    /// or `mm_rate > im_rate`, or if an `instrument_id` appears more than once in `entries`, even with
+    /// identical rates.
     pub fn new(
         entries: impl IntoIterator<Item = (u64, LinearInstrumentRates)>,
         default_rates: LinearInstrumentRates,
@@ -43,7 +45,11 @@ impl PerPositionLinearModel {
             validate_rates(r)?;
         }
         rates.sort_by_key(|&(id, _)| id);
-        rates.dedup_by_key(|pair| pair.0);
+        if rates.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(LiquidationError::InvalidParameters(
+                "instrument_id must be unique across linear model entries",
+            ));
+        }
         Ok(Self {
             rates,
             default_rates,
@@ -63,13 +69,9 @@ impl PerPositionLinearModel {
         }
     }
 
+    /// Computes the absolute notional of `pos`, which must already satisfy [`validate_contract`].
     #[inline]
     fn position_notional(&self, pos: &PositionSnapshot) -> Result<i128, LiquidationError> {
-        if pos.contract_den <= 0 {
-            return Err(LiquidationError::InvalidParameters(
-                "contract_den must be positive",
-            ));
-        }
         let abs_qty = i128::from(pos.quantity_lots.unsigned_abs());
         if abs_qty == 0 {
             return Ok(0);
@@ -92,17 +94,14 @@ impl PerPositionLinearModel {
     /// Computes conservative `(im, mm)` for a single [`PositionSnapshot`].
     ///
     /// # Errors
-    /// Returns [`LiquidationError`] on invalid contract denominator or `i128` overflow.
+    /// Returns [`LiquidationError::InvalidParameters`] if `contract_num`, `contract_den` or `lot_size` is
+    /// not positive, also for a flat position, or [`LiquidationError::ArithmeticOverflow`] on `i128` overflow.
     pub fn position_margin(
         &self,
         pos: &PositionSnapshot,
     ) -> Result<(i128, i128), LiquidationError> {
+        validate_contract(pos)?;
         if pos.quantity_lots == 0 {
-            if pos.contract_den <= 0 {
-                return Err(LiquidationError::InvalidParameters(
-                    "contract_den must be positive",
-                ));
-            }
             return Ok((0, 0));
         }
         let notional = self.position_notional(pos)?;
@@ -116,23 +115,31 @@ impl PerPositionLinearModel {
     /// computing initial margin.
     ///
     /// # Errors
-    /// Returns [`LiquidationError`] on invalid contract denominator or `i128` overflow.
+    /// Returns [`LiquidationError::InvalidParameters`] if `contract_num`, `contract_den` or `lot_size` is
+    /// not positive, also for a flat position, or [`LiquidationError::ArithmeticOverflow`] on `i128` overflow.
     pub fn position_maintenance_margin(
         &self,
         pos: &PositionSnapshot,
     ) -> Result<i128, LiquidationError> {
+        validate_contract(pos)?;
         if pos.quantity_lots == 0 {
-            if pos.contract_den <= 0 {
-                return Err(LiquidationError::InvalidParameters(
-                    "contract_den must be positive",
-                ));
-            }
             return Ok(0);
         }
         let notional = self.position_notional(pos)?;
         let r = self.rates_for(pos.instrument_id);
         mul_div_i128(notional, r.mm_rate_num, r.rate_den, RoundingMode::Up)
     }
+}
+
+/// Rejects non-positive contract terms, also for flat positions, so the result never depends on quantity.
+#[inline]
+const fn validate_contract(pos: &PositionSnapshot) -> Result<(), LiquidationError> {
+    if pos.contract_num <= 0 || pos.contract_den <= 0 || pos.lot_size == 0 {
+        return Err(LiquidationError::InvalidParameters(
+            "position lot_size, contract_num and contract_den must be positive",
+        ));
+    }
+    Ok(())
 }
 
 const fn validate_rates(r: LinearInstrumentRates) -> Result<(), LiquidationError> {

@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Tiered linear liquidation price (#180)**: Added `linear_liquidation_price_tiered` and `linear_liquidation_price_tiered_cross_ceteris_paribus`, with `TieredLinearPositionParams` and `MaintenanceMarginTier`, which apply the maintenance tier of the notional at the liquidation price. Maintenance is progressive and continuous at tier boundaries; rounding and result cases match `linear_liquidation_price`.
 
+### Changed (Breaking)
+- **Inputs validated up front (#189)**: Invalid inputs now return `LiquidationError::InvalidParameters` on every path, in Rust and in the C, C++, Go and Python bindings. Affected calls: `evaluate_ccp_waterfall` with a negative survivor contribution, even when earlier stages cover the deficit; `plan_socialized_loss` with a negative winner profit, even when the deficit is zero; `PerPositionLinearModel::new` with a repeated `instrument_id`, even with identical rates (previously the first entry won silently); and `PerPositionLinearModel` margin calls with `contract_num <= 0` or `lot_size == 0`, even for a flat position.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added
