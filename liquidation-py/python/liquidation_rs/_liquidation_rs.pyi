@@ -951,9 +951,18 @@ class AdlRecord:
     n_shifted: int
     theoretical_unallocated: int
     expected_confirmed_residual: int
+    # Shift paid by the counterparties: the sum, over the flows not closed at mark, of the
+    # counterparty cash shift against the rounded mark value. Excludes `ccp_top_up`.
     actual_assigned: int
+    # Part of `y_requested` still uncovered after the flows and `ccp_top_up`, equal to
+    # `expected_confirmed_residual`. Under `GenericProRata`,
+    # `y_requested == actual_assigned + ccp_top_up + remaining_uncovered`. Under `Adr0014` the two
+    # sides of a flow round separately, so that identity need not hold.
     remaining_uncovered: int
     ccp_rounding_residual: int
+    # Rounding shortfall paid by the CCP through `CcpAdlTopUp` (`0` when not emitted). `Adr0014`
+    # pays it only when `y_prime == y_requested`; `GenericProRata` only with
+    # `LeftoverQuantaPolicy.CcpAbsorbs`.
     ccp_top_up: int
     max_shift_clamped: Optional[bool]
     def __eq__(self, other: object) -> bool: ...

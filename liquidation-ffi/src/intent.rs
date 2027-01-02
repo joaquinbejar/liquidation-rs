@@ -48,7 +48,9 @@ pub enum liq_intent_kind_t {
     LIQ_INTENT_CREDIT_INSURANCE = 11,
     /// Atomic CCP-settled auto-deleveraging (ADL) closeout leg.
     LIQ_INTENT_EXECUTE_ADL_CLOSE = 12,
-    /// Up to 1 quantum/position CCP rounding top-up when ADL is fully allocated.
+    /// Up to 1 quantum/position CCP rounding top-up: under `LIQ_ADL_POLICY_ADR0014` when ADL is fully
+    /// allocated (`Y' == Y`), under `LIQ_ADL_POLICY_GENERIC_PRO_RATA` when `LIQ_LEFTOVER_CCP_ABSORBS`
+    /// pays the leftover of `Y'`.
     LIQ_INTENT_CCP_ADL_TOP_UP = 13,
     /// Socialized loss debit applied to a profitable survivor account.
     LIQ_INTENT_APPLY_SOCIALIZED_HAIRCUT = 14,
