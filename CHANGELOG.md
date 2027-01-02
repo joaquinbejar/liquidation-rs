@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Tiered linear liquidation price (#180)**: Added `linear_liquidation_price_tiered` and `linear_liquidation_price_tiered_cross_ceteris_paribus`, with `TieredLinearPositionParams` and `MaintenanceMarginTier`, which apply the maintenance tier of the notional at the liquidation price. Maintenance is progressive and continuous at tier boundaries; rounding and result cases match `linear_liquidation_price`.
 
+### Changed (Breaking)
+- **Collateral priorities validated up front (#185)**: When there is a shortfall to cover, `plan_collateral_waterfall`, `plan_closeout_with_scratch` and `plan_closeout_for_phase_with_scratch` now return `InvalidParameters` if any collateral priority is invalid, including entries after the one that covers the shortfall. Such entries were ignored before.
+- **Next intent ID after `u64::MAX` (#185)**: `plan_collateral_waterfall` and `plan_socialized_loss` can now emit an intent with ID `u64::MAX` instead of returning `ArithmeticOverflow`. The next intent ID then wraps to `0`, which means that no IDs are left. The C, Go and Python bindings report the same value.
+
+### Fixed
+- **No partial intents after an error (#185)**: When `plan_collateral_waterfall` or `plan_socialized_loss` fails, the intent buffer and the next intent ID keep the values they had before the call. When `plan_closeout_with_scratch` or `plan_closeout_for_phase_with_scratch` fails, `scratch.intents_buf` is empty.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added

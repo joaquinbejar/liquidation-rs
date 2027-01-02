@@ -137,19 +137,19 @@ fn issue_10_r1_ccp_absorbs_emits_ccp_socialized_residual_when_all_haircuts_floor
     assert_eq!(empty_summary.intents_emitted, 0);
     assert!(intents.is_empty());
 
-    // Intent-id overflow when emitting CcpSocializedResidual surfaces ArithmeticOverflow.
-    let mut overflow_id = u64::MAX;
-    assert_eq!(
-        plan_socialized_loss(
-            1,
-            &winners,
-            SocializedResidualPolicy::CcpAbsorbs,
-            &mut overflow_id,
-            &mut scratch,
-            &mut intents,
-        ),
-        Err(LiquidationError::ArithmeticOverflow)
-    );
+    // CcpSocializedResidual can use the last intent id; the next id then wraps to 0 (#185).
+    let mut last_id = u64::MAX;
+    let last = plan_socialized_loss(
+        1,
+        &winners,
+        SocializedResidualPolicy::CcpAbsorbs,
+        &mut last_id,
+        &mut scratch,
+        &mut intents,
+    )
+    .unwrap();
+    assert_eq!(last.intents_emitted, 1);
+    assert_eq!(last_id, 0);
 }
 
 #[test]

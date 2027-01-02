@@ -138,11 +138,21 @@ pub fn level_proceeds(
 /// level execution) should supply a conservative effective `(taker_fee_num, taker_fee_den)`
 /// bound that accounts for per-fill ceiling rounding.
 ///
+/// When there is a shortfall to cover and `max_levels > 0`, every entry of `priorities` is validated
+/// before the first sale is planned, including entries that the sweep would not reach.
+///
+/// Intent identifiers are assigned sequentially from `*next_intent_id`, and `u64::MAX` is a usable
+/// identifier. On success `*next_intent_id` advances by the number of emitted intents. After an
+/// intent with identifier `u64::MAX` it wraps to `0`: the identifier space is exhausted, and the
+/// caller must not start another plan from that value.
+///
 /// # Errors
 /// Returns [`LiquidationError::InvalidParameters`] on invalid asset/fee/slippage config,
-/// [`LiquidationError::ArithmeticOverflow`] on integer overflow, or
+/// [`LiquidationError::ArithmeticOverflow`] on integer overflow (including a plan that needs an
+/// intent identifier above `u64::MAX`), or
 /// [`LiquidationError::UnsupportedNonMonotone`] if the exact non-monotone crossing solver
-/// exceeds its step budget.
+/// exceeds its step budget. On any error the contents of `intents_out` and `*next_intent_id` are
+/// left as they were before the call.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
     account_id: u64,
@@ -154,6 +164,43 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
     taker_fee_num: i128,
     taker_fee_den: i128,
     next_intent_id: &mut u64,
+    intents_out: &mut Vec<LiquidationIntent>,
+) -> Result<WaterfallSummary, LiquidationError> {
+    let initial_len = intents_out.len();
+    let result = collateral_waterfall_inner(
+        account_id,
+        priorities,
+        book,
+        initial_mm_shortfall,
+        initial_cash_shortfall,
+        max_levels,
+        taker_fee_num,
+        taker_fee_den,
+        *next_intent_id,
+        intents_out,
+    );
+    match &result {
+        // Wraps only to 0, when the last emitted intent used `u64::MAX`.
+        Ok(summary) => {
+            *next_intent_id = next_intent_id.wrapping_add(summary.intents_emitted as u64);
+        }
+        Err(_) => intents_out.truncate(initial_len),
+    }
+    result
+}
+
+/// Body of [`plan_collateral_waterfall`]. May leave partial intents in `intents_out` on error.
+#[allow(clippy::too_many_arguments)]
+fn collateral_waterfall_inner<B: BookLiquidityView + ?Sized>(
+    account_id: u64,
+    priorities: &[CollateralPriority],
+    book: &B,
+    initial_mm_shortfall: i128,
+    initial_cash_shortfall: i128,
+    max_levels: usize,
+    taker_fee_num: i128,
+    taker_fee_den: i128,
+    first_intent_id: u64,
     intents_out: &mut Vec<LiquidationIntent>,
 ) -> Result<WaterfallSummary, LiquidationError> {
     if taker_fee_den <= 0 || taker_fee_num < 0 || taker_fee_num >= taker_fee_den {
@@ -171,10 +218,13 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
     }
 
     for entry in priorities {
+        validate_priority(entry)?;
+    }
+
+    for entry in priorities {
         if mm_balance <= 0 && rem_cash == 0 {
             break;
         }
-        validate_priority(entry)?;
         if entry.available_lots < entry.min_lot {
             continue;
         }
@@ -394,9 +444,8 @@ pub fn plan_collateral_waterfall<B: BookLiquidityView + ?Sized>(
             let close_lots = k_chosen * entry.lot_size;
             let (level_cash, level_col_gain) = ctx.proceeds(k_chosen)?;
 
-            let intent_id = *next_intent_id;
-            *next_intent_id = next_intent_id
-                .checked_add(1)
+            let intent_id = first_intent_id
+                .checked_add(summary.intents_emitted as u64)
                 .ok_or(LiquidationError::ArithmeticOverflow)?;
             intents_out.push(LiquidationIntent::SubmitSpotCollateralSale {
                 intent_id,

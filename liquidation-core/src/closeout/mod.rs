@@ -183,6 +183,9 @@ pub fn plan_batch_with_scratch<'a>(
 /// non-`Flat` targets),
 /// [`LiquidationError::MarginModel`] if the margin model returns a failure (never masked as `BudgetExhausted`),
 /// or [`LiquidationError::ArithmeticOverflow`].
+///
+/// On any error `scratch.intents_buf` is left empty: neither partial intents nor intents from an earlier
+/// plan remain in it.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_closeout_with_scratch<M, B>(
     plan_id: u64,
@@ -217,6 +220,7 @@ where
         book,
         scratch,
     )
+    .inspect_err(|_| scratch.intents_buf.clear())
 }
 
 /// Phase-aware variant of [`plan_closeout_with_scratch`] that honors [`LiquidationPhase`] when
@@ -242,6 +246,9 @@ where
 /// non-`Flat` targets),
 /// [`LiquidationError::MarginModel`] if the margin model returns a failure (never masked as `BudgetExhausted`),
 /// or [`LiquidationError::ArithmeticOverflow`].
+///
+/// On any error `scratch.intents_buf` is left empty: neither partial intents nor intents from an earlier
+/// plan remain in it.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_closeout_for_phase_with_scratch<M, B>(
     plan_id: u64,
@@ -277,8 +284,11 @@ where
         book,
         scratch,
     )
+    .inspect_err(|_| scratch.intents_buf.clear())
 }
 
+/// Shared body of both closeout entry points. May leave partial intents in `scratch.intents_buf` on
+/// error: the entry points clear them.
 #[allow(clippy::too_many_arguments)]
 fn plan_closeout_inner<M, B>(
     plan_id: u64,

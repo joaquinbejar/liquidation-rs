@@ -151,7 +151,7 @@ pub struct liq_waterfall_summary_t {
     pub result_gen: u64,
     /// Number of `SubmitSpotCollateralSale` intents emitted.
     pub intents_emitted: u64,
-    /// Next intent ID after all emitted intents.
+    /// Next intent ID after all emitted intents (`0` once an intent used `UINT64_MAX`: no IDs are left).
     pub next_intent_id_out: u64,
     /// Net quote cash proceeds raised after taker fees.
     pub net_cash_proceeds: liq_i128_t,
@@ -225,7 +225,7 @@ pub struct liq_socialized_loss_summary_t {
     pub result_gen: u64,
     /// Number of socialized-loss intents emitted.
     pub intents_emitted: u64,
-    /// Next intent ID after all emitted intents.
+    /// Next intent ID after all emitted intents (`0` once an intent used `UINT64_MAX`: no IDs are left).
     pub next_intent_id_out: u64,
     /// Requested socialized deficit `Y >= 0`.
     pub y_requested: liq_i128_t,
