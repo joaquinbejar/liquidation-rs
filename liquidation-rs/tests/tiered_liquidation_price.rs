@@ -97,10 +97,8 @@ fn direct_search(p: &TieredLinearPositionParams<'_>) -> LiquidationPriceResult {
         }
         LiquidationPriceResult::Found(price)
     } else {
-        if excess(p, 0) <= 0 {
-            return LiquidationPriceResult::Found(tick);
-        }
-        let mut price = 0;
+        // A short price is never below one tick, even when that tick is already liquidatable.
+        let mut price = tick;
         while excess(p, price + tick) >= 0 {
             price += tick;
         }

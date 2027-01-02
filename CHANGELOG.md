@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Tiered linear liquidation price (#180)**: Added `linear_liquidation_price_tiered` and `linear_liquidation_price_tiered_cross_ceteris_paribus`, with `TieredLinearPositionParams` and `MaintenanceMarginTier`, which apply the maintenance tier of the notional at the liquidation price. Maintenance is progressive and continuous at tier boundaries; rounding and result cases match `linear_liquidation_price`.
 
+### Changed (Breaking)
+- **Short prices below one tick (#187)**: Linear, tiered and inverse liquidation and bankruptcy prices of a short now return `Found(tick_size)` whenever the exact price is below one tick, meaning that the short is already liquidatable at any positive tick. Previously most of these cases returned `Found(0)`, while a linear short whose losses exceeded its entry notional returned `Found(tick_size)`, so the price could rise as collateral fell. The C, C++, Go and Python bindings return the same values.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added
