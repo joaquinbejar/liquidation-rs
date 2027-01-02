@@ -17,10 +17,11 @@ pub enum LeftoverQuantaPolicy {
     /// Leftover stays uncovered in `remaining_uncovered`.
     #[default]
     RemainUncovered,
-    /// CCP absorbs the leftover quanta into `ccp_rounding_residual`.
+    /// CCP pays the leftover quanta as `CcpAdlTopUp`, reported in `ccp_top_up` and subtracted from
+    /// `ccp_rounding_residual`.
     CcpAbsorbs,
     /// Distributes 1 quantum at a time by largest integer remainder (tie-break `account_id` ascending)
-    /// within per-counterparty shift caps.
+    /// within per-counterparty shift caps. Quanta that no cap can take stay in `remaining_uncovered`.
     LargestRemainderByAccountId,
 }
 
@@ -118,13 +119,19 @@ pub struct AdlRecord {
     /// Post-ADL shortfall implied by the actual rounded bankrupt-side cash flows (reconciled
     /// post-execution against confirmed ledger `debt = max(0, -e_confirmed)`).
     pub expected_confirmed_residual: i128,
-    /// Actual total shift assigned across counterparty flows.
+    /// Shift paid by the counterparties: sum, over the `ExecuteAdlClose` flows not closed at mark, of
+    /// the counterparty cash shift against the rounded mark value. Excludes `ccp_top_up`.
     pub actual_assigned: i128,
-    /// `Y - actual_assigned` uncovered by ADL (excluding CCP absorption).
+    /// Part of `Y` still uncovered after the flows and `ccp_top_up`, equal to
+    /// `expected_confirmed_residual`. Under [`AdlPolicy::GenericProRata`],
+    /// `Y == actual_assigned + ccp_top_up + remaining_uncovered`. Under [`AdlPolicy::Adr0014`] the two
+    /// sides of a flow round separately, so that identity need not hold.
     pub remaining_uncovered: i128,
     /// Net CCP rounding residual (`sum(-(own + other)) - ccp_top_up`) maintaining exact zero sum.
     pub ccp_rounding_residual: i128,
-    /// Emitted `CcpAdlTopUp` amount when `Y' == Y` and rounding left `L` short (`0` otherwise).
+    /// Rounding shortfall paid by the CCP through `CcpAdlTopUp` (`0` when not emitted).
+    /// [`AdlPolicy::Adr0014`] pays it only when `Y' == Y`; [`AdlPolicy::GenericProRata`] only with
+    /// [`LeftoverQuantaPolicy::CcpAbsorbs`].
     pub ccp_top_up: i128,
     /// Populated ONLY under [`AdlPolicy::GenericProRata`] (`None` under [`AdlPolicy::Adr0014`]).
     pub max_shift_clamped: Option<bool>,
@@ -601,11 +608,10 @@ fn execute_generic_prorata(
         });
     }
 
-    let actual_assigned = match_assigned
+    let covered = match_assigned
         .checked_add(ccp_top_up)
         .ok_or(LiquidationError::ArithmeticOverflow)?;
-    let remaining_uncovered = (y_req - actual_assigned).max(0);
-    let expected_confirmed_residual = (y_req - actual_assigned).max(0);
+    let remaining_uncovered = (y_req - covered).max(0);
     let record = AdlRecord {
         y_requested: y_req,
         y_s,
@@ -613,8 +619,8 @@ fn execute_generic_prorata(
         n_all,
         n_shifted,
         theoretical_unallocated: y_req - y_prime,
-        expected_confirmed_residual,
-        actual_assigned,
+        expected_confirmed_residual: remaining_uncovered,
+        actual_assigned: match_assigned,
         remaining_uncovered,
         ccp_rounding_residual: ccp_residual,
         ccp_top_up,

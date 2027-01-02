@@ -716,10 +716,19 @@ type ADLRecord struct {
 	NShifted                  I128
 	TheoreticalUnallocated    I128
 	ExpectedConfirmedResidual I128
-	ActualAssigned            I128
-	RemainingUncovered        I128
-	CcpRoundingResidual       I128
-	CcpTopUp                  I128
+	// ActualAssigned is the shift paid by the counterparties: the sum, over the flows not closed at
+	// mark, of the counterparty cash shift against the rounded mark value. Excludes CcpTopUp.
+	ActualAssigned I128
+	// RemainingUncovered is the part of YRequested still uncovered after the flows and CcpTopUp, equal
+	// to ExpectedConfirmedResidual. Under ADLPolicyGenericProRata,
+	// YRequested == ActualAssigned + CcpTopUp + RemainingUncovered. Under ADLPolicyADR0014 the two
+	// sides of a flow round separately, so that identity need not hold.
+	RemainingUncovered  I128
+	CcpRoundingResidual I128
+	// CcpTopUp is the rounding shortfall paid by the CCP through IntentCcpAdlTopUp (0 when not
+	// emitted). ADLPolicyADR0014 pays it only when YPrime == YRequested; ADLPolicyGenericProRata only
+	// with LeftoverCcpAbsorbs.
+	CcpTopUp I128
 }
 
 func adlRecordFromC(r C.liq_adl_record_t) ADLRecord {

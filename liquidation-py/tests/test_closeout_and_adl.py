@@ -262,6 +262,7 @@ def test_adl_policy_parameterization_and_distinct_plans() -> None:
     assert plan_unc.record.ccp_rounding_residual == 0
     assert plan_ccp.record.remaining_uncovered == 0
     assert plan_ccp.record.ccp_top_up == 1
+    assert plan_ccp.record.actual_assigned == 4
     assert plan_ccp.record.ccp_rounding_residual == -1
     assert plan_lr.record.actual_assigned == 5
     assert plan_lr.record.remaining_uncovered == 0

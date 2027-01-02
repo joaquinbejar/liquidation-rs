@@ -121,7 +121,7 @@ fn issue_9_and_12_option_clamp_with_ccp_absorbs_accounts_emitted_flows() {
     // Y = 251 over 2 equal option matches (100 each => N = 200).
     // floor_share = 125 each, leftover = 1 => CcpAbsorbs emits CcpAdlTopUp(1).
     // Option clamp caps each match's own cash flow at 0 (delivered shift = 100 each, 200 total).
-    // Total delivered = 200 + 1 = 201, so 50 remains uncovered!
+    // Total covered = 200 + 1 = 201, so 50 remains uncovered!
     let plan = plan_adl_with_scratch(
         1,
         99,
@@ -143,7 +143,7 @@ fn issue_9_and_12_option_clamp_with_ccp_absorbs_accounts_emitted_flows() {
     assert_eq!(plan.record.max_shift_clamped, Some(true));
     assert_eq!(plan.record.ccp_top_up, 1);
     assert_eq!(plan.record.ccp_rounding_residual, -1);
-    assert_eq!(plan.record.actual_assigned, 201);
+    assert_eq!(plan.record.actual_assigned, 200);
     assert_eq!(plan.record.remaining_uncovered, 50);
     assert_eq!(plan.record.expected_confirmed_residual, 50);
     assert_eq!(
@@ -367,7 +367,7 @@ fn issue_12_generic_prorata_ccp_absorbs_emits_top_up_intent() {
     assert_eq!(plan.intents_count, 3);
     assert_eq!(plan.record.ccp_top_up, 1);
     assert_eq!(plan.record.ccp_rounding_residual, -1);
-    assert_eq!(plan.record.actual_assigned, 1);
+    assert_eq!(plan.record.actual_assigned, 0);
     assert_eq!(plan.record.remaining_uncovered, 0);
     assert_eq!(plan.record.expected_confirmed_residual, 0);
 
@@ -402,6 +402,136 @@ fn issue_12_generic_prorata_ccp_absorbs_emits_top_up_intent() {
         sum_own + sum_other + top_up + plan.record.ccp_rounding_residual,
         0
     );
+}
+
+/// Issue #186: pins what `actual_assigned`, `remaining_uncovered` and `ccp_top_up` report
+/// together under `GenericProRata` for every leftover policy, against the emitted flows.
+/// `actual_assigned` is the shift delivered by the flows and excludes the top-up.
+#[test]
+fn issue_186_generic_prorata_record_excludes_ccp_top_up() {
+    use LeftoverQuantaPolicy::{CcpAbsorbs, LargestRemainderByAccountId, RemainUncovered};
+
+    // Three counterparties with mark value 100 each: N = 300 and Y' = 100, so every floored share
+    // is 33 and 1 quantum is left over.
+    let cp = [cand(1, -1, 100), cand(2, -1, 100), cand(3, -1, 100)];
+    let inputs = [AdlInstrumentInput {
+        instrument_id: 1,
+        bankrupt_qty_lots: 3,
+        mark_price_ticks: 100,
+        lot_size: 1,
+        contract_num: 1,
+        contract_den: 1,
+        is_option: false,
+        candidates: &cp,
+    }];
+    let mut scratch = LiquidationScratch::default();
+
+    // (y, max_shift, leftover policy, actual_assigned, remaining_uncovered, ccp_top_up)
+    let cases = [
+        // Y' == Y.
+        (100, (1, 2), RemainUncovered, 99, 1, 0),
+        (100, (1, 2), CcpAbsorbs, 99, 0, 1),
+        (100, (1, 2), LargestRemainderByAccountId, 100, 0, 0),
+        // Y' < Y: the top-up is still paid, and the per-counterparty cap of 33 blocks the
+        // largest-remainder quantum.
+        (150, (1, 3), RemainUncovered, 99, 51, 0),
+        (150, (1, 3), CcpAbsorbs, 99, 50, 1),
+        (150, (1, 3), LargestRemainderByAccountId, 99, 51, 0),
+    ];
+    for (y, (num, den), leftover_policy, assigned, uncovered, top_up) in cases {
+        let record = plan_adl_with_scratch(
+            1,
+            99,
+            1,
+            0,
+            &[],
+            y,
+            &inputs,
+            AdlPolicy::GenericProRata {
+                max_shift_num: num,
+                max_shift_den: den,
+                leftover_policy,
+            },
+            &Adr0014Ranking,
+            &mut scratch,
+        )
+        .unwrap()
+        .record;
+        let ctx = format!("y={y}, leftover_policy={leftover_policy:?}");
+
+        let delivered: i128 = adl_flows(&scratch).iter().map(|f| f.1 - 100).sum();
+        assert_eq!(record.y_prime, 100, "{ctx}");
+        assert_eq!(delivered, assigned, "{ctx}");
+        assert_eq!(record.actual_assigned, assigned, "{ctx}");
+        assert_eq!(record.remaining_uncovered, uncovered, "{ctx}");
+        assert_eq!(record.ccp_top_up, top_up, "{ctx}");
+
+        assert_eq!(
+            record.actual_assigned + record.ccp_top_up + record.remaining_uncovered,
+            y,
+            "{ctx}"
+        );
+        assert_eq!(record.expected_confirmed_residual, uncovered, "{ctx}");
+    }
+}
+
+/// Issue #186: under `Adr0014`, `actual_assigned` is the counterparty-side shift alone and never
+/// includes `ccp_top_up`, while `remaining_uncovered` follows the bankrupt-side cash.
+#[test]
+fn issue_186_adr0014_record_excludes_ccp_top_up() {
+    // Each lot is worth 7 / 2 = 3.5, with a rounded mark value of 4.
+    let cp = [cand(1, -1, 4), cand(2, -1, 4), cand(3, -1, 4)];
+    let mut scratch = LiquidationScratch::default();
+
+    // (lots, y, bankrupt-side gain, actual_assigned, remaining_uncovered, ccp_top_up)
+    let cases = [
+        // N = 8: both sides of each flow round 3.9375 to 4, so nobody pays the shift and the CCP
+        // tops up the whole quantum.
+        (2, 1, 0, 0, 0, 1),
+        // N = 12: each flow is 4.0833, the bankrupt side rounds up to 5 and the counterparty side
+        // to 4. `Y` is covered with `actual_assigned == 0` and no top-up.
+        (3, 2, 3, 0, 0, 0),
+    ];
+    for (lots, y, gain, assigned, uncovered, top_up) in cases {
+        let inputs = [AdlInstrumentInput {
+            instrument_id: 1,
+            bankrupt_qty_lots: lots,
+            mark_price_ticks: 7,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 2,
+            is_option: false,
+            candidates: &cp,
+        }];
+        let record = plan_adl_with_scratch(
+            1,
+            99,
+            1,
+            0,
+            &[],
+            y,
+            &inputs,
+            AdlPolicy::Adr0014 {
+                max_shift_num: 1,
+                max_shift_den: 2,
+            },
+            &Adr0014Ranking,
+            &mut scratch,
+        )
+        .unwrap()
+        .record;
+
+        let flows = adl_flows(&scratch);
+        let bankrupt_gain: i128 = flows.iter().map(|f| f.1 - 4).sum();
+        let counterparty_shift: i128 = flows.iter().map(|f| -4 - f.2).sum();
+        assert_eq!(record.y_prime, y, "y={y}");
+        assert_eq!(bankrupt_gain, gain, "y={y}");
+        assert_eq!(record.actual_assigned, counterparty_shift, "y={y}");
+        assert_eq!(record.actual_assigned, assigned, "y={y}");
+        assert_eq!(record.remaining_uncovered, uncovered, "y={y}");
+        assert_eq!(record.ccp_top_up, top_up, "y={y}");
+        assert_eq!(record.expected_confirmed_residual, uncovered, "y={y}");
+    }
 }
 
 /// Issue #13 (`b9`): `LargestRemainderByAccountId` ranks using exact remainder from
@@ -717,7 +847,10 @@ fn issue_9_12_13_adl_randomized_conservation_and_zero_sum() {
             }
             assert_eq!(g_so + g_sc + g.record.ccp_rounding_residual + g_top, 0);
             assert_eq!(g_top, g.record.ccp_top_up);
-            assert_eq!(g.record.actual_assigned + g.record.remaining_uncovered, y);
+            assert_eq!(
+                g.record.actual_assigned + g.record.ccp_top_up + g.record.remaining_uncovered,
+                y
+            );
             assert_eq!(
                 g.record.expected_confirmed_residual,
                 g.record.remaining_uncovered
