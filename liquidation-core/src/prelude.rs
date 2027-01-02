@@ -14,10 +14,12 @@ pub use crate::health::{
 };
 pub use crate::math::{I256, RoundingMode, U256, ceil_to_tick, floor_to_tick, mul_div_i128};
 pub use crate::prices::{
-    InversePositionParams, LinearPositionParams, LiquidationPriceResult, OptionLiqParams,
-    inverse_bankruptcy_price, inverse_liquidation_price, linear_bankruptcy_price,
-    linear_liquidation_price, linear_liquidation_price_cross,
-    linear_liquidation_price_cross_ceteris_paribus, option_liquidation_price,
+    InversePositionParams, LinearPositionParams, LiquidationPriceResult, MaintenanceMarginTier,
+    OptionLiqParams, TieredLinearPositionParams, inverse_bankruptcy_price,
+    inverse_liquidation_price, linear_bankruptcy_price, linear_liquidation_price,
+    linear_liquidation_price_cross, linear_liquidation_price_cross_ceteris_paribus,
+    linear_liquidation_price_tiered, linear_liquidation_price_tiered_cross_ceteris_paribus,
+    option_liquidation_price,
 };
 pub use crate::scratch::{AdlRankingKey, LiquidationScratch, RankedCloseCandidate};
 pub use crate::traits::{
