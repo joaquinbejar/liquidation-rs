@@ -1,8 +1,8 @@
-use crate::math::{U256, ceil_to_tick, floor_to_tick};
+use crate::math::{U256, ceil_to_tick};
 use crate::types::LiquidationError;
 
 use super::linear::{PositionTerms, position_terms, validate_linear_params};
-use super::{LinearPositionParams, LiquidationPriceResult};
+use super::{LinearPositionParams, LiquidationPriceResult, short_price_to_tick};
 
 const OVERFLOW: LiquidationError = LiquidationError::ArithmeticOverflow;
 
@@ -160,8 +160,10 @@ fn select_short_tier(
 ///
 /// Rounding is conservative, as in [`linear_liquidation_price`](super::linear_liquidation_price)
 /// (long **UP** to tick, short **DOWN** to tick): the returned price is the last grid price, moving
-/// away from entry, at which collateral still covers maintenance plus fee. With a single tier the
-/// result is identical to that function. Runs in `O(tiers)` without allocating.
+/// away from entry, at which collateral still covers maintenance plus fee. The exception is a short
+/// whose exact price is below one tick: it is already liquidatable at any positive tick, and the
+/// result is `tick_size`. With a single tier the result is identical to that function. Runs in
+/// `O(tiers)` without allocating.
 ///
 /// An invalid table, or a top tier with `1 - m - f <= 0`, gives
 /// [`LiquidationPriceResult::InvalidParameters`].
@@ -199,7 +201,7 @@ pub fn linear_liquidation_price_tiered(
             .and_then(|v| v.checked_add(params.fee_rate_num))
             .ok_or(OVERFLOW)? as u128;
         let den = qm.mul_u256_u128(factor).ok_or(OVERFLOW)?;
-        floor_to_tick(num, den, params.tick_size)?
+        short_price_to_tick(num, den, params.tick_size)?
     };
     Ok(LiquidationPriceResult::Found(price))
 }

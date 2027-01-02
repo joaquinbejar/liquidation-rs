@@ -1,7 +1,7 @@
-use crate::math::{U256, ceil_to_tick, floor_to_tick};
+use crate::math::{U256, ceil_to_tick};
 use crate::types::LiquidationError;
 
-use super::{LiquidationPriceResult, validate_effective_rate_sum};
+use super::{LiquidationPriceResult, short_price_to_tick, validate_effective_rate_sum};
 
 /// Parameters for an inverse derivative contract (`coin`-margined).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -111,13 +111,14 @@ fn inverse_price_core(
     let price = if p.is_long {
         ceil_to_tick(num, den, p.tick_size)?
     } else {
-        floor_to_tick(num, den, p.tick_size)?
+        short_price_to_tick(num, den, p.tick_size)?
     };
     Ok(LiquidationPriceResult::Found(price))
 }
 
 /// Computes exact inverse contract bankruptcy price (`m = 0`, `1 - f > 0` validated), rounded conservatively
-/// (long **UP** to tick, short **DOWN** to tick).
+/// (long **UP** to tick, short **DOWN** to tick). A short price is never below one tick: `tick_size`
+/// is returned when the exact price is lower, and the short is already bankrupt at any positive tick.
 ///
 /// # Errors
 /// Returns [`LiquidationError::ArithmeticOverflow`] on 256-bit overflow.
@@ -129,7 +130,9 @@ pub fn inverse_bankruptcy_price(
 
 /// Computes exact inverse contract liquidation price (`1 - m - f > 0` validated), rounded conservatively
 /// (long **UP** to tick, short **DOWN** to tick). Returns [`LiquidationPriceResult::Unliquidatable`]
-/// for a short when coin collateral covers the full short notional.
+/// for a short when coin collateral covers the full short notional. A short price is never below one
+/// tick: `tick_size` is returned when the exact price is lower, and the short is already liquidatable
+/// at any positive tick.
 ///
 /// # Errors
 /// Returns [`LiquidationError::ArithmeticOverflow`] on 256-bit overflow.
