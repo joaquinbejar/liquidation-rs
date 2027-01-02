@@ -174,7 +174,7 @@ Enable optional features in `Cargo.toml` as needed (all core types and functions
 
 ```toml
 [dependencies]
-liquidation-rs = { version = "0.6", features = ["serde", "analytics"] }
+liquidation-rs = { version = "0.7", features = ["serde", "analytics"] }
 ```
 
 ### Publishing Order
@@ -193,12 +193,12 @@ In addition to the pure-Rust crates, `liquidation-rs` ships first-class polyglot
 |---|---|---|---|
 | **C11 ABI (`0.1`)** | [`liquidation-ffi`](liquidation-ffi/Cargo.toml) | `liquidation-ffi` crate (`cdylib`, `staticlib`, `rlib`), `liquidation.h`, `liquidation_ffi.pc.in` | Exposes `liquidation-core` & `liquidation-backstop` with `U128`/`I128`, 152-byte `liq_intent_t`, panic-poisoning handles, and `liq_scratch_t` (`make ffi-header-check c-test pkg-config-check`) |
 | **C++20 RAII** | [`liquidation-cpp`](liquidation-cpp/include/liquidation.hpp) | Header-only `liquidation-cpp/include/liquidation.hpp` | Zero-overhead `-fno-exceptions -fno-rtti` RAII handles and `std::span` views over `liquidation.h` (`make cpp-test`) |
-| **Go (CGo)** | [`liquidation-go`](liquidation-go/README.md) | `go get github.com/joaquinbejar/liquidation-rs/liquidation-go@v0.6.0` | Zero-dependency CGo module linking via `#cgo pkg-config: liquidation_ffi`, `U128`/`I128`, copy-safe handles, and 15-variant `Intent` decoding (`make go-test`) |
+| **Go (CGo)** | [`liquidation-go`](liquidation-go/README.md) | `go get github.com/joaquinbejar/liquidation-rs/liquidation-go@v0.7.0` | Zero-dependency CGo module linking via `#cgo pkg-config: liquidation_ffi`, `U128`/`I128`, copy-safe handles, and 15-variant `Intent` decoding (`make go-test`) |
 | **Python (PyO3)** | [`liquidation-py`](liquidation-py/README.md) | `pip install liquidation-rs` (`import liquidation_rs`) | PyO3 `abi3-py310` + maturin bindings covering `liquidation-core`, `liquidation-backstop`, and GIL-releasing `liquidation-analytics` with `.pyi` stubs (`make py-test`) |
 
 ## Status
 
-`liquidation-rs` is at **`v0.6.0`** using Rust Edition **2024** with MSRV **`1.90`** across a layered multi-crate workspace. Pure-Rust workspace crates (`liquidation-core`, `liquidation-backstop`, `liquidation-analytics`, `liquidation-rs`, and `liquidation-examples`) enforce `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`; `liquidation-ffi` isolates the C11 `extern "C"` boundary (`unsafe_op_in_unsafe_fn = "deny"`, `undocumented_unsafe_blocks = "deny"`), and `liquidation-py` enforces `#![deny(unsafe_code)]`. The integer crates (`liquidation-core`, `liquidation-backstop`, `liquidation-rs`, and `liquidation-ffi`) enforce `[lints.clippy] float_arithmetic = "deny"`, while `liquidation-analytics` isolates deterministic IEEE-754 `f64` + `libm` computations without `f64::mul_add`. The workspace uses zero `HashMap`/`HashSet` and passes unit, property, acceptance, example-runner, doc-warning, hygiene, FFI/C/C++/Go/Python, and zero-allocation (`alloc-tests`) verification gates. See [rules/global_rules.md](rules/global_rules.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [CHANGELOG.md](CHANGELOG.md).
+`liquidation-rs` is at **`v0.7.0`** using Rust Edition **2024** with MSRV **`1.90`** across a layered multi-crate workspace. Pure-Rust workspace crates (`liquidation-core`, `liquidation-backstop`, `liquidation-analytics`, `liquidation-rs`, and `liquidation-examples`) enforce `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`; `liquidation-ffi` isolates the C11 `extern "C"` boundary (`unsafe_op_in_unsafe_fn = "deny"`, `undocumented_unsafe_blocks = "deny"`), and `liquidation-py` enforces `#![deny(unsafe_code)]`. The integer crates (`liquidation-core`, `liquidation-backstop`, `liquidation-rs`, and `liquidation-ffi`) enforce `[lints.clippy] float_arithmetic = "deny"`, while `liquidation-analytics` isolates deterministic IEEE-754 `f64` + `libm` computations without `f64::mul_add`. The workspace uses zero `HashMap`/`HashSet` and passes unit, property, acceptance, example-runner, doc-warning, hygiene, FFI/C/C++/Go/Python, and zero-allocation (`alloc-tests`) verification gates. See [rules/global_rules.md](rules/global_rules.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [CHANGELOG.md](CHANGELOG.md).
 
 ## Quick Start
 
@@ -208,7 +208,7 @@ Add `liquidation-rs` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-liquidation-rs = "0.6"
+liquidation-rs = "0.7"
 ```
 
 ### 1. Health Assessment, Phase Tracking & Liquidation Prices

@@ -7,8 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-02
+
 ### Added
-- **Tiered linear liquidation price (#180)**: Added `linear_liquidation_price_tiered` and `linear_liquidation_price_tiered_cross_ceteris_paribus`, with `TieredLinearPositionParams` and `MaintenanceMarginTier`, which apply the maintenance tier of the notional at the liquidation price. Maintenance is progressive and continuous at tier boundaries; rounding and result cases match `linear_liquidation_price`.
+- **Tiered linear liquidation price (#180)**: Added `linear_liquidation_price_tiered` and `linear_liquidation_price_tiered_cross_ceteris_paribus`, with `TieredLinearPositionParams` and `MaintenanceMarginTier`, which apply the maintenance tier of the notional at the liquidation price. Maintenance is progressive and continuous at tier boundaries; rounding and result cases match `linear_liquidation_price`. Only in Rust: the C, C++, Go and Python bindings do not expose it yet.
 - **`LiquidationScratch::try_with_capacity` (#184)**: Fallible constructor that returns `TryReserveError` instead of aborting when a buffer cannot be reserved.
 
 ### Changed (Breaking)
@@ -64,7 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial deterministic sans-I/O liquidation, collateral waterfall, Dutch auction, insurance fund, ADL planner, and cascade analytics engine.
 
-[Unreleased]: https://github.com/joaquinbejar/liquidation-rs/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/joaquinbejar/liquidation-rs/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/joaquinbejar/liquidation-rs/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/joaquinbejar/liquidation-rs/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/joaquinbejar/liquidation-rs/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/joaquinbejar/liquidation-rs/compare/v0.1.0...v0.4.0

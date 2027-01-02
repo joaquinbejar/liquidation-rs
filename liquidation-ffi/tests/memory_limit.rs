@@ -55,6 +55,37 @@ fn linear_model_create_returns_a_status() {
     );
 }
 
+#[test]
+fn position_digest_returns_a_status() {
+    run_limited(
+        "position_digest_returns_a_status",
+        1_000_000,
+        sweep_position_digest,
+    );
+}
+
+/// The input takes more than half of the limit, so a full copy of it cannot fit.
+fn sweep_position_digest() {
+    let max_len = 600_000_000 / core::mem::size_of::<liq_position_snapshot_t>();
+    // SAFETY: every field is an integer, for which all zeroes is a valid value.
+    let empty: liq_position_snapshot_t = unsafe { core::mem::zeroed() };
+    let positions = vec![empty; max_len];
+    let (mut ok, mut rejected) = (0, 0);
+    for eighths in 1..=8 {
+        let len = max_len * eighths / 8;
+        let mut digest = 0_u64;
+        // SAFETY: `positions` holds at least `len` readable entries and `digest` is a valid local.
+        let st = unsafe { liq_position_digest(positions.as_ptr(), len, &mut digest) };
+        if st == LIQ_STATUS_OK {
+            ok += 1;
+        } else {
+            assert_eq!(st, LIQ_STATUS_INVALID_PARAMETERS, "{len} positions");
+            rejected += 1;
+        }
+    }
+    assert!(ok > 0 && rejected > 0, "{ok} ok, {rejected} rejected");
+}
+
 fn sweep_insurance_fund() {
     let (mut ok, mut rejected) = (0, 0);
     for shift in 10..=32_u32 {
