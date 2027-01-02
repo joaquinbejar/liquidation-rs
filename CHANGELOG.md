@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Insurance fund and linear model no longer abort on out of memory (#196)**: `InsuranceFund` constructors return `LiquidationError::InvalidParameters` when `capacity` does not fit in memory, and `PerPositionLinearModel::new` sorts without a temporary buffer. In C, `liq_insurance_fund_create`, `liq_linear_model_create` and `liq_position_digest` return `LIQ_STATUS_INVALID_PARAMETERS` instead of ending the process.
 - **No partial intents after an error (#185)**: When `plan_collateral_waterfall` or `plan_socialized_loss` fails, the intent buffer and the next intent ID keep the values they had before the call. When `plan_closeout_with_scratch` or `plan_closeout_for_phase_with_scratch` fails, `scratch.intents_buf` is empty.
 - **No intents of an earlier plan after an ADL error (#199)**: When `plan_adl_with_scratch` fails, `scratch.intents_buf` is empty. Before, an invalid `AdlPolicy` left the intents of the previous plan in it.
+- **Almgren-Chriss `kappa` and `half_life` with a small `kappa * tau` (#203)**: `compute_optimal_schedule` no longer loses precision in both values, or returns `kappa = 0` and `half_life = None` with a positive risk aversion. The schedule itself barely changes.
 
 ## [0.6.0] - 2026-12-14
 

@@ -172,8 +172,9 @@ pub fn compute_optimal_schedule(
     let sigma = params.volatility_sigma;
     let lambda = params.risk_aversion_lambda;
 
-    let arg = 1.0 + 0.5 * ((lambda * sigma * sigma) / eta_tilde) * (tau * tau);
-    if !arg.is_finite() || arg < 1.0 {
+    // `cosh(u) = 1 + x / 2`, with `u = kappa * tau`.
+    let x = ((lambda * sigma * sigma) / eta_tilde) * (tau * tau);
+    if !x.is_finite() {
         return Err(AnalyticsError::NonFiniteResult(
             "invalid cosh(kappa * tau) argument",
         ));
@@ -182,7 +183,8 @@ pub fn compute_optimal_schedule(
     let u = if n == 1 || lambda == 0.0 || sigma == 0.0 {
         0.0
     } else {
-        libm::acosh(arg)
+        // Same as `acosh(1 + x / 2)`, but the sum would drop the digits of a small `x`.
+        2.0 * libm::asinh(0.5 * libm::sqrt(x))
     };
     let is_twap = u == 0.0 || !u.is_finite();
     let kappa = if is_twap { 0.0 } else { u / tau };
