@@ -47,8 +47,8 @@ pub struct SocializedLossSummary {
 /// Using `Floor` guarantees `sum(haircut_k) <= y_deficit` identically (never over-collecting up to `n/2` quanta).
 ///
 /// # Errors
-/// Returns [`LiquidationError::InvalidParameters`] if any winner has negative profit or `y_deficit < 0`,
-/// or [`LiquidationError::ArithmeticOverflow`] on `i128` overflow.
+/// Returns [`LiquidationError::InvalidParameters`] if any winner has negative profit (also when
+/// `y_deficit == 0`) or `y_deficit < 0`, or [`LiquidationError::ArithmeticOverflow`] on `i128` overflow.
 pub fn plan_socialized_loss(
     y_deficit: i128,
     winners: &[ProfitableAccount],
@@ -62,6 +62,11 @@ pub fn plan_socialized_loss(
             "socialized loss deficit must be non-negative",
         ));
     }
+    if winners.iter().any(|w| w.profit_quanta < 0) {
+        return Err(LiquidationError::InvalidParameters(
+            "profitable account profit_quanta must be non-negative",
+        ));
+    }
     if y_deficit == 0 || winners.is_empty() {
         return Ok(SocializedLossSummary {
             y_requested: y_deficit,
@@ -73,11 +78,6 @@ pub fn plan_socialized_loss(
     sorted_scratch.clear();
     let mut total_profit = 0_i128;
     for &w in winners {
-        if w.profit_quanta < 0 {
-            return Err(LiquidationError::InvalidParameters(
-                "profitable account profit_quanta must be non-negative",
-            ));
-        }
         if w.profit_quanta > 0 {
             total_profit = total_profit
                 .checked_add(w.profit_quanta)

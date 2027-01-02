@@ -24,7 +24,8 @@ pub enum XynthexOutcome {
 pub enum CloseoutOutcome {
     /// Account was already `Healthy` under the target; no closeout needed.
     Recovered,
-    /// Emitted closeout intents satisfy [`super::CloseoutTarget`] on the projected state.
+    /// The projected state satisfies [`super::CloseoutTarget`]. There are no intents when the model
+    /// margin already satisfied it before closeout.
     TargetMet,
     /// Emitted closeout intents consumed available liquidity within bounds without yet meeting target.
     PartialCloseout,

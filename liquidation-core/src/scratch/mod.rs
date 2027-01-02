@@ -2,6 +2,10 @@
 
 mod closeout_buf;
 mod euclid;
+#[cfg(test)]
+mod tests;
+
+use std::collections::TryReserveError;
 
 use crate::adl::{PlannedAdlMatch, ValidatedAdlCandidate};
 use crate::traits::{LiquidityLevel, ProRataLegContext};
@@ -51,8 +55,18 @@ pub struct LiquidationScratch {
     pub(crate) euclid_state: EuclidBlockState,
 }
 
+/// Allocates an empty vector with room for `cap` elements, reporting failure instead of aborting.
+fn try_vec<T>(cap: usize) -> Result<Vec<T>, TryReserveError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(cap)?;
+    Ok(v)
+}
+
 impl LiquidationScratch {
     /// Allocates an empty workspace with pre-reserved capacities.
+    ///
+    /// Panics or aborts if memory is exhausted; use [`Self::try_with_capacity`] for capacities that
+    /// come from untrusted input.
     #[must_use]
     pub fn with_capacity(positions_cap: usize, intents_cap: usize, accounts_cap: usize) -> Self {
         Self {
@@ -73,6 +87,37 @@ impl LiquidationScratch {
             euclid_queries_buf: Vec::with_capacity(256),
             euclid_state: EuclidBlockState::empty(),
         }
+    }
+
+    /// Fallible [`Self::with_capacity`]: every buffer is reserved with an error path, so a request
+    /// that does not fit in memory never aborts the process.
+    ///
+    /// # Errors
+    /// Returns [`TryReserveError`] if a capacity overflows or the allocator reports a failure. The
+    /// buffers reserved up to that point are freed.
+    pub fn try_with_capacity(
+        positions_cap: usize,
+        intents_cap: usize,
+        accounts_cap: usize,
+    ) -> Result<Self, TryReserveError> {
+        Ok(Self {
+            positions_buf: try_vec(positions_cap)?,
+            ranked_buf: try_vec(positions_cap)?,
+            intents_buf: try_vec(intents_cap)?,
+            due_accounts_buf: try_vec(accounts_cap)?,
+            saved_qty_buf: try_vec(positions_cap)?,
+            adl_candidates: try_vec(accounts_cap)?,
+            adl_order_buf: try_vec(accounts_cap)?,
+            adl_keys_buf: try_vec(accounts_cap)?,
+            adl_matches_buf: try_vec(accounts_cap)?,
+            pro_rata_legs_buf: try_vec(positions_cap)?,
+            pro_rata_levels_buf: try_vec(positions_cap.saturating_mul(4))?,
+            pro_rata_contexts_buf: try_vec(positions_cap)?,
+            depth_cursors_buf: try_vec(positions_cap)?,
+            euclid_frames_buf: try_vec(192)?,
+            euclid_queries_buf: try_vec(256)?,
+            euclid_state: EuclidBlockState::empty(),
+        })
     }
 
     /// Clears all internal buffers while retaining allocated capacities.
