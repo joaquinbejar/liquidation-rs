@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Tiered linear liquidation price (#180)**: Added `linear_liquidation_price_tiered` and `linear_liquidation_price_tiered_cross_ceteris_paribus`, with `TieredLinearPositionParams` and `MaintenanceMarginTier`, which apply the maintenance tier of the notional at the liquidation price. Maintenance is progressive and continuous at tier boundaries; rounding and result cases match `linear_liquidation_price`.
+- **`LiquidationScratch::try_with_capacity` (#184)**: Fallible constructor that returns `TryReserveError` instead of aborting when a buffer cannot be reserved.
+
+### Fixed
+- **`liq_scratch_create` no longer aborts on out of memory (#184)**: The core buffers are now reserved with `try_with_capacity`, so a capacity that does not fit in memory returns `LIQ_STATUS_INVALID_PARAMETERS`.
 
 ### Fixed
 - **Duplicate collateral assets rejected (#183)**: `plan_collateral_waterfall`, and the closeout planners when they run Stage 2, return `LiquidationError::InvalidParameters` if `CollateralPriority::asset_id` is repeated. Before, each entry counted the same book depth again and could project proceeds from liquidity that does not exist.
