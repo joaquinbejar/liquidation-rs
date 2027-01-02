@@ -136,6 +136,13 @@ int main() {
     // 4. StateTracker & InsuranceFund RAII + Backstop helpers
     auto tracker_res = StateTracker::create();
     assert(tracker_res.is_ok());
+    ::liq_margin_call_config_t tracker_cfg{};
+    tracker_cfg.struct_size = static_cast<std::uint32_t>(sizeof(tracker_cfg));
+    tracker_cfg.has_hard_mm_bps = 1u;
+    tracker_cfg.hard_mm_bps = 10'000u;
+    assert(StateTracker::create(tracker_cfg).is_ok());
+    tracker_cfg.hard_mm_bps = 10'001u;
+    assert(StateTracker::create(tracker_cfg).status() == Status::InvalidParameters);
     const auto ph_res = tracker_res.value().on_snapshot(snap, 1000u);
     assert(ph_res.is_ok() && ph_res.value().kind == LIQ_PHASE_ACTIVE);
 

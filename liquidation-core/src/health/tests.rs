@@ -1,5 +1,7 @@
 use super::*;
-use crate::types::{AccountHealth, AccountSnapshot, CloseoutTarget, LiquidationPhase, TimestampNs};
+use crate::types::{
+    AccountHealth, AccountSnapshot, CloseoutTarget, LiquidationError, LiquidationPhase, TimestampNs,
+};
 
 #[test]
 fn health_and_tracker_basic_transitions() {
@@ -32,4 +34,19 @@ fn health_and_tracker_basic_transitions() {
         LiquidationPhase::Active
     );
     assert_eq!(compute_insurance_draw(500, 200).drawn, 200);
+}
+
+#[test]
+fn margin_call_config_validate_checks_hard_mm_bps() {
+    let config = |hard_mm_bps| MarginCallConfig {
+        hard_mm_bps,
+        ..MarginCallConfig::default()
+    };
+    for valid in [None, Some(0), Some(10_000)] {
+        assert_eq!(config(valid).validate(), Ok(()));
+    }
+    assert!(matches!(
+        config(Some(10_001)).validate(),
+        Err(LiquidationError::InvalidParameters(_))
+    ));
 }
