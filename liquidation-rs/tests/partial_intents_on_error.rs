@@ -1,12 +1,13 @@
-//! Regression tests for `#185`: a planner that fails leaves no partial intents and no advanced
+//! Regression tests for `#185` and `#199`: a planner that fails leaves no partial intents and no advanced
 //! intent identifier, and `u64::MAX` is a usable intent identifier.
 
 use liquidation_rs::{
-    AccountHealth, AccountSnapshot, BookLiquidityView, CloseTimeInForce, CloseoutConfig,
-    CloseoutOutcome, CloseoutPolicy, CollateralPriority, LinearInstrumentRates, LiquidationError,
-    LiquidationIntent, LiquidationPhase, LiquidationScratch, LiquidityLevel,
+    AccountHealth, AccountSnapshot, AdlInstrumentInput, AdlPlan, AdlPolicy, Adr0014Ranking,
+    BookLiquidityView, CloseTimeInForce, CloseoutConfig, CloseoutOutcome, CloseoutPolicy,
+    CollateralPriority, CounterpartyCandidate, LeftoverQuantaPolicy, LinearInstrumentRates,
+    LiquidationError, LiquidationIntent, LiquidationPhase, LiquidationScratch, LiquidityLevel,
     PerPositionLinearModel, PositionSnapshot, ProfitableAccount, ReferencePriceMode,
-    SocializedLossSummary, SocializedResidualPolicy, WaterfallSummary,
+    SocializedLossSummary, SocializedResidualPolicy, WaterfallSummary, plan_adl_with_scratch,
     plan_closeout_for_phase_with_scratch, plan_closeout_with_scratch, plan_collateral_waterfall,
     plan_socialized_loss,
 };
@@ -351,6 +352,75 @@ fn closeout_errors_leave_no_intents_in_scratch() {
             let res = closeout(with_phase, config, &[position], priorities, &mut scratch);
             assert!(res.is_err(), "{name}: {res:?}");
             assert!(scratch.intents_buf.is_empty(), "{name}");
+        }
+    }
+}
+
+/// Closes a long of 10 lots against one counterparty.
+fn adl(
+    policy: AdlPolicy,
+    contract_num: i128,
+    scratch: &mut LiquidationScratch,
+) -> Result<AdlPlan, LiquidationError> {
+    let candidates = [CounterpartyCandidate {
+        account_id: 2,
+        position_lots: -10,
+        mark_value_quanta: 1_000,
+        basis_quanta: 1_000,
+        upnl_quanta: 1,
+        collateral_quanta: 1_000,
+        equity_quanta: 1_000,
+        margin_quanta: 10,
+        in_liquidation: false,
+        shortfall_x_quanta: 0,
+    }];
+    let instruments = [AdlInstrumentInput {
+        instrument_id: 5,
+        bankrupt_qty_lots: 10,
+        mark_price_ticks: 100,
+        lot_size: 1,
+        contract_num,
+        contract_den: 1,
+        is_option: false,
+        candidates: &candidates,
+    }];
+    plan_adl_with_scratch(
+        1,
+        42,
+        1,
+        0,
+        &[],
+        100,
+        &instruments,
+        policy,
+        &Adr0014Ranking,
+        scratch,
+    )
+}
+
+#[test]
+fn adl_errors_leave_no_intents_in_scratch() {
+    let adr = |max_shift_num, max_shift_den| AdlPolicy::Adr0014 {
+        max_shift_num,
+        max_shift_den,
+    };
+    let generic = |max_shift_num, max_shift_den| AdlPolicy::GenericProRata {
+        max_shift_num,
+        max_shift_den,
+        leftover_policy: LeftoverQuantaPolicy::RemainUncovered,
+    };
+    for (valid, invalid) in [(adr(1, 2), adr(1, 1)), (generic(1, 2), generic(1, 0))] {
+        for (name, policy, contract_num) in [("policy", invalid, 1), ("instrument", valid, 0)] {
+            let mut scratch = LiquidationScratch::default();
+            adl(valid, 1, &mut scratch).unwrap();
+            assert!(!scratch.intents_buf.is_empty(), "{name}: {policy:?}");
+
+            let res = adl(policy, contract_num, &mut scratch);
+            assert!(
+                matches!(res, Err(LiquidationError::InvalidParameters(_))),
+                "{name}: {res:?}"
+            );
+            assert!(scratch.intents_buf.is_empty(), "{name}: {policy:?}");
         }
     }
 }
