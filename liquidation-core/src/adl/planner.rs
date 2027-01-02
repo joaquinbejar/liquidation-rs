@@ -158,6 +158,9 @@ pub struct AdlPlan {
 /// # Errors
 /// Returns [`LiquidationError::InvalidParameters`] on invalid `AdlPolicy` (e.g., `max_shift >= 1` under
 /// `Adr0014`) or instrument params, [`LiquidationError::ArithmeticOverflow`] on `i64`/`i128` overflow.
+///
+/// On any error `scratch.intents_buf` is left empty: neither partial intents nor intents from an earlier
+/// plan remain in it.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_adl_with_scratch<R: AdlRankingPolicy + ?Sized>(
     plan_id: u64,
@@ -171,14 +174,15 @@ pub fn plan_adl_with_scratch<R: AdlRankingPolicy + ?Sized>(
     ranking: &R,
     scratch: &mut LiquidationScratch,
 ) -> Result<AdlPlan, LiquidationError> {
-    validate_adl_policy(policy)?;
-    let y_req = y_requested.max(0);
-
+    // Cleared before any validation, so that an error cannot leave intents of an earlier plan.
     scratch.adl_candidates.clear();
     scratch.adl_order_buf.clear();
     scratch.adl_keys_buf.clear();
     scratch.adl_matches_buf.clear();
     scratch.intents_buf.clear();
+
+    validate_adl_policy(policy)?;
+    let y_req = y_requested.max(0);
 
     let header = PlanHeader {
         plan_id,
@@ -298,6 +302,8 @@ pub fn plan_adl_with_scratch<R: AdlRankingPolicy + ?Sized>(
             scratch,
         ),
     }
+    // Both functions emit intents while a later match can still fail.
+    .inspect_err(|_| scratch.intents_buf.clear())
 }
 
 #[allow(clippy::too_many_arguments)]
