@@ -1,3 +1,5 @@
+use std::collections::TryReserveError;
+
 use liquidation_core::types::LiquidationError;
 
 use super::config::{
@@ -88,13 +90,10 @@ impl OverflowTree {
         }
     }
 
-    pub(super) fn with_capacity(capacity: usize) -> Self {
-        Self {
-            nodes: Vec::with_capacity(capacity),
-            root: NULL_NODE,
-            free_head: NULL_NODE,
-            len: 0,
-        }
+    fn try_with_capacity(capacity: usize) -> Result<Self, TryReserveError> {
+        let mut tree = Self::new();
+        tree.nodes.try_reserve_exact(capacity)?;
+        Ok(tree)
     }
 
     fn clear_retaining_capacity(&mut self) {
@@ -531,10 +530,21 @@ impl EarmarkTable {
             return Ok(Self::new());
         }
         let bucket_count = table_len / BUCKET_SLOTS;
+        // `capacity` comes from the caller: a request that does not fit in memory must return an
+        // error, because an infallible allocation would abort the process.
+        let out_of_memory =
+            |_| LiquidationError::InvalidParameters("failed to reserve insurance fund capacity");
+        let overflow =
+            OverflowTree::try_with_capacity((capacity / 16).max(64)).map_err(out_of_memory)?;
+        let mut buckets = Vec::new();
+        buckets
+            .try_reserve_exact(bucket_count)
+            .map_err(out_of_memory)?;
+        buckets.resize(bucket_count, Bucket::EMPTY);
         Ok(Self {
-            buckets: vec![Bucket::EMPTY; bucket_count],
+            buckets,
             primary_len: 0,
-            overflow: OverflowTree::with_capacity((capacity / 16).max(64)),
+            overflow,
         })
     }
 
