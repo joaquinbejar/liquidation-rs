@@ -45,8 +45,8 @@ pub struct CcpWaterfallResult {
 /// allocation (`ADR 0005` §4).
 ///
 /// # Errors
-/// Returns [`LiquidationError::InvalidParameters`] on negative balances or deficit, or
-/// [`LiquidationError::ArithmeticOverflow`] on `i128` overflow.
+/// Returns [`LiquidationError::InvalidParameters`] on negative balances or deficit, whether or not the
+/// stage that uses the balance is reached, or [`LiquidationError::ArithmeticOverflow`] on `i128` overflow.
 pub fn evaluate_ccp_waterfall(
     deficit: i128,
     defaulter_im: i128,
@@ -62,6 +62,11 @@ pub fn evaluate_ccp_waterfall(
         ));
     }
     survivor_debits_out.clear();
+    if survivors.iter().any(|m| m.contribution_quanta < 0) {
+        return Err(LiquidationError::InvalidParameters(
+            "survivor default-fund contribution must be non-negative",
+        ));
+    }
     let mut rem = deficit;
 
     let d_im = rem.min(defaulter_im);
@@ -76,11 +81,6 @@ pub fn evaluate_ccp_waterfall(
         sorted_survivors_scratch.clear();
         let mut total_df = 0_i128;
         for &m in survivors {
-            if m.contribution_quanta < 0 {
-                return Err(LiquidationError::InvalidParameters(
-                    "survivor default-fund contribution must be non-negative",
-                ));
-            }
             if m.contribution_quanta > 0 {
                 total_df = total_df
                     .checked_add(m.contribution_quanta)

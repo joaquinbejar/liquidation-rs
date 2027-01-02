@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed (Breaking)
 - **Closeout when the target is already met (#188)**: `plan_closeout_with_scratch` and `plan_closeout_for_phase_with_scratch` now return `TargetMet` with no intents whenever known marks, non-negative cash and the model margin already satisfy a `Maintenance` or `Initial` target, with or without collateral priorities. Before, an account with open positions and no priorities got a close order, auction or backstop transfer that the target did not need, while adding an asset with 0 lots removed it. This affects snapshots with negative equity, or with margins above the model margin: refresh the snapshot instead of planning again with the same inputs. `Flat` targets do not change.
 
+### Changed (Breaking)
+- **Inputs validated up front (#189)**: Invalid inputs now return `LiquidationError::InvalidParameters` on every path, in Rust and in the C, C++, Go and Python bindings. Affected calls: `evaluate_ccp_waterfall` with a negative survivor contribution, even when earlier stages cover the deficit; `plan_socialized_loss` with a negative winner profit, even when the deficit is zero; `PerPositionLinearModel::new` with a repeated `instrument_id`, even with identical rates (previously the first entry won silently); and `PerPositionLinearModel` margin calls with `contract_num <= 0` or `lot_size == 0`, even for a flat position.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added
