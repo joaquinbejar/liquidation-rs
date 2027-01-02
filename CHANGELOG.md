@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Tiered linear liquidation price (#180)**: Added `linear_liquidation_price_tiered` and `linear_liquidation_price_tiered_cross_ceteris_paribus`, with `TieredLinearPositionParams` and `MaintenanceMarginTier`, which apply the maintenance tier of the notional at the liquidation price. Maintenance is progressive and continuous at tier boundaries; rounding and result cases match `linear_liquidation_price`.
 
+### Fixed
+- **Duplicate collateral assets rejected (#183)**: `plan_collateral_waterfall`, and the closeout planners when they run Stage 2, return `LiquidationError::InvalidParameters` if `CollateralPriority::asset_id` is repeated. Before, each entry counted the same book depth again and could project proceeds from liquidity that does not exist.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added
