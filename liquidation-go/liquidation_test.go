@@ -841,7 +841,7 @@ func TestAllFifteenIntentsBackstopAndPrices(t *testing.T) {
 		MaxShiftNum:    liq.FromInt64(1),
 		MaxShiftDen:    liq.FromInt64(2),
 	})
-	if err != nil || ccpAdlPlan.Record.CcpTopUp != liq.FromInt64(1) {
+	if err != nil || ccpAdlPlan.Record.CcpTopUp != liq.FromInt64(1) || ccpAdlPlan.Record.ActualAssigned != liq.FromInt64(0) {
 		t.Fatalf("PlanADL GenericProRata CcpAbsorbs failed: plan=%+v intents=%+v err=%v", ccpAdlPlan, ccpAdlIntents, err)
 	}
 	for _, aIt := range ccpAdlIntents {

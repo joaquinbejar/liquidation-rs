@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Tiered linear liquidation price (#180)**: Added `linear_liquidation_price_tiered` and `linear_liquidation_price_tiered_cross_ceteris_paribus`, with `TieredLinearPositionParams` and `MaintenanceMarginTier`, which apply the maintenance tier of the notional at the liquidation price. Maintenance is progressive and continuous at tier boundaries; rounding and result cases match `linear_liquidation_price`.
 
-### Fixed
-- **ADL record documentation (#186)**: Corrected the docs of `AdlRecord::actual_assigned`, `remaining_uncovered` and `ccp_top_up` (and their C, Go and Python counterparts) to state what each policy returns. Under `GenericProRata` with `CcpAbsorbs`, `actual_assigned` already includes `ccp_top_up`; under `Adr0014` it does not. `remaining_uncovered` already discounts the top-up under both. Do not add `ccp_top_up` again. Returned values are unchanged.
+### Changed (Breaking)
+- **`AdlRecord::actual_assigned` excludes the CCP top-up under every policy (#186)**: Under `GenericProRata` with `CcpAbsorbs`, `actual_assigned` no longer includes `ccp_top_up`; it is now the shift paid by the counterparties alone, as under `Adr0014`. For example, flows assigning 2150 with `ccp_top_up = 1` now report 2150 instead of 2151. Under `GenericProRata`, `y_requested == actual_assigned + ccp_top_up + remaining_uncovered`. All other fields, the intents and the other leftover policies are unchanged. The C, C++, Go and Python bindings report the same new value, and the docs of the three fields were corrected.
 
 ## [0.6.0] - 2026-12-14
 

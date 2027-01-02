@@ -185,39 +185,20 @@ pub struct liq_adl_record_t {
     pub theoretical_unallocated: liq_i128_t,
     /// Post-ADL shortfall implied by rounded bankrupt-side cash flows.
     pub expected_confirmed_residual: liq_i128_t,
-    /// Total shift recorded as assigned. Whether it includes `ccp_top_up` depends on the policy:
-    ///
-    /// - `LIQ_ADL_POLICY_ADR0014`: sum of the counterparty-side shifts of the flows not closed at mark.
-    ///   `ccp_top_up` is NOT included.
-    /// - `LIQ_ADL_POLICY_GENERIC_PRO_RATA`: sum of the shifts delivered by the flows plus `ccp_top_up`.
-    ///   Only `LIQ_LEFTOVER_CCP_ABSORBS` can make `ccp_top_up` non-zero; under the other leftover
-    ///   policies this is the sum of the flow shifts alone.
-    ///
-    /// Do not add `ccp_top_up` to this field: under `LIQ_ADL_POLICY_GENERIC_PRO_RATA` that counts the
-    /// top-up twice. The amount covered, CCP top-up included, is `y_requested - remaining_uncovered`
-    /// under every policy.
+    /// Shift paid by the counterparties: sum, over the `LIQ_INTENT_EXECUTE_ADL_CLOSE` flows not
+    /// closed at mark, of the counterparty cash shift against the rounded mark value. Excludes
+    /// `ccp_top_up`.
     pub actual_assigned: liq_i128_t,
-    /// Part of `Y` left uncovered after the flows and after `ccp_top_up`. Always equal to
-    /// `expected_confirmed_residual`:
-    ///
-    /// - `LIQ_ADL_POLICY_ADR0014`: `max(0, Y - bankrupt-side shift gain)`, or `0` when a top-up is
-    ///   emitted. Both sides of a flow round separately, so this can differ from `Y - actual_assigned`.
-    /// - `LIQ_ADL_POLICY_GENERIC_PRO_RATA`: `Y - actual_assigned`, where `actual_assigned` already
-    ///   includes `ccp_top_up`.
-    ///
-    /// Do not subtract `ccp_top_up` from this field: it is already discounted.
+    /// Part of `Y` still uncovered after the flows and `ccp_top_up`, equal to
+    /// `expected_confirmed_residual`. Under `LIQ_ADL_POLICY_GENERIC_PRO_RATA`,
+    /// `Y == actual_assigned + ccp_top_up + remaining_uncovered`. Under `LIQ_ADL_POLICY_ADR0014` the two
+    /// sides of a flow round separately, so that identity need not hold.
     pub remaining_uncovered: liq_i128_t,
     /// Net CCP rounding residual maintaining exact zero sum.
     pub ccp_rounding_residual: liq_i128_t,
-    /// Amount of the emitted `LIQ_INTENT_CCP_ADL_TOP_UP` intent (`0` when none is emitted):
-    ///
-    /// - `LIQ_ADL_POLICY_ADR0014`: bankrupt-side rounding shortfall, paid only when `Y' == Y`. Not
-    ///   included in `actual_assigned`.
-    /// - `LIQ_ADL_POLICY_GENERIC_PRO_RATA` with `LIQ_LEFTOVER_CCP_ABSORBS`: `Y'` minus the sum of the
-    ///   floored shares, paid also when `Y' < Y`. Already included in `actual_assigned`.
-    /// - `LIQ_ADL_POLICY_GENERIC_PRO_RATA` with any other leftover policy: always `0`.
-    ///
-    /// `remaining_uncovered` already discounts it under every policy. Do not add it again.
+    /// Rounding shortfall paid by the CCP through `LIQ_INTENT_CCP_ADL_TOP_UP` (`0` when not emitted).
+    /// `LIQ_ADL_POLICY_ADR0014` pays it only when `Y' == Y`; `LIQ_ADL_POLICY_GENERIC_PRO_RATA` only with
+    /// `LIQ_LEFTOVER_CCP_ABSORBS`.
     pub ccp_top_up: liq_i128_t,
 }
 

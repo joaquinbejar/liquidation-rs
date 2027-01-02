@@ -716,23 +716,18 @@ type ADLRecord struct {
 	NShifted                  I128
 	TheoreticalUnallocated    I128
 	ExpectedConfirmedResidual I128
-	// ActualAssigned is the total shift recorded as assigned. Under ADLPolicyADR0014 it is the sum of
-	// the counterparty-side shifts of the flows not closed at mark and does NOT include CcpTopUp.
-	// Under ADLPolicyGenericProRata it is the sum of the flow shifts plus CcpTopUp, which only
-	// LeftoverCcpAbsorbs can make non-zero. Do not add CcpTopUp to it: under ADLPolicyGenericProRata
-	// that counts the top-up twice. The amount covered, CCP top-up included, is
-	// YRequested - RemainingUncovered under every policy.
+	// ActualAssigned is the shift paid by the counterparties: the sum, over the flows not closed at
+	// mark, of the counterparty cash shift against the rounded mark value. Excludes CcpTopUp.
 	ActualAssigned I128
-	// RemainingUncovered is the part of YRequested left uncovered after the flows and after CcpTopUp,
-	// always equal to ExpectedConfirmedResidual. Under ADLPolicyADR0014 it derives from the
-	// bankrupt-side cash and can differ from YRequested - ActualAssigned. Under
-	// ADLPolicyGenericProRata it is YRequested - ActualAssigned. Do not subtract CcpTopUp from it.
+	// RemainingUncovered is the part of YRequested still uncovered after the flows and CcpTopUp, equal
+	// to ExpectedConfirmedResidual. Under ADLPolicyGenericProRata,
+	// YRequested == ActualAssigned + CcpTopUp + RemainingUncovered. Under ADLPolicyADR0014 the two
+	// sides of a flow round separately, so that identity need not hold.
 	RemainingUncovered  I128
 	CcpRoundingResidual I128
-	// CcpTopUp is the amount of the emitted IntentCcpAdlTopUp intent (0 when none is emitted). Under
-	// ADLPolicyADR0014 it is paid only when YPrime == YRequested and is not included in
-	// ActualAssigned. Under ADLPolicyGenericProRata it is non-zero only with LeftoverCcpAbsorbs, also
-	// when YPrime < YRequested, and is already included in ActualAssigned.
+	// CcpTopUp is the rounding shortfall paid by the CCP through IntentCcpAdlTopUp (0 when not
+	// emitted). ADLPolicyADR0014 pays it only when YPrime == YRequested; ADLPolicyGenericProRata only
+	// with LeftoverCcpAbsorbs.
 	CcpTopUp I128
 }
 
