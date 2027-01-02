@@ -1473,7 +1473,7 @@ typedef struct liq_socialized_loss_summary_t {
      */
     uint64_t intents_emitted;
     /*
-     Next intent ID after all emitted intents.
+     Next intent ID after all emitted intents (`0` once an intent used `UINT64_MAX`: no IDs are left).
      */
     uint64_t next_intent_id_out;
     /*
@@ -1944,7 +1944,7 @@ typedef struct liq_waterfall_summary_t {
      */
     uint64_t intents_emitted;
     /*
-     Next intent ID after all emitted intents.
+     Next intent ID after all emitted intents (`0` once an intent used `UINT64_MAX`: no IDs are left).
      */
     uint64_t next_intent_id_out;
     /*
