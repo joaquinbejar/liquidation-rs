@@ -951,9 +951,28 @@ class AdlRecord:
     n_shifted: int
     theoretical_unallocated: int
     expected_confirmed_residual: int
+    # Total shift recorded as assigned.
+    #
+    # Under `Adr0014` it is the sum of the counterparty-side shifts of the flows not closed at mark and
+    # does NOT include `ccp_top_up`. Under `GenericProRata` it is the sum of the flow shifts plus
+    # `ccp_top_up`, which only `LeftoverQuantaPolicy.CcpAbsorbs` can make non-zero.
+    #
+    # Do not add `ccp_top_up` to it: under `GenericProRata` that counts the top-up twice. The amount
+    # covered, CCP top-up included, is `y_requested - remaining_uncovered` under every policy.
     actual_assigned: int
+    # Part of `y_requested` left uncovered after the flows and after `ccp_top_up`.
+    #
+    # Always equal to `expected_confirmed_residual`. Under `Adr0014` it derives from the bankrupt-side
+    # cash and can differ from `y_requested - actual_assigned`. Under `GenericProRata` it is
+    # `y_requested - actual_assigned`. Do not subtract `ccp_top_up` from it.
     remaining_uncovered: int
     ccp_rounding_residual: int
+    # Amount of the emitted `CcpAdlTopUp` intent (`0` when none is emitted).
+    #
+    # Under `Adr0014` it is paid only when `y_prime == y_requested` and is not included in
+    # `actual_assigned`. Under `GenericProRata` it is non-zero only with
+    # `LeftoverQuantaPolicy.CcpAbsorbs`, also when `y_prime < y_requested`, and is already included in
+    # `actual_assigned`.
     ccp_top_up: int
     max_shift_clamped: Optional[bool]
     def __eq__(self, other: object) -> bool: ...

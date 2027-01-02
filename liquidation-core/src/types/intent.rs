@@ -232,7 +232,8 @@ pub enum LiquidationIntent {
         /// Whether this close executed at mark (`true` for bankrupt counterparties).
         at_mark: bool,
     },
-    /// Up to 1 quantum/position CCP rounding top-up when ADL is fully allocated (`Y' == Y`).
+    /// Up to 1 quantum/position CCP rounding top-up: under `Adr0014` when ADL is fully allocated
+    /// (`Y' == Y`), under `GenericProRata` when `CcpAbsorbs` pays the leftover of `Y'`.
     CcpAdlTopUp {
         /// Deterministic per-plan intent id.
         intent_id: u64,

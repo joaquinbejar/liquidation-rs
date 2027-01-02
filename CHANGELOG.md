@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **Tiered linear liquidation price (#180)**: Added `linear_liquidation_price_tiered` and `linear_liquidation_price_tiered_cross_ceteris_paribus`, with `TieredLinearPositionParams` and `MaintenanceMarginTier`, which apply the maintenance tier of the notional at the liquidation price. Maintenance is progressive and continuous at tier boundaries; rounding and result cases match `linear_liquidation_price`.
 
+### Fixed
+- **ADL record documentation (#186)**: Corrected the docs of `AdlRecord::actual_assigned`, `remaining_uncovered` and `ccp_top_up` (and their C, Go and Python counterparts) to state what each policy returns. Under `GenericProRata` with `CcpAbsorbs`, `actual_assigned` already includes `ccp_top_up`; under `Adr0014` it does not. `remaining_uncovered` already discounts the top-up under both. Do not add `ccp_top_up` again. Returned values are unchanged.
+
 ## [0.6.0] - 2026-12-14
 
 ### Added

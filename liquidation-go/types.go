@@ -716,10 +716,24 @@ type ADLRecord struct {
 	NShifted                  I128
 	TheoreticalUnallocated    I128
 	ExpectedConfirmedResidual I128
-	ActualAssigned            I128
-	RemainingUncovered        I128
-	CcpRoundingResidual       I128
-	CcpTopUp                  I128
+	// ActualAssigned is the total shift recorded as assigned. Under ADLPolicyADR0014 it is the sum of
+	// the counterparty-side shifts of the flows not closed at mark and does NOT include CcpTopUp.
+	// Under ADLPolicyGenericProRata it is the sum of the flow shifts plus CcpTopUp, which only
+	// LeftoverCcpAbsorbs can make non-zero. Do not add CcpTopUp to it: under ADLPolicyGenericProRata
+	// that counts the top-up twice. The amount covered, CCP top-up included, is
+	// YRequested - RemainingUncovered under every policy.
+	ActualAssigned I128
+	// RemainingUncovered is the part of YRequested left uncovered after the flows and after CcpTopUp,
+	// always equal to ExpectedConfirmedResidual. Under ADLPolicyADR0014 it derives from the
+	// bankrupt-side cash and can differ from YRequested - ActualAssigned. Under
+	// ADLPolicyGenericProRata it is YRequested - ActualAssigned. Do not subtract CcpTopUp from it.
+	RemainingUncovered  I128
+	CcpRoundingResidual I128
+	// CcpTopUp is the amount of the emitted IntentCcpAdlTopUp intent (0 when none is emitted). Under
+	// ADLPolicyADR0014 it is paid only when YPrime == YRequested and is not included in
+	// ActualAssigned. Under ADLPolicyGenericProRata it is non-zero only with LeftoverCcpAbsorbs, also
+	// when YPrime < YRequested, and is already included in ActualAssigned.
+	CcpTopUp I128
 }
 
 func adlRecordFromC(r C.liq_adl_record_t) ADLRecord {

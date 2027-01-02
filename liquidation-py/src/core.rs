@@ -2651,10 +2651,23 @@ impl PyAdlRecord {
     fn expected_confirmed_residual(&self) -> i128 {
         self.inner.expected_confirmed_residual
     }
+    /// Total shift recorded as assigned.
+    ///
+    /// Under `Adr0014` it is the sum of the counterparty-side shifts of the flows not closed at mark and
+    /// does NOT include `ccp_top_up`. Under `GenericProRata` it is the sum of the flow shifts plus
+    /// `ccp_top_up`, which only `LeftoverQuantaPolicy.CcpAbsorbs` can make non-zero.
+    ///
+    /// Do not add `ccp_top_up` to it: under `GenericProRata` that counts the top-up twice. The amount
+    /// covered, CCP top-up included, is `y_requested - remaining_uncovered` under every policy.
     #[getter]
     fn actual_assigned(&self) -> i128 {
         self.inner.actual_assigned
     }
+    /// Part of `y_requested` left uncovered after the flows and after `ccp_top_up`.
+    ///
+    /// Always equal to `expected_confirmed_residual`. Under `Adr0014` it derives from the bankrupt-side
+    /// cash and can differ from `y_requested - actual_assigned`. Under `GenericProRata` it is
+    /// `y_requested - actual_assigned`. Do not subtract `ccp_top_up` from it.
     #[getter]
     fn remaining_uncovered(&self) -> i128 {
         self.inner.remaining_uncovered
@@ -2663,6 +2676,12 @@ impl PyAdlRecord {
     fn ccp_rounding_residual(&self) -> i128 {
         self.inner.ccp_rounding_residual
     }
+    /// Amount of the emitted `CcpAdlTopUp` intent (`0` when none is emitted).
+    ///
+    /// Under `Adr0014` it is paid only when `y_prime == y_requested` and is not included in
+    /// `actual_assigned`. Under `GenericProRata` it is non-zero only with
+    /// `LeftoverQuantaPolicy.CcpAbsorbs`, also when `y_prime < y_requested`, and is already included in
+    /// `actual_assigned`.
     #[getter]
     fn ccp_top_up(&self) -> i128 {
         self.inner.ccp_top_up
