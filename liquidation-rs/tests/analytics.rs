@@ -266,3 +266,62 @@ fn cascade_simulator_multi_round_contagion_and_bit_exact_repeatability() {
         assert_eq!(a.newly_liquidated, b.newly_liquidated);
     }
 }
+
+/// `#203`: `kappa` and `half_life` keep full precision when `kappa * tau` is small.
+#[test]
+fn almgren_chriss_kappa_is_exact_for_small_kappa_tau() {
+    // With `eta = sigma = 1` and `gamma = 0`, `kappa` is `sqrt(lambda)` times
+    // `1 - lambda * tau^2 / 24`, up to terms far below the tolerance.
+    for (steps, lambda) in [
+        (1_000_000, 1e-12),
+        (1_000_000, 4e-14),
+        (1_000_000, 1e-14),
+        (86_400, 1e-15),
+        (86_400, 1e-16),
+        (1_000_000, 1e-30),
+    ] {
+        let schedule = compute_optimal_schedule(&AlmgrenChrissParams {
+            total_shares: 1e4,
+            total_horizon_secs: 86_400.0,
+            steps,
+            permanent_impact_gamma: 0.0,
+            temporary_impact_eta: 1.0,
+            half_spread_epsilon: 0.01,
+            volatility_sigma: 1.0,
+            risk_aversion_lambda: lambda,
+        })
+        .unwrap();
+        let tau = 86_400.0 / steps as f64;
+        let kappa = lambda.sqrt() * (1.0 - lambda * tau * tau / 24.0);
+        let half_life = std::f64::consts::LN_2 / kappa;
+        let got = schedule.half_life.expect("positive risk aversion");
+        assert!(
+            (schedule.kappa / kappa - 1.0).abs() < 1e-12,
+            "{lambda}: {}",
+            schedule.kappa
+        );
+        assert!((got / half_life - 1.0).abs() < 1e-12, "{lambda}: {got}");
+        let total: f64 = schedule.slices.iter().map(|s| s.qty).sum();
+        assert!((total - 1e4).abs() < 1e-6, "{lambda}: {total}");
+    }
+}
+
+/// `#203`: the new formula gives the same `kappa` as `acosh` when `kappa * tau` is not small.
+#[test]
+fn almgren_chriss_kappa_matches_acosh_for_large_kappa_tau() {
+    for lambda in [0.01, 1.0, 100.0, 1e6] {
+        let schedule = compute_optimal_schedule(&AlmgrenChrissParams {
+            total_shares: 1e4,
+            total_horizon_secs: 10.0,
+            steps: 10,
+            permanent_impact_gamma: 0.0,
+            temporary_impact_eta: 1.0,
+            half_spread_epsilon: 0.01,
+            volatility_sigma: 1.0,
+            risk_aversion_lambda: lambda,
+        })
+        .unwrap();
+        let expected = (1.0 + lambda / 2.0_f64).acosh();
+        assert!((schedule.kappa / expected - 1.0).abs() < 1e-12, "{lambda}");
+    }
+}
