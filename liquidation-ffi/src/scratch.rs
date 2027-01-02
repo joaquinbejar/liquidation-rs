@@ -119,7 +119,8 @@ pub struct liq_closeout_plan_t {
     pub struct_size: u32,
     /// Projected closeout outcome (`liq_closeout_outcome_t`).
     pub outcome: u32,
-    /// Number of search evaluations consumed.
+    /// Number of search evaluations consumed. If it equals `max_search_evals`, a
+    /// `LIQ_CLOSEOUT_OUTCOME_TARGET_MET` plan may close more lots than the minimum.
     pub evals_used: u32,
     /// Explicit zero padding.
     pub _pad0: u32,

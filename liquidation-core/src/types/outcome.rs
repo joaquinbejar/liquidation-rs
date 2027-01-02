@@ -25,11 +25,14 @@ pub enum CloseoutOutcome {
     /// Account was already `Healthy` under the target; no closeout needed.
     Recovered,
     /// The projected state satisfies [`super::CloseoutTarget`]. There are no intents when the model
-    /// margin already satisfied it before closeout.
+    /// margin already satisfied it before closeout. If the search budget (`max_search_evals`) ran out,
+    /// the plan uses the smallest close already verified, which may be more than the minimum.
     TargetMet,
-    /// Emitted closeout intents consumed available liquidity within bounds without yet meeting target.
+    /// Emitted closeout intents consumed available liquidity within bounds without yet meeting target, or
+    /// the search budget ran out after orders on earlier levels were already emitted.
     PartialCloseout,
-    /// Bounded search budget (`max_search_evals`) reached; maps to [`XynthexOutcome::PlanUnavailable`].
+    /// Search budget (`max_search_evals`) ran out with no verified close that meets the target and no
+    /// order on an earlier level; maps to [`XynthexOutcome::PlanUnavailable`].
     BudgetExhausted,
     /// Monotone bisection required where [`crate::traits::MarginModel::monotone_domain`] returned `NotGuaranteed`
     /// and non-monotone fallback search is disabled.

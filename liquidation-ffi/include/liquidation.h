@@ -401,15 +401,18 @@ enum liq_closeout_outcome_t
      */
     LIQ_CLOSEOUT_OUTCOME_RECOVERED = 0,
     /*
-     Emitted closeout intents satisfy target on the projected state.
+     Emitted closeout intents satisfy target on the projected state. If the search budget
+     (`max_search_evals`) ran out, the plan may close more lots than the minimum.
      */
     LIQ_CLOSEOUT_OUTCOME_TARGET_MET = 1,
     /*
-     Emitted closeout intents consumed available liquidity without yet meeting target.
+     Emitted closeout intents consumed available liquidity without yet meeting target, or the search
+     budget ran out after orders on earlier levels were already emitted.
      */
     LIQ_CLOSEOUT_OUTCOME_PARTIAL_CLOSEOUT = 2,
     /*
-     Bounded search budget (`max_search_evals`) reached.
+     Search budget (`max_search_evals`) ran out with no verified close that meets the target and no
+     order on an earlier level.
      */
     LIQ_CLOSEOUT_OUTCOME_BUDGET_EXHAUSTED = 3,
     /*
@@ -1723,7 +1726,10 @@ typedef struct liq_closeout_config_t {
      */
     uint32_t reference_mode;
     /*
-     Maximum bounded search evaluations (`>= 1`).
+     Maximum bounded search evaluations (`>= 1`). When they run out, the plan uses the smallest close
+     already verified to meet the target (`LIQ_CLOSEOUT_OUTCOME_TARGET_MET`, possibly more lots than
+     the minimum), keeps the orders of earlier levels (`LIQ_CLOSEOUT_OUTCOME_PARTIAL_CLOSEOUT`), or
+     returns `LIQ_CLOSEOUT_OUTCOME_BUDGET_EXHAUSTED` if it has neither.
      */
     uint32_t max_search_evals;
     /*
@@ -1852,7 +1858,8 @@ typedef struct liq_closeout_plan_t {
      */
     uint32_t outcome;
     /*
-     Number of search evaluations consumed.
+     Number of search evaluations consumed. If it equals `max_search_evals`, a
+     `LIQ_CLOSEOUT_OUTCOME_TARGET_MET` plan may close more lots than the minimum.
      */
     uint32_t evals_used;
     /*

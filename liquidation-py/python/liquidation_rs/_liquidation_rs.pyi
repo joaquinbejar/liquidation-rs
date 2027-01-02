@@ -822,6 +822,13 @@ class CloseoutPolicy:
     def __hash__(self) -> int: ...
 
 class CloseoutConfig:
+    """Configuration for the collateral waterfall and closeout planning.
+
+    When the search runs out of `max_search_evals`, the plan uses the smallest close already
+    verified to meet the target (`TargetMet`, possibly more lots than the minimum), keeps the
+    orders of earlier levels (`PartialCloseout`), or returns `BudgetExhausted` if it has neither.
+    """
+
     policy: CloseoutPolicy
     reference_mode: ReferencePriceMode
     max_slippage_num: int
@@ -849,6 +856,12 @@ class CloseoutConfig:
     def __hash__(self) -> int: ...
 
 class CloseoutPlan:
+    """Summary of a closeout plan.
+
+    If `evals_used` equals `max_search_evals`, a `TargetMet` plan may close more lots than
+    the minimum.
+    """
+
     header: PlanHeader
     outcome: CloseoutOutcome
     intents_count: int

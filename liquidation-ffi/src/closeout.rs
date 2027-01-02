@@ -98,7 +98,10 @@ pub struct liq_closeout_config_t {
     pub non_monotone_grid_steps: u32,
     /// Reference price mode (`liq_reference_price_mode_t`).
     pub reference_mode: u32,
-    /// Maximum bounded search evaluations (`>= 1`).
+    /// Maximum bounded search evaluations (`>= 1`). When they run out, the plan uses the smallest close
+    /// already verified to meet the target (`LIQ_CLOSEOUT_OUTCOME_TARGET_MET`, possibly more lots than
+    /// the minimum), keeps the orders of earlier levels (`LIQ_CLOSEOUT_OUTCOME_PARTIAL_CLOSEOUT`), or
+    /// returns `LIQ_CLOSEOUT_OUTCOME_BUDGET_EXHAUSTED` if it has neither.
     pub max_search_evals: u32,
     /// Order time-in-force (`liq_close_tif_t`).
     pub tif: u32,

@@ -137,11 +137,14 @@ pub enum liq_closeout_policy_kind_t {
 pub enum liq_closeout_outcome_t {
     /// Account was already `Healthy` under the target; no closeout needed.
     LIQ_CLOSEOUT_OUTCOME_RECOVERED = 0,
-    /// Emitted closeout intents satisfy target on the projected state.
+    /// Emitted closeout intents satisfy target on the projected state. If the search budget
+    /// (`max_search_evals`) ran out, the plan may close more lots than the minimum.
     LIQ_CLOSEOUT_OUTCOME_TARGET_MET = 1,
-    /// Emitted closeout intents consumed available liquidity without yet meeting target.
+    /// Emitted closeout intents consumed available liquidity without yet meeting target, or the search
+    /// budget ran out after orders on earlier levels were already emitted.
     LIQ_CLOSEOUT_OUTCOME_PARTIAL_CLOSEOUT = 2,
-    /// Bounded search budget (`max_search_evals`) reached.
+    /// Search budget (`max_search_evals`) ran out with no verified close that meets the target and no
+    /// order on an earlier level.
     LIQ_CLOSEOUT_OUTCOME_BUDGET_EXHAUSTED = 3,
     /// Monotone bisection required where `NotGuaranteed` and fallback disabled.
     LIQ_CLOSEOUT_OUTCOME_UNSUPPORTED_NON_MONOTONE = 4,
