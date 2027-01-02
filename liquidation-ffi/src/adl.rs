@@ -31,9 +31,11 @@ pub enum liq_adl_policy_kind_t {
 pub enum liq_leftover_quanta_policy_t {
     /// Leftover stays uncovered in `remaining_uncovered`.
     LIQ_LEFTOVER_REMAIN_UNCOVERED = 0,
-    /// CCP absorbs leftover quanta into `ccp_rounding_residual`.
+    /// CCP pays leftover quanta as a top-up intent, reported in `ccp_top_up` and subtracted from
+    /// `ccp_rounding_residual`.
     LIQ_LEFTOVER_CCP_ABSORBS = 1,
-    /// Distributes 1 quantum at a time by largest remainder (`account_id` ascending tie-break).
+    /// Distributes 1 quantum at a time by largest remainder (`account_id` ascending tie-break) within
+    /// per-counterparty shift caps. Quanta that no cap can take stay in `remaining_uncovered`.
     LIQ_LEFTOVER_LARGEST_REMAINDER_BY_ACCOUNT_ID = 2,
 }
 

@@ -1,7 +1,7 @@
-use crate::math::{U256, ceil_to_tick, floor_to_tick};
+use crate::math::{U256, ceil_to_tick};
 use crate::types::LiquidationError;
 
-use super::{LiquidationPriceResult, validate_effective_rate_sum};
+use super::{LiquidationPriceResult, short_price_to_tick, validate_effective_rate_sum};
 
 /// Parameters for a linear derivative contract (`Isolated` or buffer-allocated).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -104,7 +104,8 @@ pub(super) fn position_terms(p: &LinearPositionParams) -> Result<PositionTerms, 
             .checked_add(col_mag)
             .ok_or(LiquidationError::ArithmeticOverflow)?
     } else {
-        // Negative allocated collateral reduces short proceeds cushion.
+        // Negative allocated collateral reduces short proceeds cushion. Once it uses up the entry
+        // notional, the short is already liquidatable at any positive tick.
         if qm_p0 <= col_mag {
             return Ok(PositionTerms::Resolved(LiquidationPriceResult::Found(
                 p.tick_size,
@@ -153,13 +154,14 @@ fn linear_price_core(
     let price = if is_long {
         ceil_to_tick(scaled_num, den, p.tick_size)?
     } else {
-        floor_to_tick(scaled_num, den, p.tick_size)?
+        short_price_to_tick(scaled_num, den, p.tick_size)?
     };
     Ok(LiquidationPriceResult::Found(price))
 }
 
 /// Computes exact linear bankruptcy price (`m = 0`, `1 - f > 0` validated), rounded conservatively
-/// (long **UP** to tick, short **DOWN** to tick).
+/// (long **UP** to tick, short **DOWN** to tick). A short price is never below one tick: `tick_size`
+/// is returned when the exact price is lower, and the short is already bankrupt at any positive tick.
 ///
 /// # Errors
 /// Returns [`LiquidationError::ArithmeticOverflow`] only if intermediate 256-bit math overflows `u128` ticks.
@@ -171,7 +173,9 @@ pub fn linear_bankruptcy_price(
 
 /// Computes exact linear liquidation price (`1 - m - f > 0` validated), rounded conservatively
 /// (long **UP** to tick, short **DOWN** to tick). Returns [`LiquidationPriceResult::Unliquidatable`]
-/// instead of clamping to `0` when a long cannot reach liquidation.
+/// instead of clamping to `0` when a long cannot reach liquidation. A short price is never below one
+/// tick: `tick_size` is returned when the exact price is lower, and the short is already liquidatable
+/// at any positive tick.
 ///
 /// # Errors
 /// Returns [`LiquidationError::ArithmeticOverflow`] on overflow outside representable ticks.

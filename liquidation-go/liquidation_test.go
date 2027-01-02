@@ -673,7 +673,7 @@ func TestAllFifteenIntentsBackstopAndPrices(t *testing.T) {
 		},
 	}
 	cfg := defaultCloseoutConfig()
-	_, cIntents, err := s.PlanCloseout(1, 2, 1, 0, makeSnap(100, 70, 70, 200, 100, true), nil, pos, nil, cfg, model, closeBook)
+	_, cIntents, err := s.PlanCloseout(1, 2, 1, 0, makeSnap(100, 20, 20, 50, 25, true), nil, pos, nil, cfg, model, closeBook)
 	if err != nil || len(cIntents) != 1 || cIntents[0].Kind != liq.IntentSubmitCloseOrder {
 		t.Fatalf("variant 3 failed: %+v err=%v", cIntents, err)
 	}
@@ -841,7 +841,7 @@ func TestAllFifteenIntentsBackstopAndPrices(t *testing.T) {
 		MaxShiftNum:    liq.FromInt64(1),
 		MaxShiftDen:    liq.FromInt64(2),
 	})
-	if err != nil || ccpAdlPlan.Record.CcpTopUp != liq.FromInt64(1) {
+	if err != nil || ccpAdlPlan.Record.CcpTopUp != liq.FromInt64(1) || ccpAdlPlan.Record.ActualAssigned != liq.FromInt64(0) {
 		t.Fatalf("PlanADL GenericProRata CcpAbsorbs failed: plan=%+v intents=%+v err=%v", ccpAdlPlan, ccpAdlIntents, err)
 	}
 	for _, aIt := range ccpAdlIntents {

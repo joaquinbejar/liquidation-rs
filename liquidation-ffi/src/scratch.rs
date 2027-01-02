@@ -185,13 +185,20 @@ pub struct liq_adl_record_t {
     pub theoretical_unallocated: liq_i128_t,
     /// Post-ADL shortfall implied by rounded bankrupt-side cash flows.
     pub expected_confirmed_residual: liq_i128_t,
-    /// Actual total shift assigned across counterparty flows.
+    /// Shift paid by the counterparties: sum, over the `LIQ_INTENT_EXECUTE_ADL_CLOSE` flows not
+    /// closed at mark, of the counterparty cash shift against the rounded mark value. Excludes
+    /// `ccp_top_up`.
     pub actual_assigned: liq_i128_t,
-    /// `Y - actual_assigned` uncovered by ADL (excluding CCP absorption).
+    /// Part of `Y` still uncovered after the flows and `ccp_top_up`, equal to
+    /// `expected_confirmed_residual`. Under `LIQ_ADL_POLICY_GENERIC_PRO_RATA`,
+    /// `Y == actual_assigned + ccp_top_up + remaining_uncovered`. Under `LIQ_ADL_POLICY_ADR0014` the two
+    /// sides of a flow round separately, so that identity need not hold.
     pub remaining_uncovered: liq_i128_t,
     /// Net CCP rounding residual maintaining exact zero sum.
     pub ccp_rounding_residual: liq_i128_t,
-    /// Emitted `CcpAdlTopUp` amount (`0` otherwise).
+    /// Rounding shortfall paid by the CCP through `LIQ_INTENT_CCP_ADL_TOP_UP` (`0` when not emitted).
+    /// `LIQ_ADL_POLICY_ADR0014` pays it only when `Y' == Y`; `LIQ_ADL_POLICY_GENERIC_PRO_RATA` only with
+    /// `LIQ_LEFTOVER_CCP_ABSORBS`.
     pub ccp_top_up: liq_i128_t,
 }
 
@@ -721,13 +728,14 @@ pub unsafe extern "C" fn liq_scratch_create(
         let survivors_scratch = try_vec_cap::<SurvivorDfMember>(accounts_cap)?;
         let ccp_debits_buf = try_vec_cap::<(u64, i128)>(accounts_cap)?;
 
-        // Check core `LiquidationScratch` capacity limits before `with_capacity` panics on OOM.
-        let _ = try_vec_cap::<PositionSnapshot>(positions_cap)?;
-        let _ = try_vec_cap::<crate::intent::liq_intent_t>(intents_cap)?;
-        let _ = try_vec_cap::<u64>(accounts_cap)?;
-        let _ = try_vec_cap::<LiquidityLevel>(levels_cap)?;
-
-        let inner = LiquidationScratch::with_capacity(positions_cap, intents_cap, accounts_cap);
+        // An infallible allocation here would abort the process, which `ffi_guard` cannot catch.
+        let inner = LiquidationScratch::try_with_capacity(positions_cap, intents_cap, accounts_cap)
+            .map_err(|_| {
+                FfiError::simple(
+                    LIQ_STATUS_INVALID_PARAMETERS,
+                    "failed to reserve scratch buffer capacity",
+                )
+            })?;
         out_slot.write(Box::into_raw(Box::new(liq_scratch_t {
             inner,
             positions_conv,

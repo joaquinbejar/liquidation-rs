@@ -2651,10 +2651,16 @@ impl PyAdlRecord {
     fn expected_confirmed_residual(&self) -> i128 {
         self.inner.expected_confirmed_residual
     }
+    /// Shift paid by the counterparties: the sum, over the flows not closed at mark, of the
+    /// counterparty cash shift against the rounded mark value. Excludes `ccp_top_up`.
     #[getter]
     fn actual_assigned(&self) -> i128 {
         self.inner.actual_assigned
     }
+    /// Part of `y_requested` still uncovered after the flows and `ccp_top_up`, equal to
+    /// `expected_confirmed_residual`. Under `GenericProRata`,
+    /// `y_requested == actual_assigned + ccp_top_up + remaining_uncovered`. Under `Adr0014` the two
+    /// sides of a flow round separately, so that identity need not hold.
     #[getter]
     fn remaining_uncovered(&self) -> i128 {
         self.inner.remaining_uncovered
@@ -2663,6 +2669,9 @@ impl PyAdlRecord {
     fn ccp_rounding_residual(&self) -> i128 {
         self.inner.ccp_rounding_residual
     }
+    /// Rounding shortfall paid by the CCP through `CcpAdlTopUp` (`0` when not emitted). `Adr0014`
+    /// pays it only when `y_prime == y_requested`; `GenericProRata` only with
+    /// `LeftoverQuantaPolicy.CcpAbsorbs`.
     #[getter]
     fn ccp_top_up(&self) -> i128 {
         self.inner.ccp_top_up

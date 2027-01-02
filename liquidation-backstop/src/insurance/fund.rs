@@ -264,7 +264,7 @@ impl InsuranceFund {
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
-    /// overflows addressable table sizing.
+    /// overflows addressable table sizing or does not fit in memory.
     pub fn with_capacity(initial_balance: i128, capacity: usize) -> Result<Self, LiquidationError> {
         Self::with_config_and_capacity(initial_balance, InsuranceFundConfig::default(), capacity)
     }
@@ -279,7 +279,7 @@ impl InsuranceFund {
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
-    /// overflows addressable table sizing.
+    /// overflows addressable table sizing or does not fit in memory.
     pub fn with_config_and_capacity(
         initial_balance: i128,
         config: InsuranceFundConfig,
@@ -299,7 +299,7 @@ impl InsuranceFund {
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
-    /// overflows addressable table sizing.
+    /// overflows addressable table sizing or does not fit in memory.
     pub fn with_hash_seed(
         initial_balance: i128,
         capacity: usize,
@@ -324,7 +324,7 @@ impl InsuranceFund {
     ///
     /// # Errors
     /// Returns [`LiquidationError::InvalidParameters`] if `initial_balance < 0` or `capacity`
-    /// overflows addressable table sizing.
+    /// overflows addressable table sizing or does not fit in memory.
     pub fn with_config_capacity_and_seed(
         initial_balance: i128,
         config: InsuranceFundConfig,

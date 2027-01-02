@@ -164,7 +164,13 @@ pub unsafe extern "C" fn liq_position_digest(
             }
             out_slot.write(position_digest(&stack[..slice.len()]));
         } else {
-            let mut vec = Vec::with_capacity(slice.len());
+            let mut vec = Vec::new();
+            if vec.try_reserve_exact(slice.len()).is_err() {
+                return Err(FfiError::simple(
+                    LIQ_STATUS_INVALID_PARAMETERS,
+                    "failed to reserve position digest buffer",
+                ));
+            }
             for src in slice {
                 vec.push(PositionSnapshot::from(src));
             }

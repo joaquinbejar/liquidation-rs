@@ -86,6 +86,8 @@ A deterministic, sans-I/O liquidation, collateral waterfall, insurance fund, aut
 | `inverse_liquidation_price` / `inverse_bankruptcy_price` | Coin-margined inverse contracts (`InversePositionParams`, `m > 0` or `m = 0`) | Long **UP**, Short **DOWN** | Returns `Unliquidatable` for a short when coin collateral covers full short notional. |
 | `option_liquidation_price` | Single-leg short option (`OptionLiqParams`) via bounded bisection | Grid step `tick_size` | Gated by `MarginModel::monotone_domain`; returns `UnsupportedNonMonotone`, `NoCrossingProven`, or `BudgetExhausted` explicitly. |
 
+For shorts, the linear, tiered and inverse solvers never return a price below one tick. When the exact liquidation or bankruptcy price is lower, they return `Found(tick_size)`: the short is already liquidatable at any positive tick.
+
 ### Closeout Policies, Orderings & Targets (`closeout`, `types`, `traits`)
 
 | Category | Variants | Behavior |

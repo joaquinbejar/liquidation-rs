@@ -12,7 +12,8 @@ const MAX_EUCLID_STEPS: usize = 256;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CollateralPriority {
-    /// Spot asset / instrument identifier matching [`BookLiquidityView::opposite_levels`].
+    /// Spot asset / instrument identifier matching [`BookLiquidityView::opposite_levels`]
+    /// (unique within a priority list).
     pub asset_id: u64,
     /// Available whole lots held in this collateral asset.
     pub available_lots: u64,
@@ -138,6 +139,10 @@ pub fn level_proceeds(
 /// level execution) should supply a conservative effective `(taker_fee_num, taker_fee_den)`
 /// bound that accounts for per-fill ceiling rounding.
 ///
+/// Each `asset_id` may appear only once in `priorities`: every entry reads the full visible depth of
+/// its asset, so a repeated asset would count the same liquidity twice. Merge such holdings into a
+/// single entry.
+///
 /// When there is a shortfall to cover and `max_levels > 0`, every entry of `priorities` is validated
 /// before the first sale is planned, including entries that the sweep would not reach.
 ///
@@ -147,7 +152,8 @@ pub fn level_proceeds(
 /// caller must not start another plan from that value.
 ///
 /// # Errors
-/// Returns [`LiquidationError::InvalidParameters`] on invalid asset/fee/slippage config,
+/// Returns [`LiquidationError::InvalidParameters`] on invalid asset/fee/slippage config or a repeated
+/// `asset_id` (even when there is no shortfall to cover),
 /// [`LiquidationError::ArithmeticOverflow`] on integer overflow (including a plan that needs an
 /// intent identifier above `u64::MAX`), or
 /// [`LiquidationError::UnsupportedNonMonotone`] if the exact non-monotone crossing solver
@@ -208,6 +214,7 @@ fn collateral_waterfall_inner<B: BookLiquidityView + ?Sized>(
             "taker fee rate must lie in [0, 1)",
         ));
     }
+    reject_duplicate_assets(priorities)?;
     // Signed maintenance balance: > 0 means remaining deficit, <= 0 means carried collateral surplus.
     let mut mm_balance = initial_mm_shortfall.max(0);
     let mut rem_cash = initial_cash_shortfall.max(0);
@@ -1118,6 +1125,18 @@ const fn u512_cmp(a: [u128; 4], b: [u128; 4]) -> Ordering {
         }
     }
     Ordering::Equal
+}
+
+/// Pairwise scan: priority lists hold a handful of assets and the planner must not allocate.
+fn reject_duplicate_assets(priorities: &[CollateralPriority]) -> Result<(), LiquidationError> {
+    for (i, entry) in priorities.iter().enumerate() {
+        if priorities[..i].iter().any(|p| p.asset_id == entry.asset_id) {
+            return Err(LiquidationError::InvalidParameters(
+                "collateral priorities must not repeat an asset_id",
+            ));
+        }
+    }
+    Ok(())
 }
 
 const fn validate_priority(entry: &CollateralPriority) -> Result<(), LiquidationError> {
