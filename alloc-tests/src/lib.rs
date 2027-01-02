@@ -68,12 +68,13 @@ mod tests {
         DefaultWaterfallPolicy, DutchAuctionConfig, InstrumentMarginProfile, InsuranceFund,
         InsuranceFundConfig, InversePositionParams, LeftoverQuantaPolicy, LinearInstrumentRates,
         LinearPositionParams, LiquidationError, LiquidationIntent, LiquidationPriceResult,
-        LiquidationScratch, LiquidationStateTracker, LiquidityLevel, MarginCallConfig, MarginModel,
-        MonotonicityGuarantee, MonotonicityQuery, OptionLiqParams, PenaltySplitConfig,
-        PerPositionLinearModel, PositionSnapshot, PredicateContext, ProfitableAccount,
-        ReferencePriceMode, SocializedResidualPolicy, SurvivorDfMember, TimestampNs, assess_health,
-        compute_insurance_draw, decide_residual, dutch_auction_clearing_price,
-        evaluate_ccp_waterfall, inverse_liquidation_price, linear_liquidation_price,
+        LiquidationScratch, LiquidationStateTracker, LiquidityLevel, MaintenanceMarginTier,
+        MarginCallConfig, MarginModel, MonotonicityGuarantee, MonotonicityQuery, OptionLiqParams,
+        PenaltySplitConfig, PerPositionLinearModel, PositionSnapshot, PredicateContext,
+        ProfitableAccount, ReferencePriceMode, SocializedResidualPolicy, SurvivorDfMember,
+        TieredLinearPositionParams, TimestampNs, assess_health, compute_insurance_draw,
+        decide_residual, dutch_auction_clearing_price, evaluate_ccp_waterfall,
+        inverse_liquidation_price, linear_liquidation_price, linear_liquidation_price_tiered,
         option_liquidation_price, plan_adl_with_scratch, plan_batch_with_scratch,
         plan_closeout_with_scratch, plan_socialized_loss, split_liquidation_penalty,
     };
@@ -277,6 +278,33 @@ mod tests {
             &mut adl_scratch,
         )
         .unwrap();
+
+        let tiers = [
+            MaintenanceMarginTier {
+                notional_floor: 0,
+                maintenance_rate_num: 50,
+            },
+            MaintenanceMarginTier {
+                notional_floor: 50_000,
+                maintenance_rate_num: 100,
+            },
+        ];
+        let tiered = TieredLinearPositionParams {
+            quantity_lots: 10,
+            lot_size: 1,
+            contract_num: 1,
+            contract_den: 1,
+            entry_price_ticks: 10_000,
+            allocated_collateral: 10_000,
+            tiers: &tiers,
+            fee_rate_num: 10,
+            rate_den: 10_000,
+            tick_size: 1,
+        };
+        let tiered_price = assert_zero_allocs("linear_liquidation_price_tiered", || {
+            linear_liquidation_price_tiered(&tiered).unwrap()
+        });
+        assert!(matches!(tiered_price, LiquidationPriceResult::Found(_)));
 
         let (h, d, p, batch_len, plan, adl_plan) = assert_zero_allocs("native_hot_paths", || {
             let h = assess_health(&snap, Some(AccountHealth::Healthy));
@@ -755,7 +783,9 @@ mod tests {
                     let new_id = next_id;
                     next_id += 1;
                     *live = new_id;
-                    let _ = load_fund.set_earmark(new_id, 12, new_id + 2_000_000).unwrap();
+                    let _ = load_fund
+                        .set_earmark(new_id, 12, new_id + 2_000_000)
+                        .unwrap();
                 }
                 // 4. Rolling apply_draw + set_earmark churn at constant load 0.75.
                 let steps = capacity * 4;
@@ -857,12 +887,10 @@ mod tests {
                 for step in 0..1_024_usize {
                     let c_id = colliding_ids[step & (OVERFLOW_CLUSTER - 1)];
                     if step & 1 == 0 {
-                        let (draw, _) =
-                            overflow_fund.apply_draw(c_id, 5, (step as u64) + 40_000);
+                        let (draw, _) = overflow_fund.apply_draw(c_id, 5, (step as u64) + 40_000);
                         assert_eq!(draw.drawn, 5);
                     } else {
-                        let released =
-                            overflow_fund.release_earmark(c_id, (step as u64) + 40_000);
+                        let released = overflow_fund.release_earmark(c_id, (step as u64) + 40_000);
                         assert!(released.is_some());
                     }
                     let _ = overflow_fund
@@ -871,8 +899,7 @@ mod tests {
 
                     let b_idx = step % benign_live.len();
                     let old_b = benign_live[b_idx];
-                    let (b_draw, _) =
-                        overflow_fund.apply_draw(old_b, 5, (step as u64) + 60_000);
+                    let (b_draw, _) = overflow_fund.apply_draw(old_b, 5, (step as u64) + 60_000);
                     assert_eq!(b_draw.drawn, 5);
                     let new_b = next_benign_id;
                     next_benign_id += 1;
@@ -919,9 +946,7 @@ mod tests {
                 for step in 0..1_024_u64 {
                     let rel = consec_fund.release_earmark(head0, 400_000 + step);
                     assert!(rel.is_some());
-                    let _ = consec_fund
-                        .set_earmark(head0, 100, 500_000 + step)
-                        .unwrap();
+                    let _ = consec_fund.set_earmark(head0, 100, 500_000 + step).unwrap();
                 }
             },
         );
@@ -1029,7 +1054,11 @@ mod tests {
             levels: [LiquidityLevel; 1],
         }
         impl BookLiquidityView for OneSideBook {
-            fn opposite_levels(&self, _instrument_id: u64, is_sell_close: bool) -> &[LiquidityLevel] {
+            fn opposite_levels(
+                &self,
+                _instrument_id: u64,
+                is_sell_close: bool,
+            ) -> &[LiquidityLevel] {
                 if is_sell_close { &[] } else { &self.levels }
             }
         }

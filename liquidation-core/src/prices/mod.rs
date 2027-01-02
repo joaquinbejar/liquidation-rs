@@ -5,6 +5,7 @@
 
 mod inverse;
 mod linear;
+mod linear_tiered;
 mod option;
 
 #[cfg(test)]
@@ -14,6 +15,10 @@ pub use inverse::{InversePositionParams, inverse_bankruptcy_price, inverse_liqui
 pub use linear::{
     LinearPositionParams, linear_bankruptcy_price, linear_liquidation_price,
     linear_liquidation_price_cross, linear_liquidation_price_cross_ceteris_paribus,
+};
+pub use linear_tiered::{
+    MaintenanceMarginTier, TieredLinearPositionParams, linear_liquidation_price_tiered,
+    linear_liquidation_price_tiered_cross_ceteris_paribus,
 };
 pub use option::{OptionLiqParams, option_liquidation_price};
 

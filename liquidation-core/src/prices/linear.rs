@@ -29,7 +29,7 @@ pub struct LinearPositionParams {
     pub tick_size: u128,
 }
 
-const fn validate_linear_params(
+pub(super) const fn validate_linear_params(
     p: &LinearPositionParams,
     include_mm: bool,
 ) -> Result<(), &'static str> {
@@ -53,18 +53,22 @@ const fn validate_linear_params(
     )
 }
 
-fn linear_price_core(
-    p: &LinearPositionParams,
-    include_mm: bool,
-) -> Result<LiquidationPriceResult, LiquidationError> {
-    if let Err(msg) = validate_linear_params(p, include_mm) {
-        return Ok(LiquidationPriceResult::InvalidParameters(msg));
-    }
-    let m_num = if include_mm {
-        p.maintenance_rate_num
-    } else {
-        0
-    };
+/// Rate-independent part of the liquidation equation, shared by the flat and tiered solvers.
+pub(super) enum PositionTerms {
+    /// Collateral alone decides the result.
+    Resolved(LiquidationPriceResult),
+    /// Solve `qm * price * (1 -/+ rates) = scaled_num / rate_den`.
+    Solve {
+        /// Notional per price tick, scaled by `contract_den`.
+        qm: U256,
+        /// Entry notional net of collateral, scaled by `contract_den * rate_den`.
+        scaled_num: U256,
+    },
+}
+
+/// Computes [`PositionTerms`] for already validated parameters.
+#[inline]
+pub(super) fn position_terms(p: &LinearPositionParams) -> Result<PositionTerms, LiquidationError> {
     let abs_qty = u128::from(p.quantity_lots.unsigned_abs());
     let units = abs_qty
         .checked_mul(u128::from(p.lot_size))
@@ -83,7 +87,9 @@ fn linear_price_core(
     let num = if is_long {
         if p.allocated_collateral >= 0 {
             if qm_p0 <= col_mag {
-                return Ok(LiquidationPriceResult::Unliquidatable);
+                return Ok(PositionTerms::Resolved(
+                    LiquidationPriceResult::Unliquidatable,
+                ));
             }
             qm_p0
                 .checked_sub(col_mag)
@@ -100,7 +106,9 @@ fn linear_price_core(
     } else {
         // Negative allocated collateral reduces short proceeds cushion.
         if qm_p0 <= col_mag {
-            return Ok(LiquidationPriceResult::Found(p.tick_size));
+            return Ok(PositionTerms::Resolved(LiquidationPriceResult::Found(
+                p.tick_size,
+            )));
         }
         qm_p0
             .checked_sub(col_mag)
@@ -110,6 +118,26 @@ fn linear_price_core(
     let scaled_num = num
         .mul_u256_u128(p.rate_den as u128)
         .ok_or(LiquidationError::ArithmeticOverflow)?;
+    Ok(PositionTerms::Solve { qm, scaled_num })
+}
+
+fn linear_price_core(
+    p: &LinearPositionParams,
+    include_mm: bool,
+) -> Result<LiquidationPriceResult, LiquidationError> {
+    if let Err(msg) = validate_linear_params(p, include_mm) {
+        return Ok(LiquidationPriceResult::InvalidParameters(msg));
+    }
+    let m_num = if include_mm {
+        p.maintenance_rate_num
+    } else {
+        0
+    };
+    let (qm, scaled_num) = match position_terms(p)? {
+        PositionTerms::Resolved(result) => return Ok(result),
+        PositionTerms::Solve { qm, scaled_num } => (qm, scaled_num),
+    };
+    let is_long = p.quantity_lots > 0;
     let factor = if is_long {
         (p.rate_den - m_num - p.fee_rate_num) as u128
     } else {
