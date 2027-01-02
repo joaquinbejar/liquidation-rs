@@ -710,17 +710,18 @@ impl PyMarginCallConfig {
     #[new]
     #[pyo3(signature = (grace_duration_ns = None, cure_target = PyCloseoutTarget::Maintenance, hard_mm_bps = None))]
     fn new(
+        py: Python<'_>,
         grace_duration_ns: Option<u64>,
         cure_target: PyCloseoutTarget,
         hard_mm_bps: Option<u32>,
-    ) -> Self {
-        Self {
-            inner: MarginCallConfig {
-                grace_duration_ns,
-                cure_target: cure_target.into(),
-                hard_mm_bps,
-            },
-        }
+    ) -> PyResult<Self> {
+        let inner = MarginCallConfig {
+            grace_duration_ns,
+            cure_target: cure_target.into(),
+            hard_mm_bps,
+        };
+        inner.validate().map_err(|e| liquidation_err_to_py(py, e))?;
+        Ok(Self { inner })
     }
 
     #[getter]

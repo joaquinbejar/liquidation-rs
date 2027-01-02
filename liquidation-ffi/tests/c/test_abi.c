@@ -734,6 +734,15 @@ static void test_all_remaining_intents_and_backstop(void) {
 
     /* StateTracker lifecycle + non-monotonic timestamp error detail */
     liq_state_tracker_t *tracker = NULL;
+    liq_margin_call_config_t tracker_cfg = {0};
+    tracker_cfg.struct_size = (uint32_t)sizeof(tracker_cfg);
+    tracker_cfg.has_hard_mm_bps = 1;
+    tracker_cfg.hard_mm_bps = 10001;
+    assert(liq_state_tracker_create(&tracker_cfg, &tracker) == LIQ_STATUS_INVALID_PARAMETERS);
+    tracker_cfg.hard_mm_bps = 10000;
+    assert(liq_state_tracker_create(&tracker_cfg, &tracker) == LIQ_STATUS_OK);
+    liq_state_tracker_destroy(tracker);
+    tracker = NULL;
     assert(liq_state_tracker_create(NULL, &tracker) == LIQ_STATUS_OK);
     liq_phase_state_t ph;
     memset(&ph, 0, sizeof(ph));

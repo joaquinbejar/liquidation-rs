@@ -955,6 +955,20 @@ func TestAllFifteenIntentsBackstopAndPrices(t *testing.T) {
 		t.Fatalf("OptionLiquidationPrice: %+v err=%v", pr, err)
 	}
 
+	// HardMMBps is checked at creation
+	for bps, want := range map[uint32]error{10_000: nil, 10_001: liq.ErrInvalidParameters} {
+		tr, err := liq.NewStateTracker(&liq.MarginCallConfig{
+			CureTarget: liq.CloseoutTargetMaintenance,
+			HardMMBps:  &bps,
+		})
+		if !errors.Is(err, want) {
+			t.Fatalf("NewStateTracker with %d bps: got %v, want %v", bps, err, want)
+		}
+		if err == nil {
+			tr.Close()
+		}
+	}
+
 	// StateTracker lifecycle + NonMonotonicTimestampError
 	grace := uint64(1000)
 	tracker, err := liq.NewStateTracker(&liq.MarginCallConfig{

@@ -44,17 +44,13 @@ impl liq_margin_call_config_t {
         let cure_target = closeout_target_from_c(self.cure_target)?;
         let has_grace = check_bool(self.has_grace_duration)?;
         let has_hard = check_bool(self.has_hard_mm_bps)?;
-        if has_hard && self.hard_mm_bps > 10_000 {
-            return Err(FfiError::simple(
-                LIQ_STATUS_INVALID_PARAMETERS,
-                "hard_mm_bps must be <= 10_000",
-            ));
-        }
-        Ok(MarginCallConfig {
+        let config = MarginCallConfig {
             grace_duration_ns: has_grace.then_some(self.grace_duration_ns),
             cure_target,
             hard_mm_bps: has_hard.then_some(self.hard_mm_bps),
-        })
+        };
+        config.validate()?;
+        Ok(config)
     }
 }
 

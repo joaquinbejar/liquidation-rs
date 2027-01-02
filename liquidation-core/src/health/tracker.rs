@@ -30,6 +30,22 @@ impl Default for MarginCallConfig {
     }
 }
 
+impl MarginCallConfig {
+    /// Checks the configuration. Call it when loading the configuration, before
+    /// [`LiquidationStateTracker::new`], which cannot fail.
+    ///
+    /// # Errors
+    /// Returns [`LiquidationError::InvalidParameters`] if `hard_mm_bps > 10_000`.
+    pub const fn validate(&self) -> Result<(), LiquidationError> {
+        match self.hard_mm_bps {
+            Some(bps) if bps > 10_000 => Err(LiquidationError::InvalidParameters(
+                "hard_mm_bps must be <= 10_000",
+            )),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Stateful per-account liquidation phase machine consuming injected [`TimestampNs`] (ADR 0003 §1.B).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -43,6 +59,9 @@ pub struct LiquidationStateTracker {
 
 impl LiquidationStateTracker {
     /// Creates a new tracker in [`LiquidationPhase::Inactive`].
+    ///
+    /// This does not check `config`: with an invalid one, every snapshot returns an error and the phase
+    /// never changes. Call [`MarginCallConfig::validate`] first.
     #[must_use]
     pub fn new(config: MarginCallConfig) -> Self {
         Self {
@@ -123,13 +142,7 @@ impl LiquidationStateTracker {
                 now_ns: now.0,
             });
         }
-        if let Some(bps) = self.config.hard_mm_bps
-            && bps > 10_000
-        {
-            return Err(LiquidationError::InvalidParameters(
-                "hard_mm_bps must be <= 10_000",
-            ));
-        }
+        self.config.validate()?;
         self.last_timestamp = Some(now);
 
         let health = assess_health(snapshot, self.last_health);

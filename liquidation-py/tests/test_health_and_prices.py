@@ -207,3 +207,9 @@ def test_linear_inverse_cross_and_option_prices() -> None:
     opt_res = option_liquidation_price(model, snap, [opt_pos], opt_params, lambda px: px >= 120)
     assert opt_res.is_unsupported_non_monotone
     assert position_digest([opt_pos]) != 0
+
+
+def test_margin_call_config_rejects_invalid_hard_mm_bps():
+    assert MarginCallConfig(hard_mm_bps=10_000).hard_mm_bps == 10_000
+    with pytest.raises(InvalidParametersError):
+        MarginCallConfig(hard_mm_bps=10_001)
