@@ -721,13 +721,14 @@ pub unsafe extern "C" fn liq_scratch_create(
         let survivors_scratch = try_vec_cap::<SurvivorDfMember>(accounts_cap)?;
         let ccp_debits_buf = try_vec_cap::<(u64, i128)>(accounts_cap)?;
 
-        // Check core `LiquidationScratch` capacity limits before `with_capacity` panics on OOM.
-        let _ = try_vec_cap::<PositionSnapshot>(positions_cap)?;
-        let _ = try_vec_cap::<crate::intent::liq_intent_t>(intents_cap)?;
-        let _ = try_vec_cap::<u64>(accounts_cap)?;
-        let _ = try_vec_cap::<LiquidityLevel>(levels_cap)?;
-
-        let inner = LiquidationScratch::with_capacity(positions_cap, intents_cap, accounts_cap);
+        // An infallible allocation here would abort the process, which `ffi_guard` cannot catch.
+        let inner = LiquidationScratch::try_with_capacity(positions_cap, intents_cap, accounts_cap)
+            .map_err(|_| {
+                FfiError::simple(
+                    LIQ_STATUS_INVALID_PARAMETERS,
+                    "failed to reserve scratch buffer capacity",
+                )
+            })?;
         out_slot.write(Box::into_raw(Box::new(liq_scratch_t {
             inner,
             positions_conv,
